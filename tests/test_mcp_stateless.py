@@ -137,6 +137,7 @@ class StatelessMcpTests(unittest.IsolatedAsyncioTestCase):
         for protocol, packet in [
                 ["auto", response(status=401)], ["auto", response(status=403)],
                 ["auto", response(status=400, headers={"WWW-Authenticate": "Bearer"})],
+                ["auto", response(status=400, length=1)],  # Missing bytes are not a clean empty 400.
                 ["auto", response(status=302, headers={"Location": URL})],
                 ["auto", response({"jsonrpc": "2.0", "id": 1, "error": {"code": -32022, "data": {"supported": ["2025-11-25"]}}}, status=400)],
                 ["auto", response(b'{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"code":-32600}}', status=400)],

@@ -426,6 +426,16 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({dial["host"] for dial in peer.dials}, {"docs.example.invalid"})
                 self.assertEqual(peer.closed, len(peer.dials))
 
+    async def test_empty_json_reply_is_not_a_tool_result(self):
+        peer = WirePeer(lambda message: response() if message.get("method") == "tools/call" else WirePeer.standard(message))
+        client = mcp_clients.McpHttpClient(profile(auth="none"), None)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            await client.discover(lambda: False)
+            with self.assertRaisesRegex(mcp_clients.McpError, "invalid JSON"):
+                await client.call_tool("search", {"query": "fixture"}, lambda: False)
+        self.assertEqual(peer.methods().count("tools/call"), 1)
+        self.assertEqual(peer.closed, len(peer.dials))
+
     async def test_discovery_requires_an_rpc_result_not_an_http_acknowledgement(self):
         for protocol in [mcp_clients.PROTOCOL_VERSION, "auto"]:
             approved = replace(profile(auth="none"), protocol=protocol)

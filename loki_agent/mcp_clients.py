@@ -8,7 +8,7 @@ protection across this binding's connections and access-token generations.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
 
 from . import authentications, http_challenges, http_client, mcp_headers, mcp_messages, mcp_profiles, sse
 from .credential_capabilities import McpLeaseError, McpLeaseReason
@@ -89,28 +89,29 @@ def discovery_protocols(selection: str) -> list[str]:
     return [mcp_messages.STATELESS_VERSION, PROTOCOL_VERSION] if selection == "auto" else [selection]
 
 
-def check_framing(response):
+def check_framing(response: http_client.HttpStreamResponse) -> None:
     try:
         http_client.require_plain_response(response.status, response.headers)
     except OSError:
         raise McpError("MCP server returned unsupported HTTP framing") from None
 
 
-async def _read_body(response):
+async def _read_body(chunks: AsyncIterable[bytes]) -> bytes:
+    """Buffer a complete body; clean empty bodies are bytes, not missing results."""
     body = bytearray()
-    async for chunk in response.body:
-        body.extend(chunk)
-        if len(body) > MAX_MESSAGE_BYTES:
+    async for chunk in chunks:
+        if len(body) + len(chunk) > MAX_MESSAGE_BYTES:
             raise McpError("MCP response is too large")
+        body.extend(chunk)
     return bytes(body)
 
 
-async def rejects_stateless_discovery(response):
+async def rejects_stateless_discovery(response: http_client.HttpStreamResponse) -> bool:
     # Callers have already validated the framing. Never downgrade for an
     # authentication challenge, a partial body, or a modern protocol error.
     if response.status != 400 or response.header("www-authenticate"):
         return False
-    body = (await _read_body(response)).strip()
+    body = (await _read_body(response.body)).strip()
     if not body:
         return True
     kind = response.header("content-type").partition(";")[0].strip().lower()
@@ -134,7 +135,8 @@ async def rejects_stateless_discovery(response):
 async def _messages(response: http_client.HttpStreamResponse) -> AsyncGenerator[dict[str, object], None]:
     kind = response.header("content-type").partition(";")[0].strip().lower()
     if kind == "application/json":
-        yield mcp_messages.decode(await _read_body(response))
+        raw = await _read_body(response.body)
+        yield mcp_messages.decode(raw)
         return
     if kind != "text/event-stream":
         raise McpError("MCP server did not return JSON or an event stream")
