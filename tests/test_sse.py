@@ -46,13 +46,34 @@ class SseDecoderTests(unittest.TestCase):
             ["one", "two", "three"],
         )
 
-    def test_final_event_is_dispatched_at_eof(self):
-        decoder = sse.SseDecoder()
+    def test_model_eof_can_dispatch_an_unterminated_event(self):
+        for ending in [b"", b"\n", b"\r", b"\r\n"]:
+            with self.subTest(ending=ending):
+                decoder = sse.SseDecoder()
+                self.assertEqual(decoder.feed(b"data: final" + ending), [])
+                self.assertEqual(decoder.finish(), [sse.SseEvent("message", "final")])
 
-        events = decoder.feed(b"data: final")
-        events.extend(decoder.finish())
+    def test_strict_eof_discards_an_unterminated_event(self):
+        for ending in [b"", b"\n", b"\r", b"\r\n"]:
+            with self.subTest(ending=ending):
+                decoder = sse.SseDecoder()
+                self.assertEqual(decoder.feed(b"data: final" + ending), [])
+                self.assertEqual(decoder.finish(dispatch_partial=False), [])
 
-        self.assertEqual(events, [sse.SseEvent("message", "final")])
+    def test_complete_event_is_emitted_before_eof_in_either_mode(self):
+        for dispatch_partial in [True, False]:
+            with self.subTest(dispatch_partial=dispatch_partial):
+                decoder = sse.SseDecoder()
+                self.assertEqual(decoder.feed(b"data: complete\n\n"), [sse.SseEvent("message", "complete")])
+                self.assertEqual(decoder.finish(dispatch_partial=dispatch_partial), [])
+
+    def test_eof_rejects_truncated_utf8_in_either_mode(self):
+        for dispatch_partial in [True, False]:
+            with self.subTest(dispatch_partial=dispatch_partial):
+                decoder = sse.SseDecoder()
+                self.assertEqual(decoder.feed(b"data: caf\xc3"), [])
+                with self.assertRaises(UnicodeDecodeError):
+                    decoder.finish(dispatch_partial=dispatch_partial)
 
     def test_comments_without_data_do_not_dispatch(self):
         decoder = sse.SseDecoder()

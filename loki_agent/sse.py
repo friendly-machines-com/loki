@@ -2,6 +2,7 @@
 
 import codecs
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 
@@ -34,36 +35,39 @@ class SseDecoder:
     def feed(self, chunk: bytes) -> list[SseEvent]:
         return list(self.iter_feed(chunk))
 
-    def iter_feed(self, chunk: bytes):
+    def iter_feed(self, chunk: bytes) -> Iterator[SseEvent]:
         # Model readers consume one chunk eagerly. MCP enforces a message
         # budget as it reads, without first collecting every event in a chunk.
         if not isinstance(chunk, bytes):
             raise TypeError("SSE input chunks must be bytes")
         return self._consume(self._decoder.decode(chunk, final=False))
 
-    def finish(self, *, dispatch_partial=True) -> list[SseEvent]:
-        events = list(self._consume(self._decoder.decode(b"", final=True)))
+    def finish(self, *, dispatch_partial: bool = True) -> list[SseEvent]:
+        # The strict UTF-8 decoder emits complete characters during feed.
+        # At EOF there is no new text; flushing rejects a truncated character.
+        self._decoder.decode(b"", final=True)
         # Model streams tolerate a missing final blank line. MCP must not
         # mistake a dropped response stream for a completed RPC.
-        if dispatch_partial:
-            if self._line_parts:
-                self._finish_line()
-            event = self._dispatch()
-            if event is not None:
-                events.append(event)
-        else:
+        if not dispatch_partial:
             self._line_parts.clear()
-            self._data_lines.clear()
-        return events
+            self._line_bytes = 0
+            self._clear_event()
+            return []
+        if self._line_parts:
+            self._finish_line()
+        event = self._dispatch()
+        if event is None:
+            return []
+        return [event]
 
-    def _append_part(self, text):
+    def _append_part(self, text: str) -> None:
         if text:
             self._line_bytes += len(text.encode("utf-8"))
             if self._line_bytes > self.max_event_bytes:
                 raise ValueError("SSE line exceeds event size limit")
             self._line_parts.append(text)
 
-    def _consume(self, text):
+    def _consume(self, text: str) -> Iterator[SseEvent]:
         if not text:
             return
         if self._skip_lf:
@@ -111,13 +115,14 @@ class SseDecoder:
             self._event_id = value
         return None
 
-    def _dispatch(self) -> SseEvent | None:
-        if not self._data_lines:
-            self._event_type = ""
-            self._event_bytes = 0
-            return None
-        event = SseEvent(self._event_type or "message", "\n".join(self._data_lines), self._event_id)
+    def _clear_event(self) -> None:
         self._data_lines.clear()
         self._event_type = ""
         self._event_bytes = 0
+
+    def _dispatch(self) -> SseEvent | None:
+        event = None
+        if self._data_lines:
+            event = SseEvent(self._event_type or "message", "\n".join(self._data_lines), self._event_id)
+        self._clear_event()
         return event

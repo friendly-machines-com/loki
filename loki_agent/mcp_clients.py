@@ -141,9 +141,7 @@ async def _messages(response):
         for event in decoder.iter_feed(chunk):
             if event.event == "message" and event.data:
                 yield mcp_messages.decode(event.data)
-    for event in decoder.finish(dispatch_partial=False):
-        if event.event == "message" and event.data:
-            yield mcp_messages.decode(event.data)
+    decoder.finish(dispatch_partial=False)
 
 
 class McpHttpClient:
