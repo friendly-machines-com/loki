@@ -312,6 +312,20 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class McpHttpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_credentialed_http_request_preserves_the_approved_path(self):
+        approved = replace(profile(), url=URL + ";")
+        authority = mock.AsyncMock()
+        authority.lease.return_value = authentications.CredentialLease(approved.credential, TOKEN)
+        peer = WirePeer()
+        client = mcp_clients.McpHttpClient(approved, authority)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            await client.discover(lambda: False)
+        self.assertTrue(peer.requests)
+        for sent in peer.requests:
+            self.assertEqual(sent["request"], "POST /mcp; HTTP/1.1")
+        for lease in authority.lease.await_args_list:
+            self.assertEqual(lease.kwargs["destination"], approved.url)
+
     async def test_explicit_june_pin_supports_default_annotation_without_inserting_values(self):
         # Actual Microsoft Learn discovery returned this revision and schema.
         june = "2025-06-18"

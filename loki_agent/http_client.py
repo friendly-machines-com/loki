@@ -213,9 +213,9 @@ def _host_header(parsed) -> str:
 
 
 def _request_target(parsed) -> str:
+    # urlsplit preserves the entire wire path, including empty path params.
+    # Separating them with urlparse loses a trailing semicolon at this boundary.
     path = parsed.path or '/'
-    if parsed.params:
-        path += ';' + parsed.params
     if parsed.query:
         path += '?' + parsed.query
     return path
@@ -358,7 +358,7 @@ async def _read_chunked_body(reader: asyncio.StreamReader, max_bytes: int) -> tu
 
 def _build_raw_request(method: str, request_url: str, headers_in: dict | None = None,
                        body: bytes = b'', user_agent: str | None = None):
-    parsed = urllib.parse.urlparse(request_url)
+    parsed = urllib.parse.urlsplit(request_url)
     if parsed.scheme not in ['http', 'https'] or not parsed.hostname:
         raise ValueError(f"unsupported URL: {request_url}")
     if any(
