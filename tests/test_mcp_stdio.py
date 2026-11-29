@@ -3,13 +3,14 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from loki_agent import authentication_commands, credential_capabilities, credential_storages, credential_supervisors
-from loki_agent import host_process, mcp_messages, mcp_profiles, mcp_tools, private_files, sessions
+from loki_agent import host_process, mcp_messages, mcp_profiles, mcp_tools, private_files, process_groups, sessions
 from loki_agent.credentials import CredentialStore
 
 
@@ -204,6 +205,35 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.processes[0].returncode)
         self.assertFalse(owner.tool_entries())
 
+    def test_guard_reaps_direct_child_even_if_group_signal_fails(self):
+        with mock.patch.object(process_groups.os, "killpg", side_effect=PermissionError), \
+                mock.patch.object(process_groups.os, "kill") as stop, \
+                mock.patch.object(process_groups.os, "waitpid", return_value=(123, 0)) as reap:
+            with self.assertRaises(PermissionError):
+                process_groups._retire_child_group(123)
+            stop.assert_called_once()
+            reap.assert_called_once_with(123, 0)
+
+    async def test_revoking_unpublished_stdio_closes_its_owner_without_numeric_signal(self):
+        checks = 0
+
+        def admitted():
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                raise mcp_messages.McpCancelled("fixture revocation before publication")
+
+        with mock.patch.object(host_process.os, "killpg", wraps=os.killpg) as runtime_killpg:
+            with self.assertRaisesRegex(mcp_messages.McpCancelled, "before publication"):
+                await self.spawn(
+                    sys.executable, "-c", "import sys; sys.stdin.read()",
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    owned_group=True, before_resume=admitted, **host_process.spawn_kwargs(),
+                )
+            runtime_killpg.assert_not_called()
+        self.assertEqual(checks, 2)
+        self.assertEqual(self.processes, [])
+
     async def test_malformed_child_output_retires_the_connection(self):
         owner, _session = self.owner()
         await owner.connect("local", lambda: False)
@@ -231,7 +261,9 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
             owner, session = self.owner(port=server.sockets[0].getsockname()[1])
             await owner.connect("local", lambda: False)
             entry = next(iter(owner.tool_entries().values()))
-            with mock.patch.object(host_process, "signal_group", wraps=host_process.signal_group) as signal_group:
+            # The native guardian keeps the real lifetime proof. The runtime
+            # must not send a signal using a saved number, even on leader exit.
+            with mock.patch.object(host_process.os, "killpg", wraps=os.killpg) as runtime_killpg:
                 operation = asyncio.create_task(entry["async_handler"]({"query": query}, extra_context={"cancel_check": cancel.is_set}))
                 await asyncio.wait({accepted, operation}, return_when=asyncio.FIRST_COMPLETED)
                 self.assertTrue(accepted.done(), "local process did not open its witness")
@@ -243,8 +275,7 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result["ok"], result)
                 self.assertFalse(owner.tool_entries())
                 self.assertIsNotNone(self.processes[0].returncode)
-                signal_group.assert_called_once()
-                self.assertEqual(signal_group.call_args.args[2], host_process.FORCE)
+                runtime_killpg.assert_not_called()
                 self.assertEqual(await reader.read(), b"")
             await session.close_state()
         finally:

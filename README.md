@@ -937,9 +937,12 @@ as other tools.
 Restart Loki after approval and use `/mcp connect local-docs`. The child has a
 private JSON-RPC pipe for the chat, not a background job. Disconnecting, closing
 the chat, or cancelling an in-flight request closes the pipes and stops the
-program. On Windows Loki stops the Job Object. On POSIX it signals the
-original process group and reaps the direct child; this is not containment of
-processes that leave the group. Use a foreground server that does not detach.
+program. On Windows Loki stops the Job Object. On POSIX a guardian in a fresh
+session signals the server's original group before it reaps the server. The
+runtime asks the guardian to stop through a private pipe, not a saved process
+group number. If the guardian itself is killed, Loki does not try to signal a
+former group by number. This is not process-tree containment; use a foreground
+server that does not detach.
 Connect explicitly again before further calls. Removing an approval prevents
 new launches but does not stop an already-running child; disconnect it too.
 Stateless stdio and stdio secret injection are not supported.

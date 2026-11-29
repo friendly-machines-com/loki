@@ -484,7 +484,7 @@ def _tool_process_creator():
     # Hook payloads and their reduced environments never select this authority.
     session = current_session()
     store = session.response_headers
-    command = _tool_bootstrap_command() if sys.platform.startswith('linux') else None
+    command = _tool_bootstrap_command() if sys.platform != 'win32' else None
     allow_abstract_unix = session.allow_abstract_unix
 
     async def create(*arguments, **options):

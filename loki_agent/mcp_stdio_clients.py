@@ -37,7 +37,6 @@ class McpStdioClient:
         self.profile = profile
         self._create_exec = create_exec
         self._process = None
-        self._pgid = None
         self._observers = []
         self._retirement = None
         self._pending = None
@@ -68,14 +67,13 @@ class McpStdioClient:
     async def _retire(self):
         process = self._process
         try:
-            # Signal the actual native owner even after the leader exited.
-            # POSIX groups do not include detached descendants. Don't flush
-            # stdin before retiring the pipes: a surviving reader need not
-            # drain it, and a graceful close would prevent a later abort.
-            try:
-                host_process.signal_group(process, self._pgid, host_process.FORCE)
-            except ProcessLookupError:
-                pass
+            # Windows owns the kernel Job Object. POSIX aclose instead owns
+            # the guardian's stop pipe; the runtime never signals its PGID.
+            if sys.platform == "win32":
+                try:
+                    host_process.signal_group(process, None, host_process.FORCE)
+                except ProcessLookupError:
+                    pass
         finally:
             try:
                 for task in self._observers:
@@ -83,7 +81,7 @@ class McpStdioClient:
                 try:
                     await process.aclose()
                     if sys.platform == "win32":
-                        while host_process.group_exists(process, self._pgid):
+                        while host_process.group_exists(process, None):
                             await asyncio.sleep(0.05)
                 finally:
                     await asyncio.gather(*self._observers, return_exceptions=True)
@@ -111,10 +109,9 @@ class McpStdioClient:
             process = await self._create_exec(
                 *self.profile.argv, cwd=self.profile.cwd, env=_environment(), close_fds=True,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                owning=False, before_resume=admitted, **host_process.spawn_kwargs(),
+                owning=False, owned_group=True, before_resume=admitted, **host_process.spawn_kwargs(),
             )
             self._process = process
-            self._pgid = host_process.process_group(process, process.pid)
             admitted()
 
         try:

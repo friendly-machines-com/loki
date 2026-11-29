@@ -1,9 +1,9 @@
-"""Linux ordinary-tool bootstrap and its bounded second-exec error channel.
+"""Ordinary-tool bootstrap and its bounded second-exec error channel.
 
-There is no launch service: the sanctioned Loki image initializes one child,
-then execs the caller's command in that same PID. The state-root loan ends
-before that exec; only stdio and the caller's explicit descriptor loans continue.
-This mode creates no credential authority.
+The sanctioned image normally execs the requested program in place. POSIX
+stdio MCP retains a launcher to own its group through the target's exit.
+Linux state protection happens before either form launches the target, and
+no credential authority continues into either process.
 """
 
 from __future__ import annotations
@@ -16,15 +16,16 @@ import os
 import signal
 import sys
 
-from . import host_ipc
+from . import host_ipc, process_groups, streams
 from .arguments import abstract_unix_launch_args, read_abstract_unix_launch_args
+from .lifetimes import finish_cleanup
 
 
 _STATUS_LIMIT = 4096
 _EXEC_SIGNALS = ['SIGPIPE', 'SIGXFZ', 'SIGXFSZ']
 
 
-def _status_pipe():
+def _private_pipe():
     raw_read, raw_write = os.pipe()
     read = None
     try:
@@ -71,7 +72,36 @@ async def _read_status(fd):
         loop.remove_reader(fd)
 
 
-async def create_exec(tool_command, state_directory, command, *, allow_abstract_unix, **options):
+class _OwnedPosixProcess:
+    """Published stdio process whose stop authority is this pipe, not a PID."""
+
+    def __init__(self, process: streams.Process, stop: ExitStack):
+        self._process = process
+        self._stop = stop
+        self.pid = process.pid
+        self.stdin = process.stdin
+        self.stdout = process.stdout
+        self.stderr = process.stderr
+
+    @property
+    def returncode(self):
+        return self._process.returncode
+
+    async def wait(self):
+        return await self._process.wait()
+
+    async def aclose(self) -> None:
+        async def retire():
+            try:
+                self._stop.close()
+                await self._process.wait()  # Wait for the guardian's signal and reap, not pipe EOF.
+            finally:
+                await self._process.aclose()
+
+        await finish_cleanup(retire())
+
+
+async def create_exec(tool_command, state_directory, command, *, allow_abstract_unix, owned_group=False, **options):
     from . import host_process
 
     if not command:
@@ -87,10 +117,19 @@ async def create_exec(tool_command, state_directory, command, *, allow_abstract_
     if options.get('close_fds', True) is not True:
         raise ValueError('command launches require explicit inherited descriptors')
     options['close_fds'] = True
-    with ExitStack() as cleanup:
-        root = host_ipc.duplicate_for_child(state_directory)
-        cleanup.callback(os.close, root)
-        reader, writer = _status_pipe()
+    if owned_group and (not options.get('start_new_session') or inherited):
+        raise ValueError('owned stdio group requires a fresh session and no additional descriptor loans')
+    if state_directory is None and (sys.platform.startswith('linux') or not owned_group):
+        raise ValueError('tool state protection is unavailable')
+    with ExitStack() as cleanup, ExitStack() as stop_owner:
+        passed = list(inherited)
+        root_name = '-'
+        if state_directory is not None:
+            root = host_ipc.duplicate_for_child(state_directory)
+            cleanup.callback(os.close, root)
+            passed.append(root)
+            root_name = str(root)
+        reader, writer = _private_pipe()
         cleanup.callback(os.close, reader)
 
         def close_writer():
@@ -100,8 +139,15 @@ async def create_exec(tool_command, state_directory, command, *, allow_abstract_
                 os.close(selected)
 
         cleanup.callback(close_writer)
-        arguments = [*tool_command, str(root), str(writer), '--inherit-fds', json.dumps(inherited),
+        passed.append(writer)
+        arguments = [*tool_command, root_name, str(writer), '--inherit-fds', json.dumps(inherited),
                      *abstract_unix_launch_args(allow_abstract_unix)]
+        if owned_group:
+            stop_read, stop_write = _private_pipe()
+            cleanup.callback(os.close, stop_read)
+            stop_owner.callback(os.close, stop_write)
+            passed.append(stop_read)
+            arguments.extend(['--group-stop', str(stop_read)])
         if cwd is not None:
             arguments.extend(['--cwd', os.fsdecode(cwd)])
         arguments.extend(['--', *command])
@@ -130,25 +176,30 @@ async def create_exec(tool_command, state_directory, command, *, allow_abstract_
         # Launcher resolution uses the owner's fixed cwd. The original raw
         # tool cwd is applied only after the new view; resolving it before the
         # cover could retain writable access underneath the protected mount.
-        return await host_process.create_posix_process(
-            *arguments, after_spawn=ready,
-            pass_fds=[*inherited, root, writer], **options)
+        process = await host_process.create_posix_process(
+            *arguments, after_spawn=ready, pass_fds=passed,
+            stop_unpublished_group=stop_owner.close if owned_group else None, **options,
+        )
+        return _OwnedPosixProcess(process, stop_owner.pop_all()) if owned_group else process
 
 
 def main(arguments) -> int:
-    root = writer = None
+    root = writer = stop = None
     stage = 'state'
     try:
         if len(arguments) < 4:
             raise ValueError('command startup descriptors are missing')
-        root, writer = int(arguments[0]), int(arguments[1])
-        if root < 3 or writer < 3 or root == writer:
+        linux = sys.platform.startswith('linux')
+        root = None if not linux and arguments[0] == '-' else int(arguments[0])
+        writer = int(arguments[1])
+        if writer < 3 or (root is not None and (root < 3 or root == writer)):
             root = writer = None
             raise ValueError('command startup descriptors are invalid')
         # pass_fds makes the first exec possible; the second must not leak this
         # channel, and successful exec must give the waiting parent EOF.
         os.set_inheritable(writer, False)
-        os.set_inheritable(root, False)
+        if root is not None:
+            os.set_inheritable(root, False)
         cwd = None
         index = 2
         # Without the producer's list, import-created descriptors cannot be
@@ -159,20 +210,30 @@ def main(arguments) -> int:
         if not isinstance(inherited, list) or any(type(fd) is not int or fd < 0 for fd in inherited):
             raise ValueError('command inherited descriptors are invalid')
         allow_abstract_unix, rest = read_abstract_unix_launch_args(arguments[index + 2:])
+        if rest[:1] == ['--group-stop']:
+            selected_stop = int(rest[1])
+            if selected_stop < 3 or selected_stop in [root, writer] or inherited:
+                raise ValueError('invalid stdio group stop descriptor')
+            stop = selected_stop
+            os.set_inheritable(stop, False)
+            rest = rest[2:]
+        if root is None and stop is None:
+            raise ValueError('no state root or owned stdio group')
         if rest[:1] == ['--cwd']:
             cwd = rest[1]
             rest = rest[2:]
         if rest[:1] != ['--'] or not rest[1:]:
             raise ValueError('command is missing')
         command = rest[1:]
-        from . import runtime_isolations
-        selected, root = root, None
-        runtime_isolations.isolate_state_directory(selected)
-        if not allow_abstract_unix:
-            # Keep this in command protection setup, including the existing
-            # startup-report format. The final sweep also covers this import.
-            from . import landlock_bindings
-            landlock_bindings.restrict_abstract_unix_sockets()
+        if root is not None:
+            from . import runtime_isolations
+            selected, root = root, None
+            runtime_isolations.isolate_state_directory(selected)
+            if not allow_abstract_unix:
+                # Keep this in command protection setup, including the
+                # startup-report format. The final sweep covers this import.
+                from . import landlock_bindings
+                landlock_bindings.restrict_abstract_unix_sockets()
         stage = 'cwd'
         if cwd is not None:
             os.chdir(cwd)
@@ -187,7 +248,7 @@ def main(arguments) -> int:
         # library-owned resources usable here, but lend only the caller's
         # explicit descriptors to the target. Absent stdio can be reused too.
         streams = [sys.stdin, sys.stdout, sys.stderr]
-        for name in os.listdir('/proc/self/fd'):
+        for name in os.listdir('/proc/self/fd' if linux else '/dev/fd'):
             fd = int(name)
             keep = streams[fd] is not None if fd < 3 else fd in inherited
             try:
@@ -196,6 +257,8 @@ def main(arguments) -> int:
                 if error.errno != errno.EBADF:  # The enumeration's own fd is already closed.
                     raise
         stage = 'exec'
+        if stop is not None:
+            process_groups.fork_tool(stop, writer)
         os.execvpe(command[0], command, os.environ)
     except BaseException as error:
         if writer is not None:
@@ -211,7 +274,7 @@ def main(arguments) -> int:
         else:
             print('Could not start command: invalid startup arguments', file=sys.stderr)
     finally:
-        for fd in [root, writer]:
+        for fd in [root, writer, stop]:
             if fd is not None:
                 os.close(fd)
     # Do not flush a Python wrapper backed by a resource that reused absent

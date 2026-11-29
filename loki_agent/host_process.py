@@ -43,7 +43,7 @@ def label(signum) -> str:
     return signum.name
 
 
-async def create_exec(*command, owning=False, before_resume=None,
+async def create_exec(*command, owning=False, before_resume=None, owned_group=False,
                       state_directory=None, tool_command=None, allow_abstract_unix=False, **kwargs):
     """Preserve the caller's image/cwd; only trusted callers select authority."""
     if sys.platform == 'win32':
@@ -54,14 +54,16 @@ async def create_exec(*command, owning=False, before_resume=None,
     # then recheck after startup inside the existing unpublished-child rollback.
     if before_resume is not None:
         before_resume()
-    if sys.platform.startswith('linux') and not owning:
+    protect_state = sys.platform.startswith('linux') and not owning
+    if protect_state or owned_group:
         # Lifetime ownership and target argv do not grant authority. The
         # runtime chooses the state root, bootstrap image and socket permission.
-        if state_directory is None or not tool_command:
-            raise OSError(errno.EINVAL, 'command state protection is unavailable')
+        if not tool_command or (protect_state and state_directory is None) or (owned_group and owning):
+            raise OSError(errno.EINVAL, 'command protection or group ownership is unavailable')
         from . import tool_executions
         return await tool_executions.create_exec(
-            tool_command, state_directory, command, allow_abstract_unix=allow_abstract_unix,
+            tool_command, state_directory if protect_state else None, command,
+            allow_abstract_unix=allow_abstract_unix, owned_group=owned_group,
             before_publish=before_resume, **kwargs)
     return await create_posix_process(*command, before_publish=before_resume, **kwargs)
 
@@ -74,7 +76,7 @@ def release_group(process):
             close()
 
 
-async def create_posix_process(*command, on_cancel=None, after_spawn=None,
+async def create_posix_process(*command, on_cancel=None, after_spawn=None, stop_unpublished_group=None,
                                before_publish=None, stdin=None, stdout=None, stderr=None,
                                limit=64 * 1024, **options):
     """Own creation through optional startup checks, until the caller takes over.
@@ -121,7 +123,12 @@ async def create_posix_process(*command, on_cancel=None, after_spawn=None,
         return process
     except BaseException as error:
         try:
-            if isinstance(error, asyncio.CancelledError):
+            if stop_unpublished_group is not None:
+                # The live guardian, not the asyncio transport, stops this
+                # group. Let creation settle: cancelling it or closing its
+                # transport first could kill the guardian before it can act.
+                stop_unpublished_group()
+            elif isinstance(error, asyncio.CancelledError):
                 try:
                     if on_cancel is not None:
                         on_cancel()
@@ -140,7 +147,9 @@ async def create_posix_process(*command, on_cancel=None, after_spawn=None,
                     # startup publication. Only a group created by this launch
                     # is ours to retire; hooks otherwise keep their direct-child
                     # lifetime contract.
-                    if options.get('start_new_session'):
+                    if stop_unpublished_group is not None:
+                        await selected_process.wait()
+                    elif options.get('start_new_session'):
                         try:
                             os.killpg(selected_process.pid, signal.SIGKILL)
                         except ProcessLookupError:
