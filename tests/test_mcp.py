@@ -486,6 +486,15 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("invalid tool result", result["content"])
         self.assertEqual(peer.methods().count("tools/call"), 1)
 
+    def test_result_budget_does_not_skip_validation_of_later_blocks(self):
+        first = {"type": "text", "text": "x" * (mcp_tools._MAX_RESULT_CHARS + 1)}
+        with self.assertRaisesRegex(mcp_clients.McpError, "invalid text result"):
+            mcp_tools._project_result({"content": [first, {"type": "text"}]})
+        result = mcp_tools._project_result({"content": [first, {"type": "text", "text": "valid later text"}]})
+        self.assertTrue(result["ok"])
+        self.assertIn("[MCP result truncated.]", result["content"])
+        self.assertNotIn("valid later text", result["content"])
+
     async def test_cancelled_completed_dial_still_closes_writer(self):
         cancel = asyncio.Event()
         peer = WirePeer()

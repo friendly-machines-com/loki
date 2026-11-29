@@ -131,6 +131,7 @@ def _project_result(response):
         raise McpError("MCP server returned an invalid tool result")
     text = []
     non_text = False
+    truncated = False
     remaining = _MAX_RESULT_CHARS
     for block in content:
         if not isinstance(block, dict) or not isinstance(block.get("type"), str):
@@ -141,13 +142,18 @@ def _project_result(response):
         value = block.get("text")
         if not isinstance(value, str):
             raise McpError("MCP server returned an invalid text result")
+        # Truncation is presentation only; validate every block, including
+        # those that won't contribute text to the bounded result.
+        if truncated:
+            continue
         if text:
             remaining -= 1  # one newline between blocks
         if len(value) > remaining:
             if remaining > 0:
                 text.append(value[:remaining])
             text.append("[MCP result truncated.]")
-            break
+            truncated = True
+            continue
         text.append(value)
         remaining -= len(value)
     if non_text:
