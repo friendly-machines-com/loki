@@ -737,6 +737,17 @@ class OAuthToolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_incomplete_oauth_registration_fails_before_consent(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.closing(credential_storages.JsonCredentialStorage(directory)) as storage:
+            with mock.patch.object(authentication_commands.sys.stdin, "isatty", return_value=True), \
+                    mock.patch("builtins.input") as consent:
+                with self.assertRaisesRegex(credential_storages.CredentialStorageError, "requires --issuer, --client-id, and --callback-port"):
+                    await authentication_commands.run([
+                        "mcp", "add", "docs", "--url", RESOURCE, "--tool", "search", "--auth", "oauth", "--issuer", ISSUER,
+                    ], storage=storage)
+            consent.assert_not_called()
+            self.assertIsNone(storage.load_mcp_profile("docs"))
+
     async def test_cli_approval_login_scope_review_and_local_logout(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.closing(credential_storages.JsonCredentialStorage(directory)) as storage:
             out = io.StringIO()

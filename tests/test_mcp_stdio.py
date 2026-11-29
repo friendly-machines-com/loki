@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 from loki_agent import authentication_commands, credential_capabilities, credential_storages, credential_supervisors
-from loki_agent import host_process, mcp_messages, mcp_profiles, mcp_tools, private_files, process_groups, sessions
+from loki_agent import host_process, mcp_authorizations, mcp_messages, mcp_profiles, mcp_tools, oauth_logins
+from loki_agent import private_files, process_groups, sessions
 from loki_agent.credentials import CredentialStore
 
 
@@ -83,20 +84,25 @@ class StdioApprovalTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory, contextlib.closing(credential_storages.JsonCredentialStorage(directory)) as storage:
             commands = [sys.executable, "--literal", "two words"]
             output = io.StringIO()
+            arguments = ["mcp", "add-stdio", "local", "--cwd", directory, "--tool", "check", "--", *commands]
             with contextlib.redirect_stdout(output), \
                     mock.patch.object(authentication_commands.sys.stdin, "isatty", return_value=True), \
-                    mock.patch("builtins.input", return_value="yes"), \
+                    mock.patch("builtins.input", side_effect=["no", "yes"]), \
                     mock.patch.object(authentication_commands.getpass, "getpass", side_effect=AssertionError("stdio requests no secret")):
-                status = await authentication_commands.run([
-                    "mcp", "add-stdio", "local", "--cwd", directory, "--tool", "check", "--", *commands,
-                ], storage=storage)
-                self.assertEqual(status, 0)
+                self.assertEqual(await authentication_commands.run(arguments, storage=storage), 1)
+                self.assertIsNone(storage.load_mcp_profile("local"))
+                self.assertEqual(await authentication_commands.run(arguments, storage=storage), 0)
                 self.assertEqual(await authentication_commands.run(["mcp", "list"], storage=storage), 0)
             self.assertIn("(stdio)", output.getvalue())
             stored = storage.load_mcp_profile("local")
-            self.assertEqual(stored.profile.argv, commands)
-            self.assertEqual(stored.profile.cwd, directory)
-            self.assertIsNone(stored.profile.credential)
+            if stored is None:
+                self.fail("stdio approval was not stored")
+            profile = stored.profile
+            if not isinstance(profile, mcp_profiles.McpStdioProfile):
+                self.fail("local approval was not stored as stdio")
+            self.assertEqual(profile.argv, commands)
+            self.assertEqual(profile.cwd, directory)
+            self.assertIsNone(profile.credential)
             self.assertIsNone(stored.secret)
             root = credential_supervisors.CredentialSupervisor(CredentialStore({}), storage)
             for profiles in [[], storage.load_mcp_profiles()]:
@@ -111,6 +117,16 @@ class StdioApprovalTests(unittest.IsolatedAsyncioTestCase):
                         await client.close()
                 finally:
                     await delegation.close()
+
+    async def test_stdio_approval_cannot_start_oauth_discovery(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.closing(credential_storages.JsonCredentialStorage(directory)) as storage:
+            profile = approval([sys.executable], directory)
+            await storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(profile, None))
+            with mock.patch.object(authentication_commands.sys.stdin, "isatty", return_value=True), \
+                    mock.patch.object(mcp_authorizations, "discover", new=mock.AsyncMock()) as discover:
+                with self.assertRaisesRegex(oauth_logins.OAuthLoginError, "no approved MCP OAuth server"):
+                    await authentication_commands.run(["mcp", "login", "local"], storage=storage)
+            discover.assert_not_awaited()
 
     def test_approved_command_is_a_snapshot_not_a_borrowed_list(self):
         supplied = [sys.executable, "literal argument"]

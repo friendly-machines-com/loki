@@ -134,13 +134,14 @@ class McpProfile:
         return data
 
     @property
-    def credential(self):
+    def credential(self) -> CredentialRef | None:
         return None if self.auth_mode == "none" else CredentialRef.mcp_http(self.binding_id)
 
-    def auth_spec(self):
-        if self.credential is None:
+    def auth_spec(self) -> AuthSpec | None:
+        credential = self.credential
+        if credential is None:
             return None
-        return AuthSpec(self.credential, "custom" if self.header_name else "bearer",
+        return AuthSpec(credential, "custom" if self.header_name else "bearer",
                         self.header_name, frozenset([self.url]))
 
 

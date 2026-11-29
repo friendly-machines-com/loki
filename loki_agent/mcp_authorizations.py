@@ -67,7 +67,7 @@ async def _metadata(candidates, purpose, request):
     raise OAuthLoginError(f"MCP {purpose} was not found")
 
 
-async def _challenge(profile, stream):
+async def _challenge(profile: mcp_profiles.McpProfile, stream) -> dict[str, str]:
     # Probe without a credential or tool call. In auto mode the same rejected
     # discovery response that permits a connection to use initialize permits
     # OAuth to seek the legacy server's challenge there, on the same endpoint.
@@ -103,13 +103,13 @@ class McpAuthorization:
     supported_scopes: frozenset[str]
 
 
-def _scope_string(value):
+def _scope_string(value: object) -> frozenset[str]:
     if not isinstance(value, str):
         raise ValueError("invalid scope string")
     return mcp_profiles.oauth_scopes(value.split(" "))
 
 
-async def discover(profile, settings, *, request=None, stream=None):
+async def discover(profile: mcp_profiles.McpProfile, settings: mcp_profiles.McpOAuthSettings, *, request=None, stream=None) -> McpAuthorization:
     request = request or http_client.async_http_request
     challenge = await _challenge(profile, stream or http_client.async_http_stream)
     if "resource_metadata" in challenge:
@@ -184,7 +184,10 @@ def _tokens(response, scopes, *, allow_default_scopes=False, now=None):
         raise OAuthLoginError("MCP authorization server returned invalid tokens or unexpected scopes") from None
 
 
-async def start_login(profile, settings, authorization, scopes, *, request=None):
+async def start_login(
+        profile: mcp_profiles.McpProfile, settings: mcp_profiles.McpOAuthSettings,
+        authorization: McpAuthorization, scopes: frozenset[str], *, request=None,
+):
     endpoint = _on_origin(authorization.token_endpoint, settings.issuer, "token endpoint")
     authorization_url = _on_origin(authorization.authorization_endpoint, settings.issuer, "authorization endpoint")
 
@@ -216,7 +219,10 @@ async def start_login(profile, settings, authorization, scopes, *, request=None)
     )
 
 
-async def refresh(profile, settings, grant, *, request=None, now=None):
+async def refresh(
+        profile: mcp_profiles.McpProfile, settings: mcp_profiles.McpOAuthSettings,
+        grant: mcp_profiles.McpOAuthGrant, *, request=None, now=None,
+) -> mcp_profiles.McpOAuthTokens:
     try:
         endpoint = _on_origin(grant.token_endpoint, settings.issuer, "token endpoint")
     except OAuthLoginError:

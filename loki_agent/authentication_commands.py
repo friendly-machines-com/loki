@@ -85,9 +85,73 @@ def _parser(program):
     return parser
 
 
-async def _manage_mcp(arguments, storage):
-    # Only the out-of-session command can approve these bindings. Model/provider
-    # destination prompts can neither create nor widen a remote tool grant.
+def _confirm_mcp_approval(
+        profile: mcp_profiles.McpServerProfile, storage: credential_storages.JsonCredentialStorage,
+        details: list[str],
+) -> bool:
+    # Only the out-of-session command can approve these bindings. Share the
+    # consent step, not transport selection or secret collection.
+    if not sys.stdin.isatty():
+        raise ValueError("MCP server approval requires an interactive terminal")
+    if storage.load_mcp_profile(profile.server_id) is not None:
+        raise ValueError("MCP server already exists; remove it before adding it again")
+    for line in details:
+        print(line)
+    print(f"Allow these tools to receive data and act: {', '.join(sorted(profile.tools))}")
+    if input("Approve this server? [y/N] ").strip().lower() in {"y", "yes"}:
+        return True
+    print("MCP server not approved.")
+    return False
+
+
+async def _approve_mcp_http(arguments, storage: credential_storages.JsonCredentialStorage, binding: str, tools: frozenset[str]) -> int:
+    profile = mcp_profiles.McpProfile(arguments.server_id, binding, arguments.url,
+                                      arguments.auth, arguments.header_name, tools, arguments.protocol)
+    issuer = arguments.issuer
+    client_id = arguments.client_id
+    callback_port = arguments.callback_port
+    registration = None
+    if profile.auth_mode == "oauth":
+        if not isinstance(issuer, str) or not isinstance(client_id, str) or type(callback_port) is not int:
+            raise ValueError("MCP OAuth requires --issuer, --client-id, and --callback-port")
+        registration = mcp_profiles.McpOAuthSettings(issuer, client_id, callback_port)
+    elif any(item is not None for item in [issuer, client_id, callback_port]):
+        raise ValueError("MCP OAuth registration options require --auth oauth")
+
+    auth = profile.header_name or profile.auth_mode
+    details = [f"MCP endpoint: {profile.url}", f"Authentication: {auth}"]
+    if registration is not None:
+        details.append(f"OAuth issuer: {registration.issuer}")
+        redirect = mcp_profiles.oauth_redirect_uri(registration.issuer, registration.callback_port)
+        details.append(f"Registered redirect URI: {redirect}")
+    if not _confirm_mcp_approval(profile, storage, details):
+        return 1
+
+    secret = None
+    if profile.auth_mode in ["bearer", "header"]:
+        # getpass otherwise falls back to visible input on some terminals.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            secret = getpass.getpass("MCP credential: ")
+    await storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(profile, secret, registration))
+    if registration is not None:
+        print(f"MCP server approved. Use auth mcp login {profile.server_id} before starting Loki.")
+    else:
+        print(f"MCP server approved. In a new Loki runtime, use /mcp connect {profile.server_id}.")
+    return 0
+
+
+async def _approve_mcp_stdio(arguments, storage: credential_storages.JsonCredentialStorage, binding: str, tools: frozenset[str]) -> int:
+    profile = mcp_profiles.McpStdioProfile(arguments.server_id, binding, arguments.argv, arguments.cwd, tools)
+    details = [f"MCP stdio command: {json.dumps(profile.argv)}", f"Working directory: {json.dumps(profile.cwd)}"]
+    if not _confirm_mcp_approval(profile, storage, details):
+        return 1
+    await storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(profile, None))
+    print(f"MCP server approved. In a new Loki runtime, use /mcp connect {profile.server_id}.")
+    return 0
+
+
+async def _manage_mcp(arguments, storage: credential_storages.JsonCredentialStorage) -> int:
     if arguments.mcp_command == "list":
         profiles = storage.load_mcp_profiles()
         if not profiles:
@@ -116,50 +180,15 @@ async def _manage_mcp(arguments, storage):
             removed = await storage.remove_mcp_profile(arguments.server_id)
             print("Removed MCP server. Disconnect it in any open chats." if removed else "No such MCP server.")
             return 0 if removed else 1
-        if len(set(arguments.tool)) != len(arguments.tool):
+        if arguments.mcp_command not in ["add", "add-stdio"]:
+            raise ValueError("unknown MCP management command")
+        tools: frozenset[str] = frozenset(arguments.tool)
+        if len(tools) != len(arguments.tool):
             raise ValueError("approve each MCP tool only once")
         binding = secrets.token_hex(16)
-        tools = frozenset(arguments.tool)
-        settings = None
-        local = arguments.mcp_command == "add-stdio"
-        if local:
-            profile = mcp_profiles.McpStdioProfile(arguments.server_id, binding, arguments.argv, arguments.cwd, tools)
-        else:
-            profile = mcp_profiles.McpProfile(arguments.server_id, binding, arguments.url,
-                                              arguments.auth, arguments.header_name, tools, arguments.protocol)
-            if profile.auth_mode == "oauth":
-                settings = mcp_profiles.McpOAuthSettings(arguments.issuer, arguments.client_id, arguments.callback_port)
-            elif any(item is not None for item in [arguments.issuer, arguments.client_id, arguments.callback_port]):
-                raise ValueError("MCP OAuth registration options require --auth oauth")
-        if not sys.stdin.isatty():
-            raise ValueError("MCP server approval requires an interactive terminal")
-        if storage.load_mcp_profile(profile.server_id) is not None:
-            raise ValueError("MCP server already exists; remove it before adding it again")
-        if local:
-            print(f"MCP stdio command: {json.dumps(profile.argv)}")
-            print(f"Working directory: {json.dumps(profile.cwd)}")
-        else:
-            auth = profile.header_name if profile.header_name else profile.auth_mode
-            print(f"MCP endpoint: {profile.url}\nAuthentication: {auth}")
-        if settings is not None:
-            print(f"OAuth issuer: {settings.issuer}")
-            print(f"Registered redirect URI: {mcp_profiles.oauth_redirect_uri(settings.issuer, settings.callback_port)}")
-        print(f"Allow these tools to receive data and act: {', '.join(sorted(profile.tools))}")
-        if input("Approve this server? [y/N] ").strip().lower() not in {"y", "yes"}:
-            print("MCP server not approved.")
-            return 1
-        secret = None
-        if not local and profile.auth_mode in ["bearer", "header"]:
-            # getpass otherwise falls back to visible input on some terminals.
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                secret = getpass.getpass("MCP credential: ")
-        await storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(profile, secret, settings))
-        if settings is not None:
-            print(f"MCP server approved. Use auth mcp login {profile.server_id} before starting Loki.")
-        else:
-            print(f"MCP server approved. In a new Loki runtime, use /mcp connect {profile.server_id}.")
-        return 0
+        if arguments.mcp_command == "add-stdio":
+            return await _approve_mcp_stdio(arguments, storage, binding, tools)
+        return await _approve_mcp_http(arguments, storage, binding, tools)
     except getpass.GetPassWarning:
         raise credential_storages.CredentialStorageError("masked input is unavailable") from None
     except EOFError:
@@ -200,32 +229,38 @@ async def _complete_browser_login(login, *, no_browser, provider):
         await login.aclose()
 
 
-async def _login_mcp(arguments, storage):
+async def _login_mcp(arguments, storage: credential_storages.JsonCredentialStorage) -> int:
     if not sys.stdin.isatty():
         raise oauth_logins.OAuthLoginError("MCP sign-in requires an interactive terminal")
+    not_approved = "no approved MCP OAuth server with that name"
     stored = storage.load_mcp_profile(arguments.server_id)
-    if stored is None or stored.oauth is None:
-        raise oauth_logins.OAuthLoginError("no approved MCP OAuth server with that name")
+    if stored is None:
+        raise oauth_logins.OAuthLoginError(not_approved)
+    profile = stored.profile
+    registration = stored.oauth
+    if not isinstance(profile, mcp_profiles.McpProfile) or registration is None:
+        raise oauth_logins.OAuthLoginError(not_approved)
     requested = mcp_profiles.oauth_scopes(arguments.scope or [])
-    authorization = await mcp_authorizations.discover(stored.profile, stored.oauth)
+    authorization = await mcp_authorizations.discover(profile, registration)
     scopes = (requested or authorization.supported_scopes) | authorization.challenged_scopes
-    if stored.grant is not None:
+    grant = stored.grant
+    if grant is not None:
         # Refresh may have removed the token bytes, but not consent. Unknown
         # legacy consent cannot be silently replaced with a smaller grant.
-        previous_scopes = stored.grant.approved_scopes()
+        previous_scopes = grant.approved_scopes()
         if previous_scopes is None:
             raise oauth_logins.OAuthLoginError("Previous MCP scopes are unknown; sign out before starting a new grant")
         scopes = scopes | previous_scopes
     mcp_profiles.oauth_scopes(list(scopes))
-    print(f"MCP endpoint: {stored.profile.url}\nOAuth issuer: {stored.oauth.issuer}")
+    print(f"MCP endpoint: {profile.url}\nOAuth issuer: {registration.issuer}")
     print("Requested scopes: " + (", ".join(sorted(scopes)) if scopes else "authorization server defaults"))
     if input("Continue to browser authorization? [y/N] ").strip().lower() not in {"y", "yes"}:
         print("MCP sign-in cancelled.")
         return 1
-    login = await mcp_authorizations.start_login(stored.profile, stored.oauth, authorization, scopes)
+    login = await mcp_authorizations.start_login(profile, registration, authorization, scopes)
     tokens = await _complete_browser_login(login, no_browser=arguments.no_browser, provider="MCP")
     await storage.store_mcp_login(stored, authorization.token_endpoint, tokens)
-    print(f"MCP sign-in saved for {stored.profile.server_id}. Start a new Loki runtime to use it.")
+    print(f"MCP sign-in saved for {profile.server_id}. Start a new Loki runtime to use it.")
     return 0
 
 

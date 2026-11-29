@@ -20,7 +20,7 @@ import contextlib
 import sys
 from dataclasses import dataclass
 
-from . import connections, credential_capabilities, host_ipc, protocols
+from . import connections, credential_capabilities, host_ipc, mcp_profiles, protocols
 from . import runtime_isolation
 from .authentications import CredentialBroker
 from .credential_errors import CredentialStorageError
@@ -131,7 +131,7 @@ class CredentialSupervisor:
             except CredentialStorageError:
                 print("Could not load approved MCP servers. Check 'loki auth mcp list'.", file=sys.stderr)
             for profile in profiles or []:
-                if profile.credential is not None:
+                if isinstance(profile, mcp_profiles.McpProfile) and profile.credential is not None:
                     self.broker.install_mcp_http(profile)
         delegation = await self.delegate(manage_approvals=interactive, profiles=profiles)
         process = None
