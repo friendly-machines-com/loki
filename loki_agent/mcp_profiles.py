@@ -244,7 +244,8 @@ class McpOAuthTokens:
     def __post_init__(self):
         if (not _visible_ascii(self.access_token, max_size=MAX_SECRET_BYTES)
                 or not _BEARER.fullmatch(self.access_token)
-                or (self.refresh_token is not None and not _visible_ascii(self.refresh_token, max_size=MAX_SECRET_BYTES))):
+                or (self.refresh_token is not None and (
+                    self.refresh_token == self.access_token or not _visible_ascii(self.refresh_token, max_size=MAX_SECRET_BYTES)))):
             raise ValueError("invalid MCP OAuth tokens")
         if self.expires_at is not None and (type(self.expires_at) not in [int, float]
                                             or not 0 <= self.expires_at <= 1e15 or not math.isfinite(self.expires_at)):

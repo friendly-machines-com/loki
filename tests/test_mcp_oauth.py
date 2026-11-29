@@ -511,6 +511,12 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(authentications.RefreshIndeterminateError):
             await mcp_authorizations.refresh(self.approved, settings(), self.grant, request=request)
 
+    async def test_refresh_cannot_publish_a_refresh_secret_as_access(self):
+        for access, refresh in [["equal-fixture", "equal-fixture"], ["refresh-one", "new-refresh"]]:
+            reply = json_response(TOKEN_URL, {"token_type": "Bearer", "access_token": access, "refresh_token": refresh})
+            with self.subTest(access=access), self.assertRaises(authentications.RefreshIndeterminateError):
+                await mcp_authorizations.refresh(self.approved, settings(), self.grant, request=mock.AsyncMock(return_value=reply))
+
     async def test_expired_access_token_refreshes_without_a_rejection(self):
         await self.storage.remove_mcp_login("docs")
         active = await self.storage.store_mcp_login(self.initial, TOKEN_URL, tokens(expiry=20))
