@@ -31,7 +31,7 @@ class BufferedReader:
     def at_eof(self):
         return self._eof and not self._buffer
 
-    async def read(self, size=-1):
+    async def read(self, size: int = -1) -> bytes:
         if not size:
             return b''
         if size < 0:
@@ -44,7 +44,7 @@ class BufferedReader:
         del self._buffer[:size]
         return result
 
-    async def readline(self):
+    async def readline(self) -> bytes:
         while True:
             end = self._buffer.find(b'\n')
             if end >= 0:

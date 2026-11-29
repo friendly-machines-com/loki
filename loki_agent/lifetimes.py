@@ -1,6 +1,11 @@
 """Completion of cleanup which still owns resources after caller cancellation."""
 
 import asyncio
+from collections.abc import Callable, Coroutine
+from typing import Any, TypeVar
+
+
+_Result = TypeVar("_Result")
 
 
 async def finish_cleanup(cleanup, *, preserve_failure=False):
@@ -36,7 +41,9 @@ class OperationCancelled(Exception):
     """The operation's owner withdrew interest, not an asyncio task cancellation."""
 
 
-async def wait_with_cancel(operation, timeout, cancel_check):
+async def wait_with_cancel(
+        operation: Coroutine[Any, Any, _Result], timeout: float | None, cancel_check: Callable[[], bool],
+) -> _Result:
     """Own one I/O operation until completion or abandonment.
 
     HTTP and stdio need the same cooperative cancellation gate. A caller may

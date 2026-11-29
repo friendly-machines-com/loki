@@ -250,6 +250,22 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checks, 2)
         self.assertEqual(self.processes, [])
 
+    async def test_launch_without_all_pipes_is_retired_before_catalog_publication(self):
+        native = self.spawn
+
+        async def missing_stdout(*argv, **options):
+            process = await native(*argv, **options)
+            process.stdout = None
+            return process
+
+        with mock.patch.object(self, "spawn", new=missing_stdout):
+            owner, _session = self.owner()
+        with self.assertRaisesRegex(mcp_messages.McpError, "pipes are unavailable"):
+            await owner.connect("local", lambda: False)
+        self.assertFalse(owner.tool_entries())
+        self.assertEqual(len(self.processes), 1)
+        self.assertIsNotNone(self.processes[0].returncode)
+
     async def test_malformed_child_output_retires_the_connection(self):
         owner, _session = self.owner()
         await owner.connect("local", lambda: False)
