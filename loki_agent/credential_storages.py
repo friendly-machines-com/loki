@@ -645,6 +645,8 @@ class JsonCredentialStorage:
                 if not isinstance(record["grant"], dict):
                     raise ValueError("invalid MCP grant fields")
                 fields = dict(record["grant"])
+                if "retained_scopes" in fields:
+                    fields["retained_scopes"] = mcp_profiles.oauth_scopes(fields["retained_scopes"])
                 raw = fields.pop("tokens", None)
                 tokens = None
                 if raw is not None:
@@ -668,6 +670,8 @@ class JsonCredentialStorage:
                                "expires_at": tokens.expires_at, "scopes": sorted(tokens.scopes)}
         if grant.refresh_slot is not None:
             value["refresh_slot"] = grant.refresh_slot
+        if grant.retained_scopes is not None:
+            value["retained_scopes"] = sorted(grant.retained_scopes)
         return value
 
     def load_mcp_profiles(self):
@@ -778,6 +782,23 @@ class JsonCredentialStorage:
                     return slot
         raise authentications.RefreshTransientError("Too many MCP refreshes in progress", request_may_have_been_sent=False)
 
+    def _retire_mcp_slot_markers(self, document, slot):
+        # Only under both the document lock and a newly acquired slot lock.
+        # An old marker naming this now-free slot is a crash residue, not an
+        # owner. Publish its retirement with the new claim so no waiter can
+        # interpret the next grant's native lock as the previous exchange.
+        for name, record in self._mcp_records(document).items():
+            fields = record.get("grant") if isinstance(record, dict) else None
+            if not isinstance(fields, dict) or fields.get("state") != "refreshing" or fields.get("refresh_slot") != slot:
+                continue
+            try:
+                grant = self._mcp_record(name, record).grant
+            except CredentialStorageError:
+                continue  # An invalid record cannot have a lease waiter.
+            if grant is not None:
+                retired = replace(grant, generation=self._next_revision(document), state="reauth-required", refresh_slot=None)
+                record["grant"] = self._mcp_grant_data(retired)
+
     async def _wait_mcp_attempt(self, profile, grant):
         if grant.refresh_slot is None:
             raise authentications.RefreshPermanentError("An interrupted MCP refresh requires login")
@@ -817,8 +838,12 @@ class JsonCredentialStorage:
                         if grant.active_tokens().refresh_token is None:
                             raise authentications.RefreshPermanentError("MCP sign-in must be renewed")
                         slot = await self._claim_mcp_slot(owner)
+                        self._retire_mcp_slot_markers(document, slot)
                         attempt = self._next_revision(document)
-                        marker = replace(grant, generation=attempt, state="refreshing", tokens=None, refresh_slot=slot)
+                        marker = replace(
+                            grant, generation=attempt, state="refreshing", tokens=None, refresh_slot=slot,
+                            retained_scopes=grant.active_tokens().scopes,
+                        )
                         self._mcp_records(document)[profile.server_id]["grant"] = self._mcp_grant_data(marker)
                         self._write_document_at(directory_fd, document)
                     return await self._exchange_mcp_attempt(current, marker, refresh)
@@ -870,7 +895,7 @@ class JsonCredentialStorage:
             # incrementing it would let callers mistake an old token for a new one.
             selected = previous.grant if restore else replace(
                 marker, generation=revision, state="active" if tokens is not None else "reauth-required",
-                tokens=tokens, refresh_slot=None,
+                tokens=tokens, refresh_slot=None, retained_scopes=marker.retained_scopes if tokens is None else None,
             )
             self._mcp_records(document)[current.profile.server_id]["grant"] = self._mcp_grant_data(selected)
             self._write_document_at(directory_fd, document)

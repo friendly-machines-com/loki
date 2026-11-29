@@ -401,6 +401,74 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await self._retire(tasks)
 
+    async def test_reclaimed_slot_retires_the_orphan_before_another_exchange(self):
+        async with self.storage._locked_document() as [directory, document]:
+            marker = replace(self.grant, state="refreshing", tokens=None, refresh_slot=0, retained_scopes=SCOPES,
+                             generation=self.storage._next_revision(document))
+            document['mcp_servers']['docs']['grant'] = self.storage._mcp_grant_data(marker)
+            self.storage._write_document_at(directory, document)
+        other = replace(self.approved, server_id="other", binding_id="d" * 32)
+        await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(other, None, settings()))
+        grant = await self.storage.store_mcp_login(self.storage.load_mcp_profile("other"), TOKEN_URL, tokens())
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def refresh(*_args):
+            entered.set()
+            await release.wait()
+            return tokens("new-for-other")
+
+        task = asyncio.create_task(self.storage.mcp_oauth_for_lease(other, grant.grant_id, grant.generation, refresh=refresh))
+        reached = asyncio.create_task(entered.wait())
+        try:
+            await asyncio.wait({task, reached}, return_when=asyncio.FIRST_COMPLETED)
+            self.assertTrue(entered.is_set())
+            retired = self.storage.load_mcp_profile("docs").grant
+            live = self.storage.load_mcp_profile("other").grant
+            self.assertEqual(live.refresh_slot, 0)
+            self.assertEqual(retired.state, "reauth-required")
+            self.assertIsNone(retired.refresh_slot)
+            self.assertEqual(retired.approved_scopes(), SCOPES)
+            with self.assertRaises(authentications.RefreshPermanentError):
+                await self.storage.mcp_oauth_for_lease(self.approved, self.grant.grant_id, None)
+            self.assertFalse(task.done())
+            release.set()
+            await task
+        finally:
+            release.set()
+            await self._retire([task, reached])
+
+    async def test_login_retains_prior_scope_while_refresh_has_no_token_bytes(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def refresh(*_args):
+            entered.set()
+            await release.wait()
+            return tokens("renewed")
+
+        task = asyncio.create_task(self.storage.mcp_oauth_for_lease(
+            self.approved, self.grant.grant_id, self.grant.generation, refresh=refresh,
+        ))
+        reached = asyncio.create_task(entered.wait())
+        try:
+            await asyncio.wait({task, reached}, return_when=asyncio.FIRST_COMPLETED)
+            self.assertTrue(entered.is_set())
+            self.assertIsNone(self.storage.load_mcp_profile("docs").grant.tokens)
+            authorization = mcp_authorizations.McpAuthorization(AUTHORIZE_URL, TOKEN_URL, True, frozenset(), frozenset())
+            browser = mock.AsyncMock()
+            with mock.patch.object(authentication_commands.sys.stdin, "isatty", return_value=True), \
+                    mock.patch.object(mcp_authorizations, "discover", new=mock.AsyncMock(return_value=authorization)), \
+                    mock.patch.object(mcp_authorizations, "start_login", new=browser) as start, \
+                    mock.patch("builtins.input", return_value="no"), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                code = await authentication_commands.run(["mcp", "login", "docs", "--scope", "docs.extra"], storage=self.storage)
+            self.assertEqual(code, 1)
+            start.assert_not_awaited()
+            self.assertIn("Requested scopes: docs.extra, docs.read", stdout.getvalue())
+            release.set()
+            await task
+        finally:
+            release.set()
+            await self._retire([task, reached])
+
     async def test_repeated_logins_reuse_refresh_lock_slots(self):
         grant = self.grant
         for _ in range(3):
@@ -443,7 +511,9 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.storage.load_mcp_profile("docs").grant, self.grant)
         with self.assertRaises(authentications.RefreshIndeterminateError):
             await self.storage.mcp_oauth_for_lease(self.approved, self.grant.grant_id, self.grant.generation, refresh=refresh)
-        self.assertIsNone(self.storage.load_mcp_profile("docs").grant.tokens)
+        inactive = self.storage.load_mcp_profile("docs").grant
+        self.assertIsNone(inactive.tokens)
+        self.assertEqual(inactive.approved_scopes(), SCOPES)
         with self.assertRaises(authentications.RefreshPermanentError):
             await self.storage.mcp_oauth_for_lease(self.approved, self.grant.grant_id, self.grant.generation, refresh=refresh)
         self.assertEqual(refresh.await_count, 2)

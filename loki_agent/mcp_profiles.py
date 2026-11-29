@@ -266,6 +266,9 @@ class McpOAuthGrant:
     tokens: McpOAuthTokens | None
     # Only a durable in-flight marker refers to a live, bounded lock slot.
     refresh_slot: int | None = None
+    # Token-free markers keep consent, not credential bytes. Active grants
+    # already have this fact in their token response; don't store it twice.
+    retained_scopes: frozenset[str] | None = None
 
     def __post_init__(self):
         if (not isinstance(self.grant_id, str) or not _BINDING_ID.fullmatch(self.grant_id)
@@ -277,6 +280,15 @@ class McpOAuthGrant:
                     or not 0 <= self.refresh_slot < MAX_PROFILES))):
             raise ValueError("invalid MCP OAuth grant")
         validate_https_url(self.token_endpoint)
+        if self.retained_scopes is not None:
+            if self.state == "active" or not isinstance(self.retained_scopes, frozenset):
+                raise ValueError("invalid retained MCP grant scopes")
+            oauth_scopes(list(self.retained_scopes))
+
+    def approved_scopes(self) -> frozenset[str] | None:
+        # A marker written before consent retention has no recoverable scope
+        # information. Unknown is not the same as an explicitly empty grant.
+        return self.tokens.scopes if self.tokens is not None else self.retained_scopes
 
     def active_tokens(self) -> McpOAuthTokens:
         # Markers and retired grants have no leaseable bytes by construction.

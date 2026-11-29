@@ -100,7 +100,8 @@ async def _manage_mcp(arguments, storage):
             if status == "oauth":
                 stored = storage.load_mcp_profile(profile.server_id)
                 grant = stored.grant if stored is not None and stored.profile == profile else None
-                status = "OAuth; signed in" if grant is not None and grant.state == "active" else "OAuth; sign-in required"
+                state = None if grant is None else grant.state
+                status = {"active": "OAuth; signed in", "refreshing": "OAuth; refresh pending"}.get(state, "OAuth; sign-in required")
             print(f"{profile.server_id}: {profile.url} ({status}) — {', '.join(sorted(profile.tools))}")
         return 0
     try:
@@ -208,10 +209,13 @@ async def _login_mcp(arguments, storage):
     requested = mcp_profiles.oauth_scopes(arguments.scope or [])
     authorization = await mcp_authorizations.discover(stored.profile, stored.oauth)
     scopes = (requested or authorization.supported_scopes) | authorization.challenged_scopes
-    if stored.grant is not None and stored.grant.tokens is not None:
-        # Step-up is explicit and preserves this login's existing scopes. To
-        # start over with a smaller grant, sign out locally first.
-        scopes = scopes | stored.grant.tokens.scopes
+    if stored.grant is not None:
+        # Refresh may have removed the token bytes, but not consent. Unknown
+        # legacy consent cannot be silently replaced with a smaller grant.
+        previous_scopes = stored.grant.approved_scopes()
+        if previous_scopes is None:
+            raise oauth_logins.OAuthLoginError("Previous MCP scopes are unknown; sign out before starting a new grant")
+        scopes = scopes | previous_scopes
     mcp_profiles.oauth_scopes(list(scopes))
     print(f"MCP endpoint: {stored.profile.url}\nOAuth issuer: {stored.oauth.issuer}")
     print("Requested scopes: " + (", ".join(sorted(scopes)) if scopes else "authorization server defaults"))
