@@ -2,14 +2,16 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 from loki_agent import authentication_commands, authentications, connections
 from loki_agent import credential_capabilities, credential_storages, credential_supervisors
 from loki_agent import formats, http_client, loki, mcp_clients, mcp_profiles, mcp_tools
-from loki_agent import runtime_isolation, sessions, terminal_frontend, tool_runtime
+from loki_agent import runtime_isolation, savefiles, sessions, terminal_frontend, tool_runtime
 from loki_agent.credentials import CredentialInventory, CredentialStore
 
 
@@ -153,8 +155,38 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(credential_capabilities.CapabilityError):
             await client.lease(approved.credential, URL + "/other")
         self.assertEqual((await client.lease(approved.credential, URL)).value, TOKEN)
-        await self.storage.remove_mcp_profile("docs")
-        await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(profile(binding="f" * 32), "new-token"))
+
+        # Even when a provider credential is valid for this URL, it cannot
+        # stand in for a separate, typed MCP approval.
+        await client.approve_destinations(provider, [URL])
+        self.assertEqual((await client.lease(provider, URL)).value, "provider-key")
+        with self.assertRaises(ValueError):
+            mcp_profiles.profile_from_metadata(dict(approved.to_metadata(), credential_ref=provider.encode()))
+
+        def redirected(message):
+            if message.get("method") == "tools/call":
+                return response(status=307, headers={"Location": "https://other.example.invalid/mcp"})
+            return WirePeer.standard(message)
+
+        peer = WirePeer(redirected)
+        transport = mcp_clients.McpHttpClient(approved, client)
+        patched = mcp_clients.McpHttpClient(replace(approved, url=URL + "/other"), client)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            await transport.discover(lambda: False)
+            with self.assertRaisesRegex(mcp_clients.McpError, "HTTP 307"):
+                await transport.call_tool("search", {"query": "test"}, lambda: False)
+            sent = len(peer.requests)
+            self.assertEqual(peer.methods().count("tools/call"), 1)
+            self.assertEqual({dial["host"] for dial in peer.dials}, {"docs.example.invalid"})
+            self.assertTrue(all(request["headers"]["authorization"] == f"Bearer {TOKEN}" for request in peer.requests))
+            with self.assertRaises(mcp_clients.McpError):
+                await patched.discover(lambda: False)
+            await self.storage.remove_mcp_profile("docs")
+            await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(profile(binding="f" * 32), "new-token"))
+            with self.assertRaises(mcp_clients.McpError):
+                await transport.call_tool("search", {"query": "test"}, lambda: False)
+            self.assertEqual(len(peer.requests), sent)
+            self.assertEqual(len(peer.dials), sent)
         with self.assertRaisesRegex(credential_capabilities.CapabilityError, "removed or changed"):
             await client.lease(approved.credential, URL)
 
@@ -235,6 +267,43 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class McpHttpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_june_pin_supports_default_annotation_without_inserting_values(self):
+        # Actual Microsoft Learn discovery returned this revision and schema.
+        june = "2025-06-18"
+        approved = replace(profile(auth="none"), protocol=june)
+        tool = {"name": "search", "inputSchema": {"type": "object", "properties": {
+            "query": {"type": "string", "default": None},
+        }}}
+
+        def handle(message):
+            if message["method"] == "initialize":
+                return response(rpc_response(message, {"protocolVersion": june, "capabilities": {"tools": {}}}),
+                                headers={"Mcp-Session-Id": SESSION_ID})
+            if message["method"] == "tools/list":
+                return response(rpc_response(message, {"tools": [tool]}))
+            return WirePeer.standard(message)
+
+        peer = WirePeer(handle)
+        owner = mcp_tools.McpConnections({"docs": approved}, None, lambda: True)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            await owner.connect("docs", lambda: False)
+            entry = next(iter(owner.tool_entries().values()))
+            self.assertNotIn("default", entry["schema"]["properties"]["query"])
+            result = await entry["async_handler"]({}, extra_context={})
+            self.assertTrue(result["ok"])
+        self.assertEqual(peer.methods(), ["initialize", "notifications/initialized", "tools/list", "tools/call"])
+        self.assertEqual(peer.requests[0]["message"]["params"]["protocolVersion"], june)
+        self.assertEqual(peer.requests[-1]["message"]["params"]["arguments"], {})
+        for request in peer.requests[1:]:
+            self.assertEqual(request["headers"]["mcp-protocol-version"], june)
+            self.assertEqual(request["headers"]["mcp-session-id"], SESSION_ID)
+        peer = WirePeer(handle)
+        pinned_november = mcp_clients.McpHttpClient(profile(auth="none"), None)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            with self.assertRaisesRegex(mcp_clients.McpError, "does not support protocol 2025-11-25"):
+                await pinned_november.discover(lambda: False)
+        self.assertEqual(peer.methods(), ["initialize"])
+
     async def test_broker_headers_session_and_sse_catalogue(self):
         approved = profile(auth="header", header="X-Api-Key", tools=["search", "read_file"])
         authority = mock.AsyncMock()
@@ -333,6 +402,75 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer.requests, [])
         self.assertEqual(peer.closed, 1)
 
+    async def _cancel_pending(self, started, cancel, operation):
+        task = asyncio.create_task(operation)
+        reached = asyncio.create_task(started.wait())
+        try:
+            await asyncio.wait({reached, task}, return_when=asyncio.FIRST_COMPLETED)
+            self.assertTrue(started.is_set(), "operation exited before reaching the pending I/O")
+            self.assertFalse(task.done())
+            cancel.set()
+            with self.assertRaises(mcp_clients.McpCancelled):
+                await task
+        finally:
+            for child in [reached, task]:
+                if not child.done():
+                    child.cancel()
+            await asyncio.gather(reached, task, return_exceptions=True)
+
+    async def test_cancellation_retires_a_pending_connect(self):
+        started, cancel, retired = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def connect(_host, _port, **_kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                retired.set()
+
+        client = mcp_clients.McpHttpClient(profile(auth="none"), None)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=connect):
+            await self._cancel_pending(started, cancel, client.discover(cancel.is_set))
+        self.assertTrue(retired.is_set())
+
+    async def test_cancellation_while_reading_a_tool_reply_does_not_resend_the_call(self):
+        started, cancel = asyncio.Event(), asyncio.Event()
+
+        def handle(message):
+            if message.get("method") == "tools/list":
+                return response(rpc_response(message, {"tools": [definition("update")]}))
+            if message.get("method") != "tools/call":
+                return WirePeer.standard(message)
+            return None
+
+        peer = WirePeer(handle)
+
+        async def connect(host, port, **kwargs):
+            reader, writer = await peer.connect(host, port, **kwargs)
+            read, write = reader.read, writer.write
+
+            async def read_body(size=-1):
+                if peer.methods()[-1] == "tools/call":
+                    started.set()
+                return await read(size)
+
+            def write_request(data):
+                write(data)
+                if peer.methods()[-1] == "tools/call":
+                    # Valid headers, no EOF: the body wait must be cancelled.
+                    reader.feed_data(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n")
+
+            reader.read = read_body
+            writer.write = write_request
+            return reader, writer
+
+        client = mcp_clients.McpHttpClient(profile(auth="none", tools=["update"]), None)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=connect):
+            self.assertEqual(set(await client.discover(lambda: False)), {"update"})
+            await self._cancel_pending(started, cancel, client.call_tool("update", {"query": "fixture"}, cancel.is_set))
+        self.assertEqual(peer.methods(), ["initialize", "notifications/initialized", "tools/list", "tools/call"])
+        self.assertEqual(peer.closed, len(peer.dials))
+
     async def test_cancel_during_read_does_not_publish_or_retry(self):
         cancel = asyncio.Event()
 
@@ -383,7 +521,7 @@ class McpToolLoopTests(unittest.IsolatedAsyncioTestCase):
             return response(rpc_response(message, {"content": [{"type": "text", "text": TOKEN}]}))
         return WirePeer.standard(message)
 
-    async def run_turn(self, *, mode="normal", prompt="Search the docs", hook_pipeline=None, before_call=None):
+    async def run_turn(self, *, mode="normal", prompt="Search the docs", hook_pipeline=None, before_call=None, on_event=None):
         self.session.agent_mode = mode
         transcript = self.session.transcript_items
         transcript.append(formats.message_item("user", prompt))
@@ -398,7 +536,7 @@ class McpToolLoopTests(unittest.IsolatedAsyncioTestCase):
             return formats.DecodedTurn([formats.message_item("assistant", "Finished.")])
 
         with mock.patch.object(loki, "async_chat_completion", new=sample):
-            await loki.run_tool_loop_async(transcript, hook_pipeline=hook_pipeline or tool_runtime.ToolHookPipeline())
+            await loki.run_tool_loop_async(transcript, hook_pipeline=hook_pipeline or tool_runtime.ToolHookPipeline(), on_event=on_event)
         names = {tool["function"]["name"] for tool in advertisements[0] if tool["type"] == "function"}
         result = next(item for item in reversed(transcript) if item["type"] == "tool_result")
         return names, result
@@ -430,7 +568,7 @@ class McpToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tools/call", self.peer.methods())
 
     async def test_unoffered_alias_cannot_run_in_plan_or_question_turn(self):
-        for mode, prompt in [["plan", "Plan a change"], ["normal", "What is the answer?"]]:
+        for mode, prompt in [["plan", "Plan a change"], ["explore", "Inspect the docs"], ["normal", "What is the answer?"]]:
             names, result = await self.run_turn(mode=mode, prompt=prompt)
             self.assertNotIn(self.alias, names)
             self.assertTrue(result["is_error"])
@@ -452,3 +590,59 @@ class McpToolLoopTests(unittest.IsolatedAsyncioTestCase):
         _, result = await self.run_turn()
         self.assertTrue(result["is_error"])
         self.assertNotIn(TOKEN, formats.item_text(result))
+
+    async def test_transport_error_is_sanitized_in_model_history_and_terminal_output(self):
+        private = f"raw transport extra: {TOKEN} and {SESSION_ID}"
+        events = []
+        with mock.patch.object(http_client.asyncio, "open_connection", side_effect=OSError(private)) as dial:
+            _, result = await self.run_turn(on_event=events.append)
+        dial.assert_awaited_once()
+        self.assertTrue(result["is_error"])
+        self.assertIn("No complete MCP response", formats.item_text(result))
+        shown = io.StringIO()
+        terminal = mock.Mock()
+        terminal.write_text.side_effect = lambda value, **_kwargs: shown.write(value)
+        with contextlib.redirect_stdout(shown), mock.patch.object(terminal_frontend, "terminal", terminal):
+            event, = [event for event in events if event["type"] == "tool_result"]
+            terminal_frontend._terminal_agent_event(event)
+        self.assertIn("No complete MCP response", shown.getvalue())
+        for text in [json.dumps(self.session.transcript_items), json.dumps(events), shown.getvalue()]:
+            for marker in [TOKEN, SESSION_ID, "raw transport extra"]:
+                self.assertNotIn(marker, text)
+
+    async def test_saved_toolsets_and_injected_mcp_metadata_restore_no_live_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            descriptor, filename = tempfile.mkstemp(dir=directory)
+            os.close(descriptor)
+            os.unlink(filename)
+            loki.new_chat_log(filename)
+            advertised, result = await self.run_turn()
+            self.assertIn(self.alias, advertised)
+            self.assertFalse(result["is_error"])
+            self.assertTrue(loki.save_chat_log())
+            with open(filename, encoding="utf-8") as source:
+                saved = source.read()
+            self.assertIn(self.alias, saved)
+            self.assertNotIn(TOKEN, saved)
+            self.assertNotIn(SESSION_ID, saved)
+            self.assertNotIn(URL, saved)
+
+            archived = savefiles.read_chat_log_snapshot(filename)
+            forged = dict(archived.state, mcp_profiles=[dict(profile().to_metadata(), server_id="forged")])
+            with open(filename, "w", encoding="utf-8") as destination:
+                destination.write(savefiles.serialize_chat_log(archived.events, archived.todos, forged, toolsets=archived.toolsets))
+            sent = list(self.peer.methods())
+            authority = self.session.credential_authority
+            resumed = sessions.Session(credential_authority=authority)
+            resumed.mcp_connections = mcp_tools.McpConnections(authority.mcp_profiles, authority, lambda: resumed.active)
+            self.addAsyncCleanup(resumed.close_state)
+            with mock.patch.object(loki, "_DEFAULT_SESSION", resumed), mock.patch.object(self, "session", resumed):
+                loki.load_chat_log(filename)
+                self.assertFalse(resumed.mcp_connections.tool_entries())
+                self.assertTrue(resumed.session_toolsets)
+                with self.assertRaisesRegex(mcp_clients.McpError, "not approved"):
+                    await resumed.mcp_connections.connect("forged", lambda: False)
+                advertised, failure = await self.run_turn()
+                self.assertNotIn(self.alias, advertised)
+                self.assertTrue(failure["is_error"])
+            self.assertEqual(self.peer.methods(), sent)

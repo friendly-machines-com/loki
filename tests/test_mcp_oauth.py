@@ -209,6 +209,10 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
     async def test_shared_durable_generation_deduplicates_cross_supervisor_rejections(self):
         other = credential_storages.JsonCredentialStorage(self.temporary.name)
         self.addCleanup(other.close)
+        primary = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
+        sibling = credential_supervisors.CredentialSupervisor(CredentialStore({}), other)
+        for supervisor in [primary, sibling]:
+            supervisor.broker.install_mcp_http(self.approved)
         started = asyncio.Event()
         release = asyncio.Event()
         waiting = asyncio.Event()
@@ -222,12 +226,13 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
             return tokens("access-two", "refresh-two")
 
         refresh = mock.AsyncMock(side_effect=exchange)
+        self.enterContext(mock.patch.object(mcp_authorizations, "refresh", new=refresh))
 
         async def later():
             waiting.set()
-            return await other.mcp_oauth_for_lease(self.approved, self.grant.grant_id, self.grant.generation, refresh=refresh)
+            return await sibling.broker.lease(self.approved.credential, RESOURCE, self.grant.generation)
 
-        first = asyncio.create_task(self.storage.mcp_oauth_for_lease(self.approved, self.grant.grant_id, self.grant.generation, refresh=refresh))
+        first = asyncio.create_task(primary.broker.lease(self.approved.credential, RESOURCE, self.grant.generation))
         second = None
         try:
             await started.wait()
@@ -242,7 +247,8 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
             result = await asyncio.gather(first, second)
             self.assertGreater(result[0].generation, self.grant.generation)
             self.assertEqual(result[0], result[1])
-            self.assertEqual(result[1].tokens.access_token, "access-two")
+            self.assertEqual(result[1].value, "access-two")
+            self.assertEqual(other.load_mcp_profile("docs").grant.tokens.refresh_token, "refresh-two")
             refresh.assert_awaited_once()
         finally:
             await self._retire([first, second])
