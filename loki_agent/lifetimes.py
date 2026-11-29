@@ -8,7 +8,7 @@ from typing import Any, TypeVar
 _Result = TypeVar("_Result")
 
 
-def discard_reply(reply: asyncio.Future[_Result]) -> None:
+def discard_reply(reply: asyncio.Future[Any]) -> None:
     """Retire an unregistered reply slot, not a task that still needs joining.
 
     Credential IPC and stdio requests may leave before awaiting their reply.
