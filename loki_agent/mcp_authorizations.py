@@ -252,12 +252,12 @@ async def refresh(
         tokens = _tokens(response, previous.scopes, now=now)
     except OAuthLoginError:
         raise authentications.RefreshIndeterminateError("MCP token refresh returned invalid credentials") from None
-    if tokens.access_token == refresh_token:
-        # Don't lease a refresh secret as access, even if the issuer put the
-        # old secret only in the new response's access-token field.
-        raise authentications.RefreshIndeterminateError("MCP issuer reused a refresh token as access")
+    if tokens.access_token == refresh_token or tokens.refresh_token == previous.access_token:
+        # Preserve the boundary across generations too: resource servers see
+        # access tokens, while refresh tokens belong only to the issuer exchange.
+        raise authentications.RefreshIndeterminateError("MCP issuer reused a token in the wrong role")
     # Public-client MCP refresh tokens rotate. A missing or repeated token
     # doesn't prove that the consumed token is safe to use a second time.
-    if tokens.refresh_token == previous.refresh_token:
+    if tokens.refresh_token == refresh_token:
         tokens = replace(tokens, refresh_token=None)
     return tokens
