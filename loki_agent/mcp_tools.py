@@ -167,6 +167,9 @@ class _Connection:
     client: mcp_clients.McpHttpClient | mcp_stdio_clients.McpStdioClient
     entries: dict | None = None
 
+    def ready_entries(self) -> dict | None:
+        return None if self.client.closed else self.entries
+
 
 class McpConnections:
     def __init__(self, profiles, authority, owner_active, *, create_exec=None, report_scopes=None):
@@ -184,18 +187,20 @@ class McpConnections:
         self._retiring: set[mcp_stdio_clients.McpStdioClient] = set()
 
     def status(self):
-        return [
-            f"{name}: " + (", ".join(sorted(self._connections[name].entries)) if self._ready(name) else "not connected")
-            for name in sorted(self._profiles)
-        ]
-
-    def _ready(self, name):
-        selected = self._connections.get(name)
-        return selected is not None and selected.entries is not None and not selected.client.closed
+        lines = []
+        for name in sorted(self._profiles):
+            selected = self._connections.get(name)
+            entries = selected.ready_entries() if selected is not None else None
+            lines.append(f"{name}: " + (", ".join(sorted(entries)) if entries is not None else "not connected"))
+        return lines
 
     def tool_entries(self):
-        return {alias: spec for name, connection in self._connections.items() if self._ready(name)
-                for alias, spec in connection.entries.items()}
+        ready = {}
+        for connection in self._connections.values():
+            entries = connection.ready_entries()
+            if entries is not None:
+                ready.update(entries)
+        return ready
 
     def _retire(self, client):
         client.close()
