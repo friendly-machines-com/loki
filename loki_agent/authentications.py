@@ -796,11 +796,11 @@ class CredentialBroker:
         if profile.auth_mode == "oauth":
             storage = self._storage
             if storage is None or record.grant_id is None:
-                raise CredentialUnavailable("Sign in to the MCP server and restart Loki")
+                raise RefreshPermanentError("Sign in to the MCP server and restart Loki")
             grant = await storage.mcp_oauth_for_lease(profile, record.grant_id, rejected_generation)
             tokens = grant.active_tokens()
             if tokens.expires_at is not None and tokens.expires_at <= time.time():
-                raise CredentialUnavailable("MCP access token has expired")
+                raise RefreshPermanentError("MCP access token has expired")
             return CredentialLease(credential, tokens.access_token, generation=grant.generation,
                                    expires_at=tokens.expires_at, refreshable=tokens.refresh_token is not None)
         stored = self._current_mcp_profile(profile)

@@ -11,6 +11,7 @@ import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
 from . import authentications, http_challenges, http_client, mcp_headers, mcp_messages, mcp_profiles, sse
+from .credential_capabilities import McpLeaseError, McpLeaseReason
 from .lifetimes import OperationCancelled, wait_with_cancel
 from .mcp_messages import McpCancelled, McpError
 
@@ -215,11 +216,8 @@ class McpHttpClient:
             ), None, cancel)
         except OperationCancelled:
             raise McpCancelled("MCP operation cancelled") from None
-        except authentications.CredentialError:
-            self.close()
-            if self.profile.auth_mode == "oauth":
-                raise McpError(self._sign_in_needed()) from None
-            raise McpError("MCP credentials are unavailable; check the server approval") from None
+        except authentications.CredentialError as error:
+            raise self._credential_failure(error) from None
         if lease is not None:
             self._secrets.remember_access_token(lease.value)
         try:
@@ -311,6 +309,23 @@ class McpHttpClient:
                 return result
         raise McpError("No complete MCP reply; an issued tool may have run")
 
+    def _credential_failure(self, error: authentications.CredentialError) -> McpError:
+        # A caller may abandon waiting without cancelling the root's exchange.
+        # Busy/retryable responses leave the session and grant intact; only a
+        # broker sign-in decision (or a rejected nonrefreshable token) warrants
+        # asking for new consent. None of these paths replays an operation.
+        reason = error.reason if isinstance(error, McpLeaseError) else None
+        if reason == McpLeaseReason.BUSY:
+            return McpError("MCP authorization is still refreshing; try again when it finishes")
+        if reason == McpLeaseReason.RETRY:
+            return McpError("Could not refresh MCP authorization for this request; try again")
+        self.close()
+        if reason == McpLeaseReason.SIGN_IN:
+            return McpError(self._sign_in_needed())
+        if reason == McpLeaseReason.REVOKED:
+            return McpError("MCP approval or sign-in was removed or changed; check it and restart Loki")
+        return McpError("MCP credentials are unavailable; check the server approval and connection")
+
     def _sign_in_needed(self):
         return f"MCP authorization is unavailable. Run auth mcp login {self.profile.server_id} and restart Loki."
 
@@ -321,9 +336,8 @@ class McpHttpClient:
             ), None, cancel)
         except OperationCancelled:
             raise McpCancelled("MCP request was rejected and was not repeated") from None
-        except authentications.CredentialError:
-            self.close()
-            raise McpError(self._sign_in_needed()) from None
+        except authentications.CredentialError as error:
+            raise self._credential_failure(error) from None
 
     async def discover(self, cancel_check):
         for protocol in discovery_protocols(self.profile.protocol):

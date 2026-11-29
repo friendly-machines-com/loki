@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import socket
+from enum import StrEnum
 
 from . import host_ipc, mcp_profiles
 from .lifetimes import finish_cleanup
@@ -37,6 +38,42 @@ CAPABILITY_MAX_MESSAGE_BYTES = 64 * 1024
 
 class CapabilityError(CredentialError):
     pass
+
+
+class McpLeaseReason(StrEnum):
+    BUSY = "mcp-lease-busy"
+    RETRY = "mcp-lease-retry"
+    REVOKED = "mcp-lease-revoked"
+    SIGN_IN = "mcp-lease-sign-in"
+
+
+class McpLeaseError(CapabilityError):
+    """A broker decision the runtime must not reduce to transport failure."""
+
+    def __init__(self, reason: McpLeaseReason, message: str):
+        self.reason = reason
+        super().__init__(message)
+
+
+def _mcp_lease_reason(error: Exception) -> McpLeaseReason | None:
+    if isinstance(error, McpLeaseError):
+        return error.reason
+    if isinstance(error, RefreshTransientError):
+        return McpLeaseReason.SIGN_IN if error.request_may_have_been_sent else McpLeaseReason.RETRY
+    if isinstance(error, RefreshPermanentError | RefreshIndeterminateError):
+        return McpLeaseReason.SIGN_IN
+    if isinstance(error, CredentialUnavailable):
+        return McpLeaseReason.REVOKED
+    return None
+
+
+def _error_from_wire(message: dict) -> CapabilityError:
+    text = str(message["error"])
+    try:
+        reason = McpLeaseReason(message.get("error_code"))
+    except (TypeError, ValueError):
+        return CapabilityError(text)
+    return McpLeaseError(reason, text)
 
 
 def _endpoint_from_fd(
@@ -360,7 +397,7 @@ class CredentialClient(_CapabilityConnection):
                     continue
                 error = message.get("error")
                 if error is not None:
-                    future.set_exception(CapabilityError(str(error)))
+                    future.set_exception(_error_from_wire(message))
                 elif "result" in message:
                     future.set_result(message["result"])
                 else:
@@ -483,7 +520,9 @@ class CredentialCapabilityServer(_CapabilityConnection):
                 if ref is None:
                     await self._answer(message)
                 elif ref in self._mcp_leases:
-                    await self._answer(message, failure=CapabilityError("An MCP lease is already pending for this server"))
+                    await self._answer(message, mcp_lease=True, failure=McpLeaseError(
+                        McpLeaseReason.BUSY, "An MCP lease is already pending for this server",
+                    ))
                 else:
                     self._mcp_leases[ref] = asyncio.create_task(self._answer_mcp(ref, message))
         except (CapabilityError, ConnectionError, OSError, ValueError):
@@ -500,13 +539,13 @@ class CredentialCapabilityServer(_CapabilityConnection):
 
     async def _answer_mcp(self, ref, message):
         try:
-            await self._answer(message)
+            await self._answer(message, mcp_lease=True)
         except Exception:
             self.close_now()
         finally:
             del self._mcp_leases[ref]
 
-    async def _answer(self, message: dict, *, failure: CapabilityError | None = None):
+    async def _answer(self, message: dict, *, mcp_lease: bool = False, failure: CapabilityError | None = None):
         request_id = message.get("id")
         if not isinstance(request_id, int):
             return
@@ -523,6 +562,9 @@ class CredentialCapabilityServer(_CapabilityConnection):
                 "id": request_id,
                 "error": _safe_error_text(error),
             }
+            reason = _mcp_lease_reason(error) if mcp_lease else None
+            if reason is not None:
+                response["error_code"] = reason.value
         try:
             encoded = _encode(response)
             if self._closed:
