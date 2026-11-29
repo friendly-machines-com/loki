@@ -94,7 +94,10 @@ class _OwnedPosixProcess:
         async def retire():
             try:
                 self._stop.close()
-                await self._process.wait()  # Wait for the guardian's signal and reap, not pipe EOF.
+                # Only the guardian can attest to signalling and reaping
+                # while the original group identity is still pinned.
+                if await self._process.wait() != 0:
+                    raise OSError(errno.EIO, 'MCP process group cleanup failed')
             finally:
                 await self._process.aclose()
 

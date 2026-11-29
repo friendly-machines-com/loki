@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from loki_agent import authentication_commands, credential_capabilities, credential_storages, credential_supervisors
-from loki_agent import host_process, mcp_authorizations, mcp_messages, mcp_profiles, mcp_tools, oauth_logins
+from loki_agent import host_ipc, host_process, mcp_authorizations, mcp_messages, mcp_profiles, mcp_tools, oauth_logins
 from loki_agent import private_files, process_groups, sessions
 from loki_agent.credentials import CredentialStore
 
@@ -203,6 +203,44 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(owner.tool_entries())
         self.assertIsNotNone(self.processes[0].returncode)
         self.assertFalse((await entry["async_handler"]({}, extra_context={}))["ok"])
+
+    async def test_retirement_reports_a_failed_guardian_outcome(self):
+        owner, _session = self.owner()
+        await owner.connect("local", lambda: False)
+        process = self.processes[0]._process
+        wait = process.wait
+
+        async def unsuccessfully_retired():
+            await wait()
+            return 2
+
+        with mock.patch.object(process, "wait", new=unsuccessfully_retired):
+            self.assertTrue(owner.disconnect("local"))
+            with self.assertRaisesRegex(mcp_messages.McpError, "Could not finish closing a local MCP server"):
+                await owner.settle()
+        self.assertFalse(owner.tool_entries())
+        self.assertIsNotNone(process.returncode)
+
+    async def test_group_stop_pipe_accepts_descriptors_above_select_limit(self):
+        import fcntl
+        import resource
+
+        minimum = 1024
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < minimum + 8:
+            self.skipTest("native descriptor limit cannot reach a high-numbered stop pipe")
+        if soft != resource.RLIM_INFINITY and soft < minimum + 8:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (minimum + 8, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+
+        # Leave the real launch and its stop protocol intact, assigning high
+        # numbers at the existing duplication boundary for private handles.
+        with mock.patch.object(host_ipc, "duplicate_for_child",
+                               side_effect=lambda fd: fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, minimum)):
+            owner, session = self.owner()
+            self.assertEqual(await owner.connect("local", lambda: False), 1)
+            await session.close_state()
+        self.assertEqual(self.processes[0].returncode, 0)
 
     async def test_cancelled_launch_retires_the_native_process_before_returning(self):
         cancel = asyncio.Event()
