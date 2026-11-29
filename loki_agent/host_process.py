@@ -85,7 +85,9 @@ async def create_posix_process(*command, on_cancel=None, after_spawn=None, stop_
     tool instead needs its second exec checked. Both need the same transport
     ownership, not separate pipe-draining retirement implementations. Local
     Session/Job admission runs synchronously after these awaits: rejection must
-    retire the unpublished child here, not hand it to a revoked caller.
+    retire the unpublished child here, not hand it to a revoked caller. The
+    stop hook identifies an owned MCP guardian: its exit ends stdout once
+    buffered bytes have drained, unlike a normal job's leader exit.
     """
     loop = asyncio.get_running_loop()
 
@@ -106,7 +108,7 @@ async def create_posix_process(*command, on_cancel=None, after_spawn=None, stop_
                     if error.errno != errno.EBADF:
                         raise
         transport, protocol = await loop.subprocess_exec(
-            lambda: streams.ProcessProtocol(limit=limit),
+            lambda: streams.ProcessProtocol(limit=limit, finish_stdout_on_exit=stop_unpublished_group is not None),
             # The loop API defaults to pipes; the public subprocess helper
             # inherits missing streams. Terminal runtimes require the latter.
             *command, stdin=stdin, stdout=stdout, stderr=stderr, **options)

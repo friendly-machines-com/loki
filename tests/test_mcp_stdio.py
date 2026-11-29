@@ -7,11 +7,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from loki_agent import authentication_commands, credential_capabilities, credential_storages, credential_supervisors
+from process_lifecycle_fixtures import observe_fixture, running_fixture_task
 from loki_agent import host_ipc, host_process, mcp_authorizations, mcp_messages, mcp_profiles, mcp_tools, oauth_logins
-from loki_agent import private_files, process_groups, sessions
+from loki_agent import mcp_stdio_clients, private_files, process_groups, sessions, streams
 from loki_agent.credentials import CredentialStore
 
 
@@ -37,6 +39,9 @@ for line in sys.stdin:
         if query == "broken-frame":
             print("not a JSON-RPC record", flush=True)
             continue
+        if query == "reply-and-exit":
+            send({"id": request["id"], "result": {"content": [{"type": "text", "text": "final fixture"}]}})
+            os._exit(7)
         if query == "leader-exit":
             read_fd, write_fd = os.pipe()
             if os.fork() == 0:
@@ -143,6 +148,42 @@ class StdioApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mcp_profiles.profile_from_metadata(configured.to_metadata()), configured)
 
 
+class WindowsStdioExitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_job_stop_leaves_the_reply_reader_running(self):
+        messages = asyncio.Queue()
+        sent, exited, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        stdin = mock.Mock(drain=mock.AsyncMock(), is_closing=mock.Mock(return_value=False))
+        stdin.write.side_effect = lambda _record: sent.set()
+        process = SimpleNamespace(
+            stdin=stdin, stdout=streams.BufferedReader(messages.get),
+            stderr=streams.BufferedReader(mock.AsyncMock(return_value=b"")),
+            returncode=None, wait=exited.wait, aclose=mock.AsyncMock(),
+        )
+        client = mcp_stdio_clients.McpStdioClient(approval([sys.executable], os.getcwd()), mock.AsyncMock(return_value=process))
+        with mock.patch.object(mcp_stdio_clients, "sys", new=SimpleNamespace(platform="win32")), \
+                mock.patch.object(host_process, "signal_group", side_effect=lambda *_args: stopped.set()) as stop, \
+                mock.patch.object(host_process, "group_exists", return_value=False), \
+                mock.patch.object(host_process, "release_group") as release:
+            try:
+                await client._launch(lambda: False)
+                async with running_fixture_task(client._call("tools/call", {}, lambda: False)) as call:
+                    await observe_fixture(sent.wait(), call)
+                    process.returncode = 4
+                    exited.set()
+                    await observe_fixture(stopped.wait(), call)
+                    self.assertTrue(client.closed)
+                    self.assertFalse(call.done(), "leader exit is not a reply")
+                    request = json.loads(stdin.write.call_args.args[0])
+                    messages.put_nowait(mcp_messages.encode({"jsonrpc": "2.0", "id": request["id"], "result": {}}) + b"\n")
+                    messages.put_nowait(b"")
+                    self.assertEqual(await call, {})
+            finally:
+                await client.aclose()
+            stop.assert_called_once_with(process, None, host_process.FORCE)
+            release.assert_called_once_with(process)
+            process.aclose.assert_awaited_once()
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux restricted child launch and process groups")
 class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -203,6 +244,26 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(owner.tool_entries())
         self.assertIsNotNone(self.processes[0].returncode)
         self.assertFalse((await entry["async_handler"]({}, extra_context={}))["ok"])
+
+    async def test_written_reply_is_delivered_after_the_guardian_exits(self):
+        owner, session = self.owner()
+        await owner.connect("local", lambda: False)
+        entry = next(iter(owner.tool_entries().values()))
+        process = self.processes[0]
+        pipe = process._process._transport.get_pipe_transport(1)
+        # Keep the bytes in the real pipe until the process observer has run.
+        pipe.pause_reading()
+        try:
+            async with running_fixture_task(entry["async_handler"]({"query": "reply-and-exit"}, extra_context={})) as call:
+                await observe_fixture(process.wait(), call)
+                self.assertFalse(owner.tool_entries())
+                pipe.resume_reading()
+                result = await call
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["content"], "final fixture")
+        finally:
+            await session.close_state()
+        self.assertEqual(process.returncode, 0, "guardian completed despite the target's nonzero exit")
 
     async def test_retirement_reports_a_failed_guardian_outcome(self):
         owner, _session = self.owner()

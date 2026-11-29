@@ -8,6 +8,7 @@ Network connections still use asyncio's public stream factories unchanged.
 
 import asyncio
 from contextlib import ExitStack
+import selectors
 
 from .lifetimes import finish_cleanup
 
@@ -70,7 +71,7 @@ def _closed(future, error):
         future.exception()
 
 
-class _PipeWriter:
+class PipeWriter:
     """The one stdin transport and its public protocol flow/close signals."""
 
     def __init__(self, transport, protocol):
@@ -107,9 +108,10 @@ class ProcessProtocol(asyncio.SubprocessProtocol):
     cache; the buffered receiver resumes its actual pipe when consuming it.
     """
 
-    def __init__(self, limit=65536):
+    def __init__(self, limit=65536, *, finish_stdout_on_exit=False):
         loop = asyncio.get_running_loop()
         self._limit = limit
+        self._finish_stdout_on_exit = finish_stdout_on_exit
         self._transport = None
         self._read_pipes = {}
         self.stdin = self.stdout = self.stderr = None
@@ -128,18 +130,20 @@ class ProcessProtocol(asyncio.SubprocessProtocol):
             chunks = asyncio.Queue()
             self._read_pipes[fd] = chunks
 
-            async def receive(pipe=pipe, chunks=chunks):
+            async def receive(pipe=pipe, chunks=chunks, fd=fd):
                 data = await chunks.get()
                 if isinstance(data, BaseException):
                     raise data
                 if data and not pipe.is_closing():
                     pipe.resume_reading()
+                    if fd == 1 and self._finish_stdout_on_exit and self.exited.is_set():
+                        self._close_idle_stdout()
                 return data
 
             setattr(self, name, BufferedReader(receive, self._limit))
         pipe = transport.get_pipe_transport(0)
         if pipe is not None:
-            self.stdin = _PipeWriter(pipe, self)
+            self.stdin = PipeWriter(pipe, self)
 
     def pipe_data_received(self, fd, data):
         chunks = self._read_pipes.get(fd)
@@ -159,7 +163,30 @@ class ProcessProtocol(asyncio.SubprocessProtocol):
 
     def process_exited(self):
         self.exited.set()
+        if self._finish_stdout_on_exit:
+            self._close_idle_stdout()
         self._finish()
+
+    def _close_idle_stdout(self):
+        # Only the POSIX MCP guardian opts in. Its exit ends the approved
+        # group lifetime, not writes already in the pipe. A writer outside
+        # that group can withhold EOF, so close when the pipe would block.
+        # Closing queues EOF behind bytes the transport already delivered;
+        # the transport is still the only reader of the fd.
+        transport = self._transport
+        if transport is None:
+            return
+        pipe = transport.get_pipe_transport(1)
+        if pipe is None or pipe.is_closing():
+            return
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(pipe.get_extra_info('pipe'), selectors.EVENT_READ)
+                if ready.select(0):
+                    return
+        except (OSError, ValueError) as error:
+            self._read_pipes[1].put_nowait(error)
+        pipe.close()
 
     def _finish(self):
         if self.exited.is_set() and not self._read_pipes and self._transport is not None:

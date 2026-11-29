@@ -17,13 +17,17 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from . import host_process, mcp_messages, mcp_profiles, streams
-from .lifetimes import OperationCancelled, finish_cleanup, wait_with_cancel
+from .lifetimes import OperationCancelled, discard_reply, finish_cleanup, wait_with_cancel
 from .mcp_messages import McpCancelled, McpError
 
 
 # Common native subprocess reader limit. This is a record cap, not a timeout.
 _MAX_LINE_BYTES = 64 * 1024
 _Result = TypeVar("_Result")
+
+
+def _record(message: dict[str, object]) -> bytes:
+    return mcp_messages.encode(message, _MAX_LINE_BYTES) + b"\n"
 
 
 def _environment():
@@ -48,23 +52,36 @@ class McpStdioClient:
         self.profile = profile
         self._create_exec = create_exec
         self._process = None
-        self._observers = []
-        self._retirement: asyncio.Task | None = None
+        self._observers: list[asyncio.Task[None]] = []
+        self._retirement: asyncio.Task[None] | None = None
         self._pending: _PendingRequest | None = None
         self._next_id = 0
         self._initialized = False
-        self.closed = False
+        self._closed = False
 
-    def close(self, error=None):
+    @property
+    def closed(self) -> bool:
+        # Exit revokes new calls, but doesn't revoke a reply already written
+        # to stdout. Only the reply reader (or explicit close) ends that call.
+        process = self._process
+        return self._closed or (process is not None and process.returncode is not None)
+
+    def close(self, error: McpError | None = None) -> None:
         """Revoke synchronously, including during a tentative startup."""
-        self.closed = True
-        pending = self._pending
-        if pending is not None and not pending.response.done():
-            pending.response.set_exception(error or McpError("MCP stdio server disconnected"))
-            pending.response.exception()  # The writer may have failed before awaiting this reply.
+        if not self._closed:
+            self._closed = True
+            pending = self._pending
+            if pending is not None and not pending.response.done():
+                pending.response.set_exception(error or McpError("MCP stdio server disconnected"))
+            for task in self._observers:
+                if task is not asyncio.current_task():
+                    task.cancel()
+        self._start_retirement()
+
+    def _start_retirement(self, replies: asyncio.Task[None] | None = None) -> None:
         process = self._process
         if process is not None and self._retirement is None:
-            retirement = asyncio.create_task(self._retire(process), name="MCP stdio retirement")
+            retirement = asyncio.create_task(self._retire(process, replies), name="MCP stdio retirement")
             self._retirement = retirement
             retirement.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
 
@@ -77,7 +94,7 @@ class McpStdioClient:
             except (OSError, RuntimeError):
                 raise McpError("Could not finish closing the MCP stdio server") from None
 
-    async def _retire(self, process):
+    async def _retire(self, process, replies: asyncio.Task[None] | None) -> None:
         try:
             # Windows owns the kernel Job Object. POSIX aclose instead owns
             # the guardian's stop pipe; the runtime never signals its PGID.
@@ -86,10 +103,13 @@ class McpStdioClient:
                     host_process.signal_group(process, None, host_process.FORCE)
                 except ProcessLookupError:
                     pass
+                if replies is not None:
+                    # On leader exit stop the job first, then let stdout read
+                    # through EOF. Explicit close cancels that same reader.
+                    await asyncio.gather(replies, return_exceptions=True)
         finally:
             try:
-                for task in self._observers:
-                    task.cancel()
+                self.close()
                 try:
                     await process.aclose()
                     if sys.platform == "win32":
@@ -133,36 +153,47 @@ class McpStdioClient:
         process = self._process
         if process is None:
             raise McpError("MCP stdio server has not started")
-        stdout = process.stdout
-        stderr = process.stderr
-        if stdout is None or stderr is None or process.stdin is None:
+        stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
+        if stdin is None or stdout is None or stderr is None:
             self.close()
             raise McpError("MCP stdio server pipes are unavailable")
         # Observers borrow the handles actually acquired by this launch, not
         # the optional startup slot used to publish ownership to cancellation.
-        self._observers = [
-            asyncio.create_task(self._read_stdout(stdout), name="MCP stdio replies"),
-            asyncio.create_task(self._drain_stderr(stderr), name="MCP stdio stderr"),
-            asyncio.create_task(self._watch_exit(process), name="MCP stdio exit"),
-        ]
+        replies = asyncio.create_task(self._read_stdout(stdout, stdin), name="MCP stdio replies")
+        self._observers = [replies, asyncio.create_task(self._drain_stderr(stderr), name="MCP stdio stderr")]
+        if sys.platform == "win32":
+            # POSIX guardian exit already stops its group and finishes stdout.
+            self._observers.append(asyncio.create_task(self._watch_exit(process, replies), name="MCP stdio exit"))
 
-    async def _send(self, frame: bytes) -> None:
+    async def _send(self, record: bytes, *, request: _PendingRequest | None = None) -> None:
         process = self._process
         if self.closed or process is None:
             raise McpError("MCP stdio server is disconnected")
         stdin = process.stdin
         if stdin is None:
             raise McpError("MCP stdio server input is unavailable")
-        # One event-loop thread writes complete records before yielding to
-        # drain; remote requests cannot interleave bytes with an outbound RPC.
-        stdin.write(frame + b"\n")
+        # Apply backpressure before admitting another record. Once submitted,
+        # the matching reply, not a late stdin close, completes the RPC.
         await stdin.drain()
+        if self.closed:
+            raise McpError("MCP stdio server is disconnected")
+        if request is not None:
+            # Another caller could submit while we were waiting for writable
+            # input. Publish the reply slot here, alongside the actual write.
+            if self._pending is not None:
+                raise McpError("MCP stdio server already has a pending request")
+            self._pending = request
+        stdin.write(record)
+        if stdin.is_closing():
+            raise OSError("MCP stdio input closed during write")
 
-    async def _watch_exit(self, process):
+    async def _watch_exit(self, process, replies: asyncio.Task[None]) -> None:
         try:
             await process.wait()
-        finally:
-            self.close(McpError("MCP stdio server exited"))
+        except (OSError, RuntimeError):
+            self.close(McpError("Could not observe MCP stdio server exit"))
+        else:
+            self._start_retirement(replies)
 
     async def _drain_stderr(self, stderr: streams.BufferedReader) -> None:
         try:
@@ -170,12 +201,12 @@ class McpStdioClient:
                 # Child diagnostics are not model data or terminal controls.
                 pass
         except OSError:
-            self.close(McpError("MCP stdio server lost its diagnostic stream"))
+            pass  # Loss of diagnostics cannot discard a valid stdout reply.
 
-    async def _read_stdout(self, stdout: streams.BufferedReader) -> None:
+    async def _read_stdout(self, stdout: streams.BufferedReader, stdin: streams.PipeWriter) -> None:
         count = 0
         try:
-            while not self.closed:
+            while not self._closed:
                 line = await stdout.readline()
                 if not line:
                     raise McpError("MCP stdio server closed its output")
@@ -187,8 +218,10 @@ class McpStdioClient:
                 message = mcp_messages.decode(line)
                 if "method" in message:
                     reply = mcp_messages.reverse_reply(message, initialized=self._initialized)
-                    if reply is not None:
-                        await self._send(mcp_messages.encode(reply, _MAX_LINE_BYTES))
+                    if reply is not None and not self.closed and not stdin.is_closing():
+                        # Never wait for stdin from the stdout owner. The
+                        # message limit bounds reverse writes between replies.
+                        stdin.write(_record(reply))
                     continue
                 pending = self._pending
                 if (pending is None or pending.response.done()
@@ -208,12 +241,11 @@ class McpStdioClient:
             raise McpError("MCP stdio server already has a pending request")
         self._next_id += 1
         number = self._next_id
-        frame = mcp_messages.encode({"jsonrpc": "2.0", "id": number, "method": method, "params": params}, _MAX_LINE_BYTES)
+        frame = _record({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
         pending = _PendingRequest(number, asyncio.get_running_loop().create_future())
-        self._pending = pending
 
         async def exchange() -> dict[str, object]:
-            await self._send(frame)
+            await self._send(frame, request=pending)
             return await pending.response
 
         try:
@@ -222,9 +254,9 @@ class McpStdioClient:
             self.close()
             raise McpError("MCP stdio write failed; the request was not repeated") from None
         finally:
-            self._pending = None
-            if not pending.response.done():
-                pending.response.cancel()
+            if self._pending is pending:
+                self._pending = None
+            discard_reply(pending.response)
         return mcp_messages.reply_result(result, pending.request_id)
 
     async def discover(self, cancel_check):
@@ -233,7 +265,7 @@ class McpStdioClient:
         mcp_messages.verify_initialization(result)
         self._initialized = True
         try:
-            await self._wait(self._send(mcp_messages.encode(mcp_messages.initialized_notification(), _MAX_LINE_BYTES)), cancel_check)
+            await self._wait(self._send(_record(mcp_messages.initialized_notification())), cancel_check)
         except OSError:
             self.close()
             raise McpError("Could not finish initializing the MCP stdio server") from None
