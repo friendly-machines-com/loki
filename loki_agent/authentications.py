@@ -713,6 +713,14 @@ class AnthropicSubscriptionCredential(_RotatingSubscriptionCredential):
         return self._tokens.last_refresh <= now - ANTHROPIC_FALLBACK_REFRESH_INTERVAL_S
 
 
+@dataclass(frozen=True)
+class _McpCredential:
+    # The profile binds the destination. An OAuth supervisor additionally
+    # binds the original login so a new account can't silently take its place.
+    profile: McpProfile
+    grant_id: str | None
+
+
 class CredentialBroker:
     """Root-process credential registry and local authority."""
 
@@ -722,7 +730,7 @@ class CredentialBroker:
             StaticCredential
             | OpenAIChatGPTCredential
             | AnthropicSubscriptionCredential
-            | McpProfile] = {}
+            | _McpCredential] = {}
         self._storage = storage
         # Launch configuration belongs to this supervisor's lifetime. Only
         # storage-free authorities need in-memory user approvals; production
@@ -747,12 +755,29 @@ class CredentialBroker:
         credential = profile.credential
         if credential is None or self._storage is None:
             raise ValueError("MCP credential requires protected storage")
-        self._records[credential] = profile
+        grant_id = None
+        if profile.auth_mode == "oauth":
+            try:
+                stored = self._storage.load_mcp_profile(profile.server_id)
+            except CredentialStorageError:
+                stored = None
+            if stored is not None and stored.profile == profile and stored.grant is not None:
+                grant_id = stored.grant.grant_id
+        self._records[credential] = _McpCredential(profile, grant_id)
 
-    def _lease_mcp(self, credential, destination):
-        profile = self._records.get(credential)
-        if profile is None or destination != profile.url:
+    async def _lease_mcp(self, credential, destination, rejected_generation):
+        record = self._records.get(credential)
+        if record is None or destination != record.profile.url:
             raise CredentialUnavailable("MCP credential is not approved for this endpoint")
+        profile = record.profile
+        if profile.auth_mode == "oauth":
+            if record.grant_id is None:
+                raise CredentialUnavailable("Sign in to the MCP server and restart Loki")
+            grant = await self._storage.mcp_oauth_for_lease(profile, record.grant_id, rejected_generation)
+            if grant.tokens.expires_at is not None and grant.tokens.expires_at <= time.time():
+                raise CredentialUnavailable("MCP access token has expired")
+            return CredentialLease(credential, grant.tokens.access_token, generation=grant.generation,
+                                   expires_at=grant.tokens.expires_at, refreshable=grant.tokens.refresh_token is not None)
         try:
             stored = self._storage.load_mcp_profile(profile.server_id)
         except CredentialStorageError:
@@ -859,7 +884,7 @@ class CredentialBroker:
             self, credential: CredentialRef, destination: str,
             rejected_generation: int | None = None) -> CredentialLease:
         if credential.kind == MCP_HTTP_CREDENTIAL_KIND:
-            return self._lease_mcp(credential, destination)
+            return await self._lease_mcp(credential, destination, rejected_generation)
         await self._check_approval(credential, destination)
         record = self._records[credential]
         if isinstance(record, AnthropicSubscriptionCredential):

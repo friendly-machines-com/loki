@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 
-from . import __version__, authentications, http_client, mcp_profiles, sse
+from . import __version__, authentications, http_client, mcp_authorizations, mcp_profiles, sse
 
 
 PROTOCOL_VERSION = "2025-11-25"
@@ -30,6 +30,25 @@ class McpError(Exception):
 
 class McpCancelled(McpError):
     pass
+
+
+class _OAuthAccessRejected(Exception):
+    """Leave the rejected HTTP exchange before asking the broker to refresh."""
+
+
+def initialization_params():
+    # The owner-side unauthenticated OAuth probe and ordinary handshake use
+    # the same protocol declaration; neither needs to send a tool operation.
+    return {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "loki", "version": __version__}}
+
+
+def _insufficient_scope(response):
+    try:
+        challenge = mcp_authorizations.bearer_challenge(response.header("www-authenticate"))
+    except mcp_authorizations.OAuthLoginError:
+        return False
+    return challenge.get("error") == "insufficient_scope"
 
 
 def _decode(raw):
@@ -141,11 +160,20 @@ class McpHttpClient:
         if self._session_id is not None:
             headers[_SESSION_HEADER] = self._session_id
         try:
-            headers, lease = await authentications.authorized_request_headers(
-                self._authority, self._auth_spec, self.profile.url, headers,
-            )
+            acquire = authentications.authorized_request_headers(self._authority, self._auth_spec, self.profile.url, headers)
+            if self.profile.auth_mode == "oauth":
+                # An expired access token can require an issuer request. Stop
+                # waiting on cancellation; the root owns any refresh already
+                # begun and will settle its durable attempt independently.
+                headers, lease = await http_client._wait_with_cancel(acquire, None, cancel)
+            else:
+                headers, lease = await acquire
+        except http_client.HttpRequestCancelled:
+            raise McpCancelled("MCP operation cancelled") from None
         except authentications.CredentialError:
             self.close()
+            if self.profile.auth_mode == "oauth":
+                raise McpError(self._sign_in_needed()) from None
             raise McpError("MCP credentials are unavailable; check the server approval") from None
         if cancel():
             raise McpCancelled("MCP operation cancelled")
@@ -160,6 +188,16 @@ class McpHttpClient:
             async with http_client.async_http_stream(
                     "POST", self.profile.url, headers_in=headers, body=body,
                     max_bytes=MAX_MESSAGE_BYTES, cancel_check=cancel) as response:
+                if self.profile.auth_mode == "oauth":
+                    if response.status == 401:
+                        if lease.refreshable:
+                            raise _OAuthAccessRejected()
+                        self.close()
+                        raise McpError(self._sign_in_needed())
+                    if response.status == 403 and _insufficient_scope(response):
+                        # Keep the connection for operations that do have
+                        # permission. Scopes are changed only by the owner.
+                        raise McpError(f"MCP needs additional scopes. Run auth mcp login {self.profile.server_id} --scope SCOPE and restart Loki.")
                 if response.status in [401, 403]:
                     self.close()
                     raise McpError("MCP server rejected access")
@@ -213,6 +251,8 @@ class McpHttpClient:
                         else:
                             _reject_auth_echo(result, protected)
                         return result
+        except _OAuthAccessRejected:
+            await self._refresh_rejected_access(lease, cancel)
         except McpError:
             raise
         except http_client.HttpRequestCancelled:
@@ -222,6 +262,26 @@ class McpHttpClient:
             # request bytes. Neither the general tool wrapper nor UI sees them.
             raise McpError("No complete MCP response; an issued tool may have run") from None
         raise McpError("No complete MCP reply; an issued tool may have run")
+
+    def _sign_in_needed(self):
+        return f"MCP authorization is unavailable. Run auth mcp login {self.profile.server_id} and restart Loki."
+
+    async def _refresh_rejected_access(self, lease, cancel):
+        try:
+            if cancel():
+                raise http_client.HttpRequestCancelled()
+            await http_client._wait_with_cancel(self._authority.lease(
+                lease.credential, destination=self.profile.url, rejected_generation=lease.generation,
+            ), None, cancel)
+        except http_client.HttpRequestCancelled:
+            raise McpCancelled("MCP request was rejected and was not repeated") from None
+        except authentications.CredentialError:
+            self.close()
+            raise McpError(self._sign_in_needed()) from None
+        # A rejected request is still an operation boundary. The caller must
+        # choose a later request, whether initialize or tools/call; never send
+        # the original RPC a second time after refreshing credentials.
+        raise McpError("MCP rejected access. Authorization was refreshed for the next request; this request was not repeated.")
 
     async def _handle_server_message(self, message, protected, cancel_check):
         method = message["method"]
@@ -244,10 +304,7 @@ class McpHttpClient:
         await self._post(reply, cancel_check)
 
     async def discover(self, cancel_check):
-        await self._call("initialize", {
-            "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-            "clientInfo": {"name": "loki", "version": __version__},
-        }, cancel_check)
+        await self._call("initialize", initialization_params(), cancel_check)
         await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, cancel_check)
         tools = {}
         cursor = None

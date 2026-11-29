@@ -855,9 +855,48 @@ any open local connection as well, especially an anonymous one. Restart to use
 an added or replaced approval. Cancelling or losing a response does not prove
 that a remote action stopped; Loki does not automatically repeat it.
 
-MCP OAuth, stdio, standalone SSE, the stateless HTTP revision, workspace
-`.mcp.json` imports, ACP, and headless MCP are not supported in this first
-release.
+Stdio, standalone SSE, the stateless HTTP revision, workspace `.mcp.json`
+imports, ACP, and headless MCP are not supported.
+
+#### Sign in to an MCP server with OAuth
+
+MCP sign-in is separate from signing in to your model provider. Start with a
+**pre-registered public client** at the MCP server's OAuth issuer. Run this
+command to get the exact loopback URI to register with that issuer:
+
+```bash
+"$LOKI" auth mcp redirect-uri --issuer https://auth.example.invalid/tenant --callback-port 41937
+```
+
+After registration, use the issued client ID and the same issuer and port:
+
+```bash
+"$LOKI" auth mcp add docs-oauth --url https://docs.example.invalid/mcp \
+  --auth oauth --issuer https://auth.example.invalid/tenant --client-id YOUR_CLIENT_ID \
+  --callback-port 41937 --tool search
+"$LOKI" auth mcp login docs-oauth
+```
+
+The URLs and client ID are placeholders. The issuer must advertise S256 PKCE
+and public-client token requests (`none`). Loki accepts the protected-resource
+metadata only from the approved MCP origin, and the authorization and token
+endpoints only from the pinned issuer's origin. The resource and issuer
+identifiers must match exactly. Cross-origin metadata, client secrets, and
+automatic client registration are not supported. Add `--no-browser` to `login`
+to open the printed URL yourself; the browser must reach the loopback callback.
+
+Review the requested scopes before continuing to the browser. If a tool needs
+additional scopes, rerun `auth mcp login docs-oauth --scope SCOPE` with the
+required scope names (repeat `--scope` for more). To start with fewer scopes,
+sign out first. Start a fresh Loki runtime after signing in and use
+`/mcp connect docs-oauth`; an open runtime never switches to a different grant.
+
+The broker keeps refresh tokens in the protected credential file and leases
+only access tokens to the terminal. An expired or rejected token can be
+refreshed if the issuer provided a refresh token. Loki does not repeat a tool
+call after an auth failure. `"$LOKI" auth mcp logout docs-oauth` removes the
+local grant without removing the server approval. It stops future leases but
+does not revoke already-issued tokens at the issuer.
 
 ## Context compaction
 

@@ -232,14 +232,21 @@ async def _write_callback_response(writer, status, body):
         await writer.drain()
 
 
-async def _read_callback(reader, state, provider, path):
+async def _read_callback(reader, state, provider, path, *, expected_host=None, issuer=None, require_issuer=False):
     try:
         raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=CALLBACK_READ_TIMEOUT_S)
         if len(raw) > CALLBACK_HEADER_MAX_BYTES:
             raise ValueError("callback headers too large")
-        request_line = raw.split(b"\r\n", 1)[0].decode("ascii")
+        lines = raw.split(b"\r\n")
+        request_line = lines[0].decode("ascii")
+        if expected_host is not None:
+            hosts = [line.partition(b":")[2].strip() for line in lines[1:]
+                     if line.partition(b":")[0].lower() == b"host"]
+            if hosts != [expected_host.encode("ascii")]:
+                raise ValueError("invalid OAuth callback host")
         method, target, version = request_line.split(" ")
-        if method != "GET" or version not in {"HTTP/1.0", "HTTP/1.1"}:
+        if (method != "GET" or version not in {"HTTP/1.0", "HTTP/1.1"}
+                or any(ord(char) < 33 or ord(char) > 126 for char in target)):
             raise ValueError("invalid callback request")
         parsed = urllib.parse.urlsplit(target)
         if parsed.scheme or parsed.netloc or parsed.fragment or parsed.path != path:
@@ -248,6 +255,13 @@ async def _read_callback(reader, state, provider, path):
         states = query.get("state", [])
         if len(states) != 1 or not secrets.compare_digest(states[0], state):
             raise ValueError("invalid OAuth state")
+        if issuer is not None:
+            # Check `iss` verbatim, including on errors and when it wasn't
+            # advertised. The issuer-specific registered path and Host above
+            # bind responses from issuers that don't send the parameter.
+            values = query.get("iss", [])
+            if (values or require_issuer) and values != [issuer]:
+                raise ValueError("invalid OAuth callback issuer")
         codes = query.get("code", [])
         errors = query.get("error", [])
         if len(errors) == 1 and errors[0] and not codes:
@@ -262,9 +276,9 @@ async def _read_callback(reader, state, provider, path):
         return "400 Bad Request", "<p>Invalid Loki authentication callback.</p>", None
 
 
-async def _handle_callback(reader, writer, state, result, provider, path):
+async def _handle_callback(reader, writer, state, result, provider, path, **callback_checks):
     try:
-        status, body, outcome = await _read_callback(reader, state, provider, path)
+        status, body, outcome = await _read_callback(reader, state, provider, path, **callback_checks)
         if outcome is not None and not result.done():
             # Commit the first valid callback before yielding to the socket;
             # a disconnected browser cannot undo a received authorization.
@@ -321,28 +335,42 @@ class _BrowserLogin:
             self._result.exception()
 
 
-async def _start_browser_login(provider, path, ports, redirect_host, authorize, exchange):
+async def _start_browser_login(provider, path, ports, redirect_host, authorize, exchange, *, issuer=None, require_issuer=False):
     result = asyncio.get_running_loop().create_future()
     pkce = generate_pkce()
     state = secrets.token_urlsafe(32)
     last_error = None
+
+    def handle(reader, writer):
+        host = None
+        if issuer is not None:
+            port = writer.get_extra_info("sockname")[1]
+            host = f"{redirect_host}:{port}"
+        return _handle_callback(reader, writer, state, result, provider, path,
+                                expected_host=host, issuer=issuer, require_issuer=require_issuer)
+
     for port in ports:
         try:
             server = await asyncio.start_server(
-                lambda reader, writer: _handle_callback(reader, writer, state, result, provider, path),
-                host="127.0.0.1", port=port, limit=CALLBACK_HEADER_MAX_BYTES,
+                handle, host="127.0.0.1", port=port, limit=CALLBACK_HEADER_MAX_BYTES,
             )
             break
         except OSError as error:
             last_error = error
     else:
         raise OAuthLoginError(f"could not bind the {provider} login callback ports") from last_error
-    actual_port = server.sockets[0].getsockname()[1]
-    redirect_uri = f"http://{redirect_host}:{actual_port}{path}"
-    return _BrowserLogin(
-        server, result, authorize(redirect_uri, pkce, state),
-        lambda code: exchange(code, redirect_uri, pkce, state),
-    )
+    try:
+        actual_port = server.sockets[0].getsockname()[1]
+        redirect_uri = f"http://{redirect_host}:{actual_port}{path}"
+        return _BrowserLogin(
+            server, result, authorize(redirect_uri, pkce, state),
+            lambda code: exchange(code, redirect_uri, pkce, state),
+        )
+    except BaseException:
+        server.close()
+        result.cancel()
+        await server.wait_closed()
+        raise
 
 
 async def start_openai_browser_login(*, ports=OPENAI_CALLBACK_PORTS, request=None):

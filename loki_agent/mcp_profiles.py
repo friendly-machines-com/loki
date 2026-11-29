@@ -8,22 +8,27 @@ identifies one approval, not the display name that a later approval may reuse.
 
 from __future__ import annotations
 
+import hashlib
+import math
 import re
 import urllib.parse
 from dataclasses import dataclass, field
 
-from .authentications import AuthSpec, CredentialRef
+from .authentications import AuthSpec, CredentialRef, _visible_ascii, authorization_origin
 
 
 MAX_PROFILES = 8
 MAX_PROFILE_TOOLS = 16
 MAX_URL_BYTES = 2048
 MAX_SECRET_BYTES = 4096
+_MAX_SCOPES = 64
+_BEARER = re.compile(r"[A-Za-z0-9._~+/\-]+=*")
 
 _SERVER_ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _BINDING_ID = re.compile(r"[0-9a-f]{32}")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _HEADER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
+_URL_PATH = re.compile(r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/\-]|%[A-Fa-f0-9]{2})*")
 _TRANSPORT_HEADERS = {
     "accept", "accept-encoding", "authorization", "connection", "content-encoding",
     "content-length", "content-type", "cookie", "expect", "host", "last-event-id",
@@ -42,7 +47,7 @@ def validate_server_id(value):
         raise ValueError("MCP server ID must start with a lowercase letter and use at most 32 letters, digits, '-' or '_'")
 
 
-def _validate_url(url):
+def validate_https_url(url):
     # The HTTP client sends the supplied path. Keep the original key and reject
     # URL forms the first transport cannot send unambiguously (including IPv6
     # Host headers), or which could carry credentials outside a broker lease.
@@ -57,6 +62,8 @@ def _validate_url(url):
         raise ValueError("MCP endpoint has an invalid host or port") from None
     if port == 0 or not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]+)?", parsed.netloc):
         raise ValueError("MCP endpoint needs a DNS name or IPv4 address and must not contain user information")
+    if not _URL_PATH.fullmatch(parsed.path):
+        raise ValueError("MCP endpoint has an invalid URL path")
 
 
 @dataclass(frozen=True)
@@ -72,8 +79,8 @@ class McpProfile:
         validate_server_id(self.server_id)
         if not isinstance(self.binding_id, str) or not _BINDING_ID.fullmatch(self.binding_id):
             raise ValueError("invalid MCP server binding")
-        _validate_url(self.url)
-        if self.auth_mode not in ["none", "bearer", "header"]:
+        validate_https_url(self.url)
+        if self.auth_mode not in ["none", "bearer", "header", "oauth"]:
             raise ValueError("invalid MCP authentication mode")
         if self.auth_mode == "header":
             header = self.header_name
@@ -118,14 +125,101 @@ class McpProfile:
                         self.header_name, frozenset([self.url]))
 
 
+def oauth_scopes(values):
+    # OAuth scope-token grammar, including case-sensitive opaque names. Both
+    # login and durable refresh verify this before displaying/storing scopes.
+    if (not isinstance(values, list) or len(values) > _MAX_SCOPES
+            or not all(_visible_ascii(scope, max_size=256) and '"' not in scope and "\\" not in scope for scope in values)):
+        raise ValueError("invalid MCP OAuth scopes")
+    return frozenset(values)
+
+
+def oauth_callback_path(issuer):
+    validate_https_url(issuer)
+    # RFC 9700 mix-up fallback for issuers omitting `iss`: each issuer has a
+    # distinct registered loopback path, even after all its grants are removed.
+    return "/mcp/callback/" + hashlib.sha256(issuer.encode("ascii")).hexdigest()[:32]
+
+
+def oauth_redirect_uri(issuer, port):
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("MCP OAuth requires a registered loopback callback port (1–65535)")
+    return f"http://127.0.0.1:{port}{oauth_callback_path(issuer)}"
+
+
+@dataclass(frozen=True)
+class McpOAuthSettings:
+    """Pinned registration, kept in the supervisor, not capability metadata."""
+
+    issuer: str
+    client_id: str
+    callback_port: int
+
+    def __post_init__(self):
+        oauth_redirect_uri(self.issuer, self.callback_port)
+        if not _visible_ascii(self.client_id, max_size=512):
+            raise ValueError("MCP OAuth requires a pre-registered public client ID")
+
+
+@dataclass(frozen=True)
+class McpOAuthTokens:
+    access_token: str = field(repr=False)
+    refresh_token: str | None = field(repr=False)
+    expires_at: float | None
+    scopes: frozenset[str]
+
+    def __post_init__(self):
+        if (not _visible_ascii(self.access_token, max_size=MAX_SECRET_BYTES)
+                or not _BEARER.fullmatch(self.access_token)
+                or (self.refresh_token is not None and not _visible_ascii(self.refresh_token, max_size=MAX_SECRET_BYTES))):
+            raise ValueError("invalid MCP OAuth tokens")
+        if self.expires_at is not None and (type(self.expires_at) not in [int, float]
+                                            or not 0 <= self.expires_at <= 1e15 or not math.isfinite(self.expires_at)):
+            raise ValueError("invalid MCP OAuth expiration time")
+        if not isinstance(self.scopes, frozenset):
+            raise ValueError("invalid MCP OAuth scopes")
+        oauth_scopes(list(self.scopes))
+
+
+@dataclass(frozen=True)
+class McpOAuthGrant:
+    """Durable version of one user's grant. Pending refreshes carry no tokens."""
+
+    grant_id: str
+    generation: int
+    state: str
+    token_endpoint: str
+    tokens: McpOAuthTokens | None
+
+    def __post_init__(self):
+        if (not isinstance(self.grant_id, str) or not _BINDING_ID.fullmatch(self.grant_id)
+                or type(self.generation) is not int or self.generation < 1
+                or self.state not in ["active", "refreshing", "reauth-required"]
+                or (not isinstance(self.tokens, McpOAuthTokens) if self.state == "active" else self.tokens is not None)):
+            raise ValueError("invalid MCP OAuth grant")
+        validate_https_url(self.token_endpoint)
+
+
 @dataclass(frozen=True)
 class StoredMcpProfile:
-    """Owner-only pair. Only the credential store and broker consume the secret."""
+    """Owner-only approval and credential state. Only McpProfile is delegated."""
 
     profile: McpProfile
     secret: str | None = field(repr=False)
+    oauth: McpOAuthSettings | None = None
+    grant: McpOAuthGrant | None = None
 
     def __post_init__(self):
+        if self.profile.auth_mode == "oauth":
+            if self.secret is not None or not isinstance(self.oauth, McpOAuthSettings):
+                raise ValueError("MCP OAuth requires a pinned public registration, not a static credential")
+            if self.grant is not None:
+                if (not isinstance(self.grant, McpOAuthGrant)
+                        or authorization_origin(self.grant.token_endpoint) != authorization_origin(self.oauth.issuer)):
+                    raise ValueError("MCP token endpoint must be on the approved issuer's origin")
+            return
+        if self.oauth is not None or self.grant is not None:
+            raise ValueError("MCP OAuth details require an OAuth profile")
         if self.profile.credential is None:
             if self.secret is not None:
                 raise ValueError("anonymous MCP profiles cannot contain a credential")

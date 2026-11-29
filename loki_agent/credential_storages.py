@@ -626,12 +626,37 @@ class JsonCredentialStorage:
         # loads or refreshes. Only MCP readers decode these records.
         if not isinstance(record, dict) or "secret" not in record or "server_id" in record:
             raise CredentialStorageError("invalid MCP server approval")
-        metadata = {key: value for key, value in record.items() if key != "secret"}
+        metadata = {key: value for key, value in record.items() if key not in {"secret", "oauth", "grant"}}
         try:
             profile = mcp_profiles.McpProfile.from_metadata(dict(metadata, server_id=server_id))
-            return mcp_profiles.StoredMcpProfile(profile, record["secret"])
-        except ValueError as error:
-            raise CredentialStorageError(f"invalid MCP server approval: {error}") from None
+            settings = mcp_profiles.McpOAuthSettings(**record["oauth"]) if "oauth" in record else None
+            grant = None
+            if "grant" in record:
+                if not isinstance(record["grant"], dict):
+                    raise ValueError("invalid MCP grant fields")
+                fields = dict(record["grant"])
+                raw = fields.pop("tokens", None)
+                tokens = None
+                if raw is not None:
+                    tokens = mcp_profiles.McpOAuthTokens(
+                        raw["access_token"], raw["refresh_token"], raw["expires_at"], mcp_profiles.oauth_scopes(raw["scopes"]),
+                    )
+                    if raw.keys() != {"access_token", "refresh_token", "expires_at", "scopes"}:
+                        raise ValueError("invalid MCP token fields")
+                grant = mcp_profiles.McpOAuthGrant(tokens=tokens, **fields)
+            return mcp_profiles.StoredMcpProfile(profile, record["secret"], settings, grant)
+        except (KeyError, TypeError, ValueError):
+            raise CredentialStorageError("invalid MCP server approval or sign-in") from None
+
+    @staticmethod
+    def _mcp_grant_data(grant):
+        value = {"grant_id": grant.grant_id, "generation": grant.generation, "state": grant.state,
+                 "token_endpoint": grant.token_endpoint}
+        if grant.tokens is not None:
+            tokens = grant.tokens
+            value["tokens"] = {"access_token": tokens.access_token, "refresh_token": tokens.refresh_token,
+                               "expires_at": tokens.expires_at, "scopes": sorted(tokens.scopes)}
+        return value
 
     def load_mcp_profiles(self):
         records = self._mcp_records(self.load_document())
@@ -655,6 +680,12 @@ class JsonCredentialStorage:
             metadata = profile.to_metadata()
             del metadata["server_id"]
             metadata["secret"] = stored.secret
+            if stored.oauth is not None:
+                settings = stored.oauth
+                metadata["oauth"] = {"issuer": settings.issuer, "client_id": settings.client_id,
+                                     "callback_port": settings.callback_port}
+            if stored.grant is not None:
+                raise CredentialStorageError("sign in separately after approving an MCP server")
             document.setdefault("mcp_servers", {})[profile.server_id] = metadata
             self._next_revision(document)
             self._write_document_at(directory_fd, document)
@@ -668,6 +699,126 @@ class JsonCredentialStorage:
             self._next_revision(document)
             self._write_document_at(directory_fd, document)
             return True
+
+    async def store_mcp_login(self, previous, token_endpoint, tokens):
+        """Commit new consent, without replacing a different profile or login."""
+        name = previous.profile.server_id
+        async with self._locked_document() as [directory_fd, document]:
+            record = self._mcp_records(document).get(name)
+            current = self._mcp_record(name, record) if record is not None else None
+            expected_id = previous.grant.grant_id if previous.grant is not None else None
+            actual_id = current.grant.grant_id if current is not None and current.grant is not None else None
+            if (current is None or current.profile != previous.profile or current.oauth != previous.oauth
+                    or current.oauth is None or expected_id != actual_id):
+                raise CredentialStorageError("MCP approval or sign-in changed; start login again")
+            grant = mcp_profiles.McpOAuthGrant(secrets.token_hex(16), self._next_revision(document),
+                                               "active", token_endpoint, tokens)
+            replace(current, grant=grant)  # Validate issuer binding before publication.
+            record["grant"] = self._mcp_grant_data(grant)
+            self._write_document_at(directory_fd, document)
+            return grant
+
+    async def remove_mcp_login(self, server_id):
+        async with self._locked_document() as [directory_fd, document]:
+            record = self._mcp_records(document).get(server_id)
+            if record is None or self._mcp_record(server_id, record).oauth is None:
+                raise CredentialStorageError("no approved MCP OAuth server with that name")
+            if "grant" not in record:
+                return False
+            del record["grant"]
+            self._next_revision(document)
+            self._write_document_at(directory_fd, document)
+            return True
+
+    def _mcp_current_grant(self, document, profile, grant_id):
+        record = self._mcp_records(document).get(profile.server_id)
+        current = self._mcp_record(profile.server_id, record) if record is not None else None
+        if (current is None or current.profile != profile or current.grant is None
+                or current.grant.grant_id != grant_id):
+            raise authentications.CredentialUnavailable("MCP sign-in was removed or changed; restart Loki")
+        return current
+
+    @staticmethod
+    def _mcp_refresh_needed(grant, rejected_generation, clock):
+        if grant.state == "reauth-required":
+            raise authentications.RefreshPermanentError("MCP sign-in must be renewed")
+        if grant.state == "refreshing":
+            return True  # Only the grant lock distinguishes a live exchange from a crash marker.
+        expiry = grant.tokens.expires_at
+        return (expiry is not None and expiry <= clock()) or rejected_generation == grant.generation
+
+    async def mcp_oauth_for_lease(self, profile, grant_id, rejected_generation, *, refresh=None, clock=None):
+        """Return the current generation of this supervisor's original grant.
+
+        Multiple supervisors can lease one grant. Its durable generation, not
+        a process-local counter, identifies a rejected access token. Use the
+        existing protected-file lock primitive with a basename derived from
+        the validated grant ID; never hold the document lock over network I/O.
+        """
+        from . import mcp_authorizations
+
+        clock = clock or time.time
+        attempt = None
+        try:
+            current = self._mcp_current_grant(self.load_document(), profile, grant_id)
+            if not self._mcp_refresh_needed(current.grant, rejected_generation, clock):
+                return current.grant
+            async with self._locked_file(f"mcp-refresh-{current.grant.grant_id}.lock"):
+                async with self._locked_document() as [directory_fd, document]:
+                    current = self._mcp_current_grant(document, profile, grant_id)
+                    grant = current.grant
+                    if not self._mcp_refresh_needed(grant, rejected_generation, clock):
+                        return grant  # Another supervisor already completed this refresh.
+                    if grant.state != "active" or grant.tokens.refresh_token is None:
+                        raise authentications.RefreshPermanentError("MCP sign-in must be renewed")
+                    attempt = self._next_revision(document)
+                    marker = replace(grant, generation=attempt, state="refreshing", tokens=None)
+                    self._mcp_records(document)[profile.server_id]["grant"] = self._mcp_grant_data(marker)
+                    self._write_document_at(directory_fd, document)
+
+                try:
+                    tokens = await (refresh or mcp_authorizations.refresh)(profile, current.oauth, grant)
+                    if not isinstance(tokens, mcp_profiles.McpOAuthTokens):
+                        raise authentications.RefreshIndeterminateError("MCP refresh returned invalid credentials")
+                except asyncio.CancelledError as error:
+                    # A second cancellation can leave the token-free marker;
+                    # even then no process can replay the possibly spent token.
+                    with contextlib.suppress(CredentialStorageError, authentications.CredentialError):
+                        await self._finish_mcp_attempt(current, attempt, None,
+                                                       restore=not getattr(error, "request_may_have_been_sent", True))
+                    raise
+                except authentications.RefreshTransientError as error:
+                    await self._finish_mcp_attempt(current, attempt, None, restore=not error.request_may_have_been_sent)
+                    if error.request_may_have_been_sent:
+                        raise authentications.RefreshIndeterminateError("MCP refresh delivery is uncertain") from None
+                    raise
+                except Exception as error:
+                    with contextlib.suppress(CredentialStorageError, authentications.CredentialError):
+                        await self._finish_mcp_attempt(current, attempt, None)
+                    if isinstance(error, authentications.RefreshPermanentError):
+                        raise
+                    raise authentications.RefreshIndeterminateError("MCP refresh did not complete") from None
+                return await self._finish_mcp_attempt(current, attempt, tokens)
+        except (CredentialStorageError, OSError):
+            if attempt is not None:
+                raise authentications.RefreshIndeterminateError("Could not finalize MCP refresh; sign in again") from None
+            raise authentications.CredentialUnavailable("MCP sign-in is unavailable") from None
+
+    async def _finish_mcp_attempt(self, previous, attempt, tokens, *, restore=False):
+        async with self._locked_document() as [directory_fd, document]:
+            current = self._mcp_current_grant(document, previous.profile, previous.grant.grant_id)
+            marker = current.grant
+            if current.oauth != previous.oauth or marker.state != "refreshing" or marker.generation != attempt:
+                raise authentications.RefreshPermanentError("MCP sign-in changed; restart Loki")
+            revision = self._next_revision(document)
+            # Proven-unsent restoration keeps the rejected access generation;
+            # incrementing it would let callers mistake an old token for a new one.
+            selected = previous.grant if restore else replace(
+                marker, generation=revision, state="active" if tokens is not None else "reauth-required", tokens=tokens,
+            )
+            self._mcp_records(document)[current.profile.server_id]["grant"] = self._mcp_grant_data(selected)
+            self._write_document_at(directory_fd, document)
+            return selected
 
     async def store_openai_login(self, tokens):
         normalized = tokens.normalized()

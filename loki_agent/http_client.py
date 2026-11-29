@@ -245,16 +245,8 @@ class HttpBodyStream:
             if size < 0:
                 raise OSError(f"invalid chunk size {size_text!r}")
             if size == 0:
-                trailer_bytes = 0
-                while True:
-                    trailer = await self._read(self.reader.readline())
-                    if not trailer:
-                        raise OSError("unexpected EOF in HTTP response trailers")
-                    trailer_bytes += len(trailer)
-                    if trailer_bytes > HTTP_HEADER_MAX_BYTES:
-                        raise OSError("HTTP response trailers too large")
-                    if trailer in [b"\r\n", b"\n"]:
-                        return
+                await _read_chunk_trailers(lambda: self._read(self.reader.readline()))
+                return
             if self.bytes_received + size > self.max_bytes:
                 raise OSError(
                     f"HTTP response body exceeds {self.max_bytes} byte limit")
@@ -359,35 +351,46 @@ async def _read_content_length(reader: asyncio.StreamReader, length: int,
     return body, truncated
 
 
+async def _read_chunk_trailers(readline):
+    trailer_bytes = 0
+    while True:
+        trailer = await readline()
+        if not trailer:
+            raise OSError("unexpected EOF in HTTP response trailers")
+        trailer_bytes += len(trailer)
+        if trailer_bytes > HTTP_HEADER_MAX_BYTES:
+            raise OSError("HTTP response trailers too large")
+        if trailer in [b"\r\n", b"\n"]:
+            return
+
+
 async def _read_chunked_body(reader: asyncio.StreamReader, max_bytes: int) -> tuple[bytes, bool]:
     chunks = []
     total = 0
-    truncated = False
     while True:
         line = await reader.readline()
         if not line:
-            break
+            raise OSError("unexpected EOF in chunked HTTP response")
         size_text = line.split(b';', 1)[0].strip()
         try:
             size = int(size_text, 16)
         except ValueError:
             raise OSError(f"invalid chunk size {size_text!r}")
+        if size < 0:
+            raise OSError(f"invalid chunk size {size_text!r}")
         if size == 0:
-            await reader.readline()
-            break
-        data = await reader.readexactly(size)
-        await reader.readexactly(2)  # CRLF
-        keep = 0
-        if total < max_bytes:
-            keep = min(size, max_bytes - total)
-            chunks.append(data[:keep])
+            await _read_chunk_trailers(reader.readline)
+            return b''.join(chunks), False
+        # A chunk's claimed size is not an allowed allocation. OAuth and
+        # other bounded readers still need truncation to stop at their cap.
+        keep = min(size, max_bytes - total)
+        if keep:
+            chunks.append(await reader.readexactly(keep))
             total += keep
         if size > keep:
-            # The connection is closed by async_http_request(); draining the
-            # rest of an over-limit response would defeat the byte cap.
-            truncated = True
-            break
-    return b''.join(chunks), truncated
+            return b''.join(chunks), True
+        if await reader.readexactly(2) != b"\r\n":
+            raise OSError("invalid chunk terminator")
 
 
 def _build_raw_request(method: str, request_url: str, headers_in: dict | None = None,
