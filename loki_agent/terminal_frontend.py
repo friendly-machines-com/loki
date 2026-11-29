@@ -804,14 +804,15 @@ async def _run_mcp_command(command_text, reader):
         return
     action, name = arguments
     if action == "disconnect":
-        disconnected = connections is not None and connections.disconnect(name)
-        if disconnected:
-            try:
-                await connections.settle()
-            except McpError as error:
-                _print_text_line("Could not finish disconnecting MCP server: ", error, file=sys.stderr)
-                return
-        print("MCP server disconnected." if disconnected else "No such connected MCP server.", file=sys.stderr)
+        if connections is None or not connections.disconnect(name):
+            print("No such connected MCP server.", file=sys.stderr)
+            return
+        try:
+            await connections.settle()
+        except McpError as error:
+            _print_text_line("Could not finish disconnecting MCP server: ", error, file=sys.stderr)
+            return
+        print("MCP server disconnected.", file=sys.stderr)
         return
     if connections is None:
         print("No approved MCP servers. Approve one outside the chat and restart Loki.", file=sys.stderr)
