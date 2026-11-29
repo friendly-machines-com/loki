@@ -17,7 +17,7 @@ import socket
 from enum import StrEnum
 
 from . import host_ipc, mcp_profiles
-from .lifetimes import finish_cleanup
+from .lifetimes import discard_reply, finish_cleanup
 from .authentications import (
     MCP_HTTP_CREDENTIAL_KIND,
     CredentialAuthority,
@@ -365,17 +365,12 @@ class CredentialClient(_CapabilityConnection):
                 self._writer.write(encoded)
                 await self._writer.drain()
             return await future
-        except (BrokenPipeError, ConnectionError, OSError) as error:
-            if not future.done():
-                future.cancel()
-            else:
-                with contextlib.suppress(
-                        asyncio.CancelledError, CapabilityError):
-                    future.exception()
+        except OSError as error:
             raise CapabilityError(
                 "credential capability is closed") from error
         finally:
             self._pending.pop(request_id, None)
+            discard_reply(future)
 
     async def _read_messages(self):
         failure = None

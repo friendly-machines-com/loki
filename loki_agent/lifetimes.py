@@ -8,6 +8,16 @@ from typing import Any, TypeVar
 _Result = TypeVar("_Result")
 
 
+def discard_reply(reply: asyncio.Future[_Result]) -> None:
+    """Retire an unregistered reply slot, not a task that still needs joining.
+
+    Credential IPC and stdio requests may leave before awaiting their reply.
+    Cancel an empty slot; observe an already delivered error without raising it.
+    """
+    if not reply.cancel() and not reply.cancelled():
+        reply.exception()
+
+
 async def finish_cleanup(cleanup, *, preserve_failure=False):
     """Own and join cleanup, then propagate cancellation or its actual failure.
 

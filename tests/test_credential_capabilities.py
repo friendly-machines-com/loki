@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import os
 import socket
 import sys
@@ -176,6 +177,43 @@ class CredentialCapabilityTests(unittest.IsolatedAsyncioTestCase):
             [(self.first, "first-secret", 0) if index % 2 == 0
              else (self.second, "second-secret", 0)
              for index in range(20)])
+
+    async def test_cancel_during_writer_drain_retires_a_received_error(self):
+        await self.connect({self.first})
+        writer = self.client._writer
+        drain = writer.drain
+        decode_error = credential_capabilities._error_from_wire
+        received = asyncio.Event()
+        diagnostics = []
+        loop = asyncio.get_running_loop()
+        self.addCleanup(loop.set_exception_handler, loop.get_exception_handler())
+        loop.set_exception_handler(lambda _loop, context: diagnostics.append(context.get("message")))
+
+        async def paused_drain():
+            await drain()
+            await asyncio.Event().wait()
+
+        def observe_error(message):
+            received.set()
+            return decode_error(message)
+
+        with mock.patch.object(writer, "drain", new=paused_drain), \
+                mock.patch.object(credential_capabilities, "_error_from_wire", new=observe_error):
+            request = asyncio.create_task(self.client.lease(self.second, destination=DESTINATION))
+            try:
+                await observe_fixture(received.wait(), request, self.client._reader_task)
+                self.assertFalse(request.done())
+                request.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+            finally:
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+        del request
+        # A later reply also releases any reference held by the receive loop.
+        self.assertEqual((await self.client.lease(self.first, destination=DESTINATION)).value, "first-secret")
+        gc.collect()
+        self.assertEqual(diagnostics, [])
 
     async def test_server_serializes_requests_for_bounded_backpressure(self):
         active = 0
