@@ -79,14 +79,14 @@ def _no_duplicate_object(pairs):
     return value
 
 
-def _integer(value, label):
+def _integer(value: object, label: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise CredentialStorageError(
             f"credential {label} must be a non-negative integer")
     return value
 
 
-def _optional_number(value, label):
+def _optional_number(value: object, label: str) -> float | None:
     if value is None:
         return None
     if (not isinstance(value, (int, float))
@@ -96,7 +96,7 @@ def _optional_number(value, label):
     return float(value)
 
 
-def _optional_string(value, label):
+def _optional_string(value: object, label: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value:
@@ -105,7 +105,7 @@ def _optional_string(value, label):
     return value
 
 
-def _required_string(value, label):
+def _required_string(value: object, label: str) -> str:
     if not isinstance(value, str) or not value:
         raise CredentialStorageError(
             f"credential {label} must be a non-empty string")
@@ -316,6 +316,35 @@ def _active_anthropic_record(tokens, revision):
 
 def _inactive_anthropic_record(state, revision):
     return {"type": ANTHROPIC_RECORD_TYPE, "state": state, "revision": revision}
+
+
+def _mcp_grant_from_record(record: object) -> mcp_profiles.McpOAuthGrant:
+    # Keep the persisted object read-only. Token bytes and retained consent
+    # have different shapes and lifetimes; decode them into separate values.
+    if (not isinstance(record, dict)
+            or record.keys() - {"tokens", "refresh_slot", "retained_scopes"} != {"grant_id", "generation", "state", "token_endpoint"}):
+        raise ValueError("invalid MCP grant fields")
+    token_fields = record.get("tokens")
+    tokens = None
+    if token_fields is not None:
+        if not isinstance(token_fields, dict) or token_fields.keys() != {"access_token", "refresh_token", "expires_at", "scopes"}:
+            raise ValueError("invalid MCP token fields")
+        tokens = mcp_profiles.McpOAuthTokens(
+            access_token=_required_string(token_fields["access_token"], "MCP access token"),
+            refresh_token=_optional_string(token_fields["refresh_token"], "MCP refresh token"),
+            expires_at=_optional_number(token_fields["expires_at"], "MCP token expiry"),
+            scopes=mcp_profiles.oauth_scopes(token_fields["scopes"]),
+        )
+    slot = record.get("refresh_slot")
+    return mcp_profiles.McpOAuthGrant(
+        grant_id=_required_string(record["grant_id"], "MCP grant ID"),
+        generation=_integer(record["generation"], "MCP grant generation"),
+        state=_required_string(record["state"], "MCP grant state"),
+        token_endpoint=_required_string(record["token_endpoint"], "MCP token endpoint"),
+        tokens=tokens,
+        refresh_slot=_integer(slot, "MCP refresh slot") if slot is not None else None,
+        retained_scopes=mcp_profiles.oauth_scopes(record["retained_scopes"]) if "retained_scopes" in record else None,
+    )
 
 
 class JsonCredentialStorage:
@@ -631,7 +660,7 @@ class JsonCredentialStorage:
         return records
 
     @staticmethod
-    def _mcp_record(server_id, record):
+    def _mcp_record(server_id: str, record: object) -> mcp_profiles.StoredMcpProfile:
         # A malformed optional MCP entry must not change how another login
         # loads or refreshes. Only MCP readers decode these records.
         if not isinstance(record, dict) or "secret" not in record or "server_id" in record:
@@ -639,39 +668,39 @@ class JsonCredentialStorage:
         metadata = {key: value for key, value in record.items() if key not in {"secret", "oauth", "grant"}}
         try:
             profile = mcp_profiles.profile_from_metadata(dict(metadata, server_id=server_id))
-            settings = mcp_profiles.McpOAuthSettings(**record["oauth"]) if "oauth" in record else None
-            grant = None
-            if "grant" in record:
-                if not isinstance(record["grant"], dict):
-                    raise ValueError("invalid MCP grant fields")
-                fields = dict(record["grant"])
-                if "retained_scopes" in fields:
-                    fields["retained_scopes"] = mcp_profiles.oauth_scopes(fields["retained_scopes"])
-                raw = fields.pop("tokens", None)
-                tokens = None
-                if raw is not None:
-                    tokens = mcp_profiles.McpOAuthTokens(
-                        raw["access_token"], raw["refresh_token"], raw["expires_at"], mcp_profiles.oauth_scopes(raw["scopes"]),
-                    )
-                    if raw.keys() != {"access_token", "refresh_token", "expires_at", "scopes"}:
-                        raise ValueError("invalid MCP token fields")
-                grant = mcp_profiles.McpOAuthGrant(tokens=tokens, **fields)
-            return mcp_profiles.StoredMcpProfile(profile, record["secret"], settings, grant)
-        except (KeyError, TypeError, ValueError):
+            settings = None
+            if "oauth" in record:
+                registration = record["oauth"]
+                if not isinstance(registration, dict) or registration.keys() != {"issuer", "client_id", "callback_port"}:
+                    raise ValueError("invalid MCP registration fields")
+                settings = mcp_profiles.McpOAuthSettings(
+                    issuer=_required_string(registration["issuer"], "MCP issuer"),
+                    client_id=_required_string(registration["client_id"], "MCP client ID"),
+                    callback_port=_integer(registration["callback_port"], "MCP callback port"),
+                )
+            grant = _mcp_grant_from_record(record["grant"]) if "grant" in record else None
+            secret = _optional_string(record["secret"], "MCP static credential")
+            return mcp_profiles.StoredMcpProfile(profile, secret, settings, grant)
+        except (CredentialStorageError, KeyError, TypeError, ValueError, OverflowError):
             raise CredentialStorageError("invalid MCP server approval or sign-in") from None
 
     @staticmethod
-    def _mcp_grant_data(grant):
-        value = {"grant_id": grant.grant_id, "generation": grant.generation, "state": grant.state,
-                 "token_endpoint": grant.token_endpoint}
-        if grant.tokens is not None:
-            tokens = grant.tokens
+    def _mcp_grant_data(grant: mcp_profiles.McpOAuthGrant) -> dict[str, object]:
+        value: dict[str, object] = {
+            "grant_id": grant.grant_id,
+            "generation": grant.generation,
+            "state": grant.state,
+            "token_endpoint": grant.token_endpoint,
+        }
+        tokens = grant.tokens
+        if tokens is not None:
             value["tokens"] = {"access_token": tokens.access_token, "refresh_token": tokens.refresh_token,
                                "expires_at": tokens.expires_at, "scopes": sorted(tokens.scopes)}
         if grant.refresh_slot is not None:
             value["refresh_slot"] = grant.refresh_slot
-        if grant.retained_scopes is not None:
-            value["retained_scopes"] = sorted(grant.retained_scopes)
+        retained_scopes = grant.retained_scopes
+        if retained_scopes is not None:
+            value["retained_scopes"] = sorted(retained_scopes)
         return value
 
     def load_mcp_profiles(self):

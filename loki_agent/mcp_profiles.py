@@ -198,7 +198,7 @@ def profile_from_metadata(value):
     return McpProfile.from_metadata(value)
 
 
-def oauth_scopes(values):
+def oauth_scopes(values: object) -> frozenset[str]:
     # OAuth scope-token grammar, including case-sensitive opaque names. Both
     # login and durable refresh verify this before displaying/storing scopes.
     if (not isinstance(values, list) or len(values) > _MAX_SCOPES

@@ -238,6 +238,24 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
         self.initial = self.storage.load_mcp_profile("docs")
         self.grant = await self.storage.store_mcp_login(self.initial, TOKEN_URL, tokens())
 
+    def test_malformed_stored_grant_is_rejected_by_profile_loader(self):
+        document = self.storage.load_document()
+        record = document["mcp_servers"]["docs"]
+        grant = record["grant"]
+        token_fields = grant["tokens"]
+        for label, malformed in [
+                ["tokens not an object", dict(grant, tokens=["docs.read"])],
+                ["missing token field", dict(grant, tokens={key: value for key, value in token_fields.items() if key != "refresh_token"})],
+                ["extra token field", dict(grant, tokens=dict(token_fields, extra=True))],
+                ["out-of-range expiry", dict(grant, tokens=dict(token_fields, expires_at=10**400))],
+                ["active grant without tokens", dict(grant, tokens=None)],
+                ["active grant with retained scopes", dict(grant, retained_scopes=["docs.read"])],
+                ["extra grant field", dict(grant, extra=True)]]:
+            snapshot = dict(document, mcp_servers={"docs": dict(record, grant=malformed)})
+            with self.subTest(label=label), mock.patch.object(self.storage, "load_document", return_value=snapshot):
+                with self.assertRaisesRegex(credential_storages.CredentialStorageError, "invalid MCP server approval or sign-in"):
+                    self.storage.load_mcp_profile("docs")
+
     async def test_shared_durable_generation_deduplicates_cross_supervisor_rejections(self):
         other = credential_storages.JsonCredentialStorage(self.temporary.name)
         self.addCleanup(other.close)
