@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 
-from . import authentications, file_locks, paths, private_files
+from . import authentications, file_locks, mcp_profiles, paths, private_files
 from .credential_errors import CredentialStorageError
 
 
@@ -612,6 +612,62 @@ class JsonCredentialStorage:
                 approvals[credential.encode()] = sorted(combined)
                 self._next_revision(document)
                 self._write_document_at(directory_fd, document)
+
+    @staticmethod
+    def _mcp_records(document):
+        records = document.get("mcp_servers", {})
+        if not isinstance(records, dict) or len(records) > mcp_profiles.MAX_PROFILES:
+            raise CredentialStorageError("invalid MCP server approvals")
+        return records
+
+    @staticmethod
+    def _mcp_record(server_id, record):
+        # A malformed optional MCP entry must not change how another login
+        # loads or refreshes. Only MCP readers decode these records.
+        if not isinstance(record, dict) or "secret" not in record or "server_id" in record:
+            raise CredentialStorageError("invalid MCP server approval")
+        metadata = {key: value for key, value in record.items() if key != "secret"}
+        try:
+            profile = mcp_profiles.McpProfile.from_metadata(dict(metadata, server_id=server_id))
+            return mcp_profiles.StoredMcpProfile(profile, record["secret"])
+        except ValueError as error:
+            raise CredentialStorageError(f"invalid MCP server approval: {error}") from None
+
+    def load_mcp_profiles(self):
+        records = self._mcp_records(self.load_document())
+        profiles = [self._mcp_record(name, record).profile for name, record in records.items()]
+        if len({profile.binding_id for profile in profiles}) != len(profiles):
+            raise CredentialStorageError("duplicate MCP server bindings")
+        return profiles
+
+    def load_mcp_profile(self, server_id):
+        records = self._mcp_records(self.load_document())
+        return self._mcp_record(server_id, records[server_id]) if server_id in records else None
+
+    async def add_mcp_profile(self, stored):
+        profile = stored.profile
+        async with self._locked_document() as [directory_fd, document]:
+            records = self._mcp_records(document)
+            if profile.server_id in records:
+                raise CredentialStorageError("MCP server already exists; remove it before adding it again")
+            if len(records) >= mcp_profiles.MAX_PROFILES:
+                raise CredentialStorageError(f"approve at most {mcp_profiles.MAX_PROFILES} MCP servers")
+            metadata = profile.to_metadata()
+            del metadata["server_id"]
+            metadata["secret"] = stored.secret
+            document.setdefault("mcp_servers", {})[profile.server_id] = metadata
+            self._next_revision(document)
+            self._write_document_at(directory_fd, document)
+
+    async def remove_mcp_profile(self, server_id):
+        async with self._locked_document() as [directory_fd, document]:
+            records = self._mcp_records(document)
+            if server_id not in records:
+                return False
+            del records[server_id]
+            self._next_revision(document)
+            self._write_document_at(directory_fd, document)
+            return True
 
     async def store_openai_login(self, tokens):
         normalized = tokens.normalized()

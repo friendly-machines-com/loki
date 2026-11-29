@@ -10,10 +10,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime
+import getpass
+import secrets
 import sys
+import warnings
 import webbrowser
 
-from . import credential_storages, oauth_logins
+from . import credential_storages, mcp_profiles, oauth_logins
 
 
 def _parser(program):
@@ -47,7 +50,69 @@ def _parser(program):
     logout = commands.add_parser(
         "logout", help="remove a persistent login")
     logout.add_argument("provider", choices=["openai", "anthropic"])
+
+    mcp = commands.add_parser("mcp", help="manage approved MCP servers")
+    mcp_commands = mcp.add_subparsers(dest="mcp_command", required=True)
+    add = mcp_commands.add_parser("add", help="approve an HTTPS server and specific tools")
+    add.add_argument("server_id")
+    add.add_argument("--url", required=True)
+    add.add_argument("--auth", choices=["none", "bearer", "header"], required=True)
+    add.add_argument("--header-name", help="API key header for --auth header")
+    add.add_argument("--tool", action="append", required=True, help="exact server tool name; repeat to approve more")
+    mcp_commands.add_parser("list", help="list approvals without connecting")
+    remove = mcp_commands.add_parser("remove", help="remove a server approval")
+    remove.add_argument("server_id")
     return parser
+
+
+async def _manage_mcp(arguments, storage):
+    # Only the out-of-session command can approve these bindings. Model/provider
+    # destination prompts can neither create nor widen a remote tool grant.
+    if arguments.mcp_command == "list":
+        profiles = storage.load_mcp_profiles()
+        if not profiles:
+            print("No approved MCP servers.")
+        for profile in sorted(profiles, key=lambda profile: profile.server_id):
+            print(f"{profile.server_id}: {profile.url} ({profile.auth_mode}) — {', '.join(sorted(profile.tools))}")
+        return 0
+    try:
+        mcp_profiles.validate_server_id(arguments.server_id)
+        if arguments.mcp_command == "remove":
+            removed = await storage.remove_mcp_profile(arguments.server_id)
+            print("Removed MCP server. Disconnect it in any open chats." if removed else "No such MCP server.")
+            return 0 if removed else 1
+        if len(set(arguments.tool)) != len(arguments.tool):
+            raise ValueError("approve each MCP tool only once")
+        profile = mcp_profiles.McpProfile(
+            arguments.server_id, secrets.token_hex(16), arguments.url,
+            arguments.auth, arguments.header_name, frozenset(arguments.tool),
+        )
+        if not sys.stdin.isatty():
+            raise ValueError("MCP server approval requires an interactive terminal")
+        if storage.load_mcp_profile(profile.server_id) is not None:
+            raise ValueError("MCP server already exists; remove it before adding it again")
+        auth = profile.header_name if profile.header_name else profile.auth_mode
+        print(f"MCP endpoint: {profile.url}\nAuthentication: {auth}")
+        print(f"Allow these tools to receive data and act: {', '.join(sorted(profile.tools))}")
+        if input("Approve this server? [y/N] ").strip().lower() not in {"y", "yes"}:
+            print("MCP server not approved.")
+            return 1
+        secret = None
+        if profile.credential is not None:
+            # getpass otherwise falls back to visible input on some terminals.
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                secret = getpass.getpass("MCP credential: ")
+        await storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(profile, secret))
+        print(f"MCP server approved. In a new Loki runtime, use /mcp connect {profile.server_id}.")
+        return 0
+    except getpass.GetPassWarning:
+        raise credential_storages.CredentialStorageError("masked input is unavailable") from None
+    except EOFError:
+        print("MCP server not approved.")
+        return 1
+    except ValueError as error:
+        raise credential_storages.CredentialStorageError(str(error)) from None
 
 
 def _time_text(value):
@@ -182,6 +247,8 @@ async def run(arguments, *, program="loki", storage=None):
     credential_storage = (
         storage if storage is not None else credential_storages.JsonCredentialStorage())
     try:
+        if parsed.command == "mcp":
+            return await _manage_mcp(parsed, credential_storage)
         if parsed.command == "login":
             if parsed.provider == "anthropic":
                 return await _login_anthropic(parsed, credential_storage)

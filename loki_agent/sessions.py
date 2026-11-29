@@ -12,10 +12,13 @@ import os
 import sys
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from .response_headers import Store
 from .lifetimes import finish_cleanup
+
+if TYPE_CHECKING:
+    from .mcp_tools import McpConnections
 from .usages import ContextTracker
 
 
@@ -79,6 +82,9 @@ class Session:
     # Async request-time credential authority. Top-level processes install a
     # local broker; workers and subagents install a delegated client.
     credential_authority: Any = None
+    # Only the terminal installs live MCP clients, from supervisor metadata.
+    # Provider connection and transcript restoration cannot reconstruct them.
+    mcp_connections: McpConnections | None = None
 
     # Read-before-write records belong to this live conversation, not saved
     # JSON or the process. Replacing its transcript invalidates them.
@@ -150,6 +156,8 @@ class Session:
 
     def begin_close(self):
         self._closing = True
+        if self.mcp_connections is not None:
+            self.mcp_connections.disconnect_all()
         if self.job_manager is not None:
             self.job_manager.begin_close()
 
@@ -201,6 +209,8 @@ class Session:
             self.transcript_items, identity, capacity, live=live)
 
     def replace_transcript(self, transcript, todos, toolsets, state, path, *, revision=None):
+        if self.mcp_connections is not None:
+            self.mcp_connections.disconnect_all()
         self.file_observations.clear()
         self.transcript_items = transcript
         self.session_todos = todos

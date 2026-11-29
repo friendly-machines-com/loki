@@ -1171,11 +1171,16 @@ def _refused_tool_hint(fn_name, args, allowed):
         return None
 
 
+def _tool_entry(fn_name, extra_context):
+    registry = (extra_context or {}).get('turn_tool_registry')
+    return (TOOL_REGISTRY if registry is None else registry).get(fn_name)
+
+
 def _tool_access_error(fn_name: str, args=None, allowed=None, extra_context=None):
     if not current_session().active:
         return 'This conversation has closed'
     inhibit_edits = (extra_context or {}).get('inhibit_edits', False)
-    spec = TOOL_REGISTRY.get(fn_name)
+    spec = _tool_entry(fn_name, extra_context)
     if spec is None:
         return f"Unknown function: {fn_name}"
     if allowed is not None and fn_name not in allowed:
@@ -1197,7 +1202,7 @@ def _tool_access_error(fn_name: str, args=None, allowed=None, extra_context=None
 
 
 async def dispatch_tool_async(fn_name: str, args: dict, allowed=None, extra_context=None) -> dict:
-    spec = TOOL_REGISTRY.get(fn_name)
+    spec = _tool_entry(fn_name, extra_context)
     if spec is None:
         return tool_runtime.tool_result(False, f"Unknown function: {fn_name}")
     access_error = _tool_access_error(
@@ -1342,7 +1347,7 @@ async def execute_tool_call_async(
         hook_pipeline = TOOL_HOOK_PIPELINE
     fn_name = formats.tool_call_name(call)
     call_id = formats.tool_call_id(call)
-    spec = TOOL_REGISTRY.get(fn_name)
+    spec = _tool_entry(fn_name, extra_context)
     if spec is None:
         result = tool_runtime.tool_result(False, f"Unknown function: {fn_name}")
         on_event({
@@ -1387,6 +1392,7 @@ async def execute_tool_call_async(
         model=current_model() or None,
         provider=_runtime_provider_label(),
         parse_error=parse_error,
+        repair_builtin=spec.get("repair_builtin", True),
     )
 
     access_error = _tool_access_error(
@@ -1583,15 +1589,26 @@ def record_agent_mode_instruction():
     mark_chat_log_dirty()
 
 
-def offered_tools(allowed=None, *, allow_ask=False):
-    """Capture the ordinary tool definitions for sampling OR manual compaction.
+def _capture_tool_registry(session, allowed, inhibit_edits):
+    if allowed is not None or inhibit_edits or session.mcp_connections is None:
+        return None
+    overlay = session.mcp_connections.tool_entries()
+    if not overlay:
+        return None
+    if TOOL_REGISTRY.keys() & overlay.keys():
+        raise ToolSchemaError("MCP tool names conflict with built-in tools")
+    # These entries carry the same handlers and schemas through advertisement,
+    # validation and dispatch for the whole turn; saved toolsets carry neither.
+    return TOOL_REGISTRY | overlay
 
-    The tool loop's former inline construction cannot be borrowed by a checkpoint
-    request without starting sampling/dispatch. Share only this projection, not a
-    second registry or a fake tool turn. Frontends supply their existing mode/Ask
-    admission; these definitions never grant compaction permission to execute tools.
-    """
-    tools = TOOLS if allowed is None else [spec["definition"] for name, spec in TOOL_REGISTRY.items() if name in allowed]
+
+def offered_tools(allowed=None, *, allow_ask=False, registry=None):
+    """Project declarations for sampling or compaction, never grant execution."""
+    if registry is None and allowed is None:
+        tools = TOOLS
+    else:
+        selected = TOOL_REGISTRY if registry is None else registry
+        tools = [spec["definition"] for name, spec in selected.items() if allowed is None or name in allowed]
     if not allow_ask:
         tools = tool_contracts.without_ask_tool(tools)
     return skills.tools_for_model(tools, LOKI_CONFIG_DIR)
@@ -1668,9 +1685,14 @@ async def run_tool_loop_async(
     cancel_check = lambda: not session.active or (requested_cancel is not None and requested_cancel())
     # Sampling and dispatch borrow the same owner-aware predicate. Capturing
     # only the turn event here would miss Session/broker loss during a request.
+    tool_loop_extra_context = get_tool_loop_extra_context(transcript_items)
     advertised_tools = None
     if chat_fn is None:
-        advertised_tools = offered_tools(allowed, allow_ask=ask_user is not None)
+        registry = _capture_tool_registry(session, allowed, tool_loop_extra_context["inhibit_edits"])
+        if registry is not None:
+            tool_loop_extra_context["turn_tool_registry"] = registry
+            tool_loop_extra_context["cancel_check"] = cancel_check
+        advertised_tools = offered_tools(allowed, allow_ask=ask_user is not None, registry=registry)
 
         def chat_fn(items, on_text_delta=None, *, codex_turn_state, on_reasoning_delta=None):
             kwargs = {
@@ -1725,7 +1747,6 @@ async def run_tool_loop_async(
     if max_loops < 1:
         raise ValueError("max_loops must be at least 1")
 
-    tool_loop_extra_context = get_tool_loop_extra_context(transcript_items)
     tool_loop_extra_context["reasoning_effort"] = reasoning_effort
     tool_loop_extra_context["thinking"] = thinking
     if cancel_event is not None:
@@ -2908,7 +2929,10 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
     authority = context.credential_authority
     pipeline = TOOL_HOOK_PIPELINE
     thinking = thinking if thinking is not None else capture_turn_settings()
-    tools = copy.deepcopy(tools if tools is not None else offered_tools(allowed, allow_ask=allow_ask))
+    if tools is None:
+        registry = _capture_tool_registry(session, allowed, get_tool_loop_extra_context(active)["inhibit_edits"])
+        tools = offered_tools(allowed, allow_ask=allow_ask, registry=registry)
+    tools = copy.deepcopy(tools)
     if codex_turn_state is None:
         codex_turn_state = model_requests.CodexTurnState()
     task = asyncio.current_task()

@@ -245,11 +245,15 @@ class HttpBodyStream:
             if size < 0:
                 raise OSError(f"invalid chunk size {size_text!r}")
             if size == 0:
+                trailer_bytes = 0
                 while True:
                     trailer = await self._read(self.reader.readline())
-                    if trailer in [b"\r\n", b"\n"]:
-                        return
                     if not trailer:
+                        raise OSError("unexpected EOF in HTTP response trailers")
+                    trailer_bytes += len(trailer)
+                    if trailer_bytes > HTTP_HEADER_MAX_BYTES:
+                        raise OSError("HTTP response trailers too large")
+                    if trailer in [b"\r\n", b"\n"]:
                         return
             if self.bytes_received + size > self.max_bytes:
                 raise OSError(
@@ -300,7 +304,7 @@ async def _read_headers(reader: asyncio.StreamReader) -> tuple[str, dict]:
     while True:
         line = await reader.readline()
         if not line:
-            break
+            raise OSError("unexpected EOF in HTTP response headers")
         total += len(line)
         if total > HTTP_HEADER_MAX_BYTES:
             raise OSError("HTTP headers too large")
@@ -539,17 +543,19 @@ async def async_http_stream(method: str, request_url: str, *,
         ssl.create_default_context() if parsed.scheme == "https" else None)
     cancel = cancel_check or (lambda: False)
     writer = None
-    try:
-        reader, writer = await _wait_with_cancel(
-            asyncio.open_connection(
-                parsed.hostname,
-                port,
-                ssl=ssl_context,
-                server_hostname=parsed.hostname if ssl_context else None,
-            ),
-            timeout,
-            cancel,
+
+    async def connect():
+        # Keep the writer even if cancellation wins the same turn as the
+        # successful connection. The waiter can discard a result, not a socket.
+        nonlocal writer
+        reader, writer = await asyncio.open_connection(
+            parsed.hostname, port, ssl=ssl_context,
+            server_hostname=parsed.hostname if ssl_context else None,
         )
+        return reader
+
+    try:
+        reader = await _wait_with_cancel(connect(), timeout, cancel)
         writer.write(raw_request)
         await _wait_with_cancel(writer.drain(), timeout, cancel)
         status_line, response_headers = await _wait_with_cancel(
@@ -567,6 +573,11 @@ async def async_http_stream(method: str, request_url: str, *,
     finally:
         if writer is not None:
             writer.close()
+            if cancel() or asyncio.current_task().cancelling():
+                # Don't wait for a peer's TLS close handshake on abandonment.
+                transport = getattr(writer, "transport", None)
+                if transport is not None:
+                    transport.abort()
             try:
                 await writer.wait_closed()
             except Exception:

@@ -19,11 +19,16 @@ import math
 import time
 import urllib.parse
 from dataclasses import dataclass, field, replace
-from typing import Awaitable, Callable, Protocol
+from typing import Awaitable, Callable, Protocol, TYPE_CHECKING
 
 from . import http_client
+from .credential_errors import CredentialStorageError
+
+if TYPE_CHECKING:
+    from .mcp_profiles import McpProfile
 
 
+MCP_HTTP_CREDENTIAL_KIND = "mcp-http"
 OPENAI_REFRESH_URL = "https://auth.openai.com/oauth/token"
 # OAuth client identifiers are public protocol identifiers, not client
 # secrets.  This is the native Codex client ID accepted by OpenAI's ChatGPT
@@ -108,6 +113,10 @@ class CredentialRef:
     @classmethod
     def environment(cls, name: str) -> "CredentialRef":
         return cls("env", name)
+
+    @classmethod
+    def mcp_http(cls, binding_id: str) -> "CredentialRef":
+        return cls(MCP_HTTP_CREDENTIAL_KIND, binding_id)
 
     @classmethod
     def openai_subscription(cls) -> "CredentialRef":
@@ -712,7 +721,8 @@ class CredentialBroker:
             CredentialRef,
             StaticCredential
             | OpenAIChatGPTCredential
-            | AnthropicSubscriptionCredential] = {}
+            | AnthropicSubscriptionCredential
+            | McpProfile] = {}
         self._storage = storage
         # Launch configuration belongs to this supervisor's lifetime. Only
         # storage-free authorities need in-memory user approvals; production
@@ -726,7 +736,30 @@ class CredentialBroker:
     def install_static(self, credential: CredentialRef, value: str) -> None:
         if not value:
             raise ValueError("static credential value must not be empty")
+        if credential.kind == MCP_HTTP_CREDENTIAL_KIND:
+            raise ValueError("MCP credentials require an approved server profile")
         self._records[credential] = StaticCredential(credential, value)
+
+    def install_mcp_http(self, profile: McpProfile) -> None:
+        # Unlike provider keys, an MCP secret is never independently eligible
+        # for destination approval. Keep only the snapshot here; every lease
+        # rereads the binding and value together from the protected document.
+        credential = profile.credential
+        if credential is None or self._storage is None:
+            raise ValueError("MCP credential requires protected storage")
+        self._records[credential] = profile
+
+    def _lease_mcp(self, credential, destination):
+        profile = self._records.get(credential)
+        if profile is None or destination != profile.url:
+            raise CredentialUnavailable("MCP credential is not approved for this endpoint")
+        try:
+            stored = self._storage.load_mcp_profile(profile.server_id)
+        except CredentialStorageError:
+            raise CredentialUnavailable("MCP server approval is unavailable") from None
+        if stored is None or stored.profile != profile:
+            raise CredentialUnavailable("MCP server approval was removed or changed")
+        return CredentialLease(credential, stored.secret)
 
     def install_openai_subscription(
             self, tokens: OpenAITokenSet, *,
@@ -753,6 +786,8 @@ class CredentialBroker:
             tokens, rotate=rotate, clock=clock)
 
     def _check_destinations(self, credential, destinations):
+        if credential.kind == MCP_HTTP_CREDENTIAL_KIND:
+            raise CredentialUnavailable("MCP endpoints are approved with their server profiles")
         if credential not in self._records:
             raise CredentialUnavailable(
                 f"credential {credential.encode()!r} is unavailable")
@@ -823,6 +858,8 @@ class CredentialBroker:
     async def lease(
             self, credential: CredentialRef, destination: str,
             rejected_generation: int | None = None) -> CredentialLease:
+        if credential.kind == MCP_HTTP_CREDENTIAL_KIND:
+            return self._lease_mcp(credential, destination)
         await self._check_approval(credential, destination)
         record = self._records[credential]
         if isinstance(record, AnthropicSubscriptionCredential):

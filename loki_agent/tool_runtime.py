@@ -463,6 +463,9 @@ class ToolInvocation:
     denied_by: str | None = None
     changed_paths: list[str] = field(default_factory=list)
     invalidate_all_files: bool = False
+    # Remote tools have no reviewed built-in repair semantics. Hooks may
+    # still make explicit changes, all checked against the same contract.
+    repair_builtin: bool = field(default=True, kw_only=True)
 
     def to_hook_dict(self):
         return {
@@ -708,13 +711,16 @@ class ToolHookPipeline:
 
     async def prepare(self, invocation):
         if invocation.parse_error is None:
-            repaired = repair_tool_input(
-                invocation.schema,
-                invocation.effective_arguments,
-            )
-            invocation.effective_arguments = repaired.value
-            invocation.adjustments.extend(repaired.adjustments)
-            invocation.validation_issues = repaired.issues
+            if invocation.repair_builtin:
+                repaired = repair_tool_input(
+                    invocation.schema,
+                    invocation.effective_arguments,
+                )
+                invocation.effective_arguments = repaired.value
+                invocation.adjustments.extend(repaired.adjustments)
+                invocation.validation_issues = repaired.issues
+            else:
+                invocation.validation_issues = validate_schema(invocation.schema, invocation.effective_arguments)
         else:
             invocation.validation_issues = [ValidationIssue(
                 [],

@@ -819,6 +819,46 @@ connected descriptors or prevent publishing a listener. Landlock also restricts
 `ptrace` across its domains. Keep your outer sandbox and firewall, and keep the
 launcher, interpreter, and startup imports outside tool-writable mounts.
 
+### Remote MCP tools
+
+Remote MCP is optional. After [connecting an AI account](#2-connect-an-ai-account),
+Loki's interactive terminal can connect to an approved HTTPS MCP server using
+initialized Streamable HTTP (`2025-11-25`). Approve a server **outside** the
+chat and name the exact tools it may expose:
+
+```bash
+"$LOKI" auth mcp add docs --url https://docs.example.invalid/mcp --auth bearer --tool search
+"$LOKI" auth mcp list
+```
+
+The address above is a placeholder. Use `--auth none` for an anonymous server,
+or `--auth header --header-name X-API-Key` for an API key in a named header.
+For either credential mode, Loki collects the value with masked input after
+confirmation. Don't put secrets in the URL. URL queries, fragments, user info,
+and IPv6 literals are not supported. Repeat `--tool` to approve more names;
+there is no wildcard. Only approve servers and tools you trust to receive data
+and take actions on your behalf.
+
+Start a new Loki runtime and run `/mcp connect docs` in the chat. `/mcp list`
+shows connections and their tool aliases (usable in hook configuration).
+`/mcp disconnect docs` retires the local connection. New and resumed chats
+start disconnected. Only tools with supported input schemas are offered, and
+MCP tools aren't available in Plan, Explore, or question-only turns. Local tool
+hooks still apply. Results are bounded text; Loki does not fetch returned
+resources.
+
+Profiles and keys use the existing protected credential file. The broker sends
+an MCP credential only for the exact approved endpoint, never on a redirect;
+model credentials are not shared. `"$LOKI" auth mcp remove docs` removes the
+approval and stops new authenticated requests from obtaining that key. Disconnect
+any open local connection as well, especially an anonymous one. Restart to use
+an added or replaced approval. Cancelling or losing a response does not prove
+that a remote action stopped; Loki does not automatically repeat it.
+
+MCP OAuth, stdio, standalone SSE, the stateless HTTP revision, workspace
+`.mcp.json` imports, ACP, and headless MCP are not supported in this first
+release.
+
 ## Context compaction
 
 A model has a limit on the amount of conversation it can consider at once -- its

@@ -34,12 +34,15 @@ class SseDecoder:
         self._check_buffer_size()
         return self._consume_lines(final=False)
 
-    def finish(self) -> list[SseEvent]:
+    def finish(self, *, dispatch_partial=True) -> list[SseEvent]:
         self._buffer += self._decoder.decode(b"", final=True)
         events = self._consume_lines(final=True)
-        event = self._dispatch()
-        if event is not None:
-            events.append(event)
+        # Model streams already tolerate a missing final blank line. MCP
+        # cannot mistake a dropped response stream for a completed RPC.
+        if dispatch_partial:
+            event = self._dispatch()
+            if event is not None:
+                events.append(event)
         return events
 
     def _check_buffer_size(self):

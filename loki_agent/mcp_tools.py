@@ -1,0 +1,227 @@
+"""Session-owned connections and approved function tools.
+
+Only the terminal can open these connections, from supervisor metadata. The
+static registry describes Loki's built-ins; this overlay supplies handlers
+bound to specific live clients. A turn borrows the overlay, not an address or
+credential lookup that it could retarget. Neither client nor handler is saved.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass
+
+from . import mcp_clients, tool_runtime
+from .mcp_clients import McpCancelled, McpError
+
+
+_MAX_CONNECTED_TOOLS = 64
+_MAX_SCHEMA_BYTES = 16384
+_MAX_RESULT_CHARS = 16384
+_SCHEMA_FIELDS = {
+    "object": {"properties", "required", "additionalProperties"},
+    "array": {"items", "minItems", "maxItems"},
+    "string": {"enum", "minLength", "maxLength"},
+    "integer": {"minimum", "maximum"},
+    "number": {"minimum", "maximum"},
+    "boolean": set(),
+    "null": set(),
+}
+
+
+def _text(value, maximum):
+    if not isinstance(value, str) or len(value) > maximum:
+        raise ValueError("invalid MCP text metadata")
+    # JSON may decode escaped lone surrogates which can't enter the transcript
+    # or a UTF-8 request to a model provider.
+    value.encode("utf-8")
+
+
+def _schema(value, depth=0):
+    # The built-in registry closes object schemas and the runtime validates
+    # only particular keywords. Admit a checked subset without rewriting the
+    # server's semantics or pretending unknown constraints were validated.
+    if depth > 10 or not isinstance(value, dict):
+        raise ValueError("unsupported MCP input schema")
+    kind = value.get("type")
+    if (not isinstance(kind, str) or kind not in _SCHEMA_FIELDS
+            or set(value) - (_SCHEMA_FIELDS[kind] | {"type", "description"})):
+        raise ValueError("unsupported MCP input schema")
+    if "description" in value:
+        _text(value["description"], 1024)
+    if kind == "object":
+        props = value.get("properties", {})
+        required = value.get("required", [])
+        if (not isinstance(props, dict) or len(props) > 64
+                or not isinstance(required, list) or len(required) > len(props)
+                or not all(isinstance(name, str) and name in props for name in required)
+                or len(set(required)) != len(required)
+                or type(value.get("additionalProperties", True)) is not bool):
+            raise ValueError("unsupported MCP object schema")
+        for name, subschema in props.items():
+            _text(name, 128)
+            _schema(subschema, depth + 1)
+    if kind == "array":
+        _schema(value.get("items"), depth + 1)
+    if "enum" in value:
+        options = value["enum"]
+        if not isinstance(options, list) or not 1 <= len(options) <= 64:
+            raise ValueError("unsupported MCP enum")
+        for option in options:
+            _text(option, 256)
+        if len(set(options)) != len(options):
+            raise ValueError("unsupported MCP enum")
+    for field_name in ["minItems", "maxItems", "minLength", "maxLength"]:
+        if field_name in value and (type(value[field_name]) is not int or not 0 <= value[field_name] <= 65536):
+            raise ValueError("unsupported MCP size constraint")
+    for field_name in ["minimum", "maximum"]:
+        if field_name in value:
+            limit = value[field_name]
+            if type(limit) not in [int, float] or not -1e18 <= limit <= 1e18 or not math.isfinite(limit):
+                raise ValueError("unsupported MCP numeric constraint")
+
+
+def _declaration(profile, name, definition):
+    description = definition.get("description", "")
+    _text(description, 1024)
+    schema = definition.get("inputSchema")
+    _schema(schema)
+    if schema["type"] != "object" or len(json.dumps(schema).encode("ascii")) > _MAX_SCHEMA_BYTES:
+        raise ValueError("unsupported MCP tool input schema")
+    # Aliases must fit all providers and must not be reused when an approval
+    # is replaced. Wire tool names are sent unchanged, not recovered from aliases.
+    digest = hashlib.sha256(f"{profile.binding_id}\0{name}".encode("ascii")).hexdigest()[:16]
+    label = f"{profile.server_id}__{name}".replace(".", "_")[:42]
+    alias = f"mcp__{label}_{digest}"
+    return {"type": "function", "function": {
+        "name": alias, "description": description, "parameters": schema, "strict": False,
+    }}
+
+
+def _project_result(response):
+    is_error = response.get("isError", False)
+    content = response.get("content", [])
+    if type(is_error) is not bool or not isinstance(content, list):
+        raise McpError("MCP server returned an invalid tool result")
+    text = []
+    non_text = False
+    remaining = _MAX_RESULT_CHARS
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            non_text = True
+            continue
+        value = block.get("text")
+        if not isinstance(value, str):
+            raise McpError("MCP server returned an invalid text result")
+        if text:
+            remaining -= 1  # one newline between blocks
+        if len(value) > remaining:
+            if remaining > 0:
+                text.append(value[:remaining])
+            text.append("[MCP result truncated.]")
+            break
+        text.append(value)
+        remaining -= len(value)
+    if non_text:
+        text.append("[Non-text MCP content omitted.]")
+    output = "\n".join(text) or "MCP tool returned no text."
+    return tool_runtime.tool_result(not is_error, output.encode("utf-8", "replace").decode("utf-8"))
+
+
+@dataclass
+class _Connection:
+    client: mcp_clients.McpHttpClient
+    entries: dict | None = None
+
+
+class McpConnections:
+    def __init__(self, profiles, authority, owner_active):
+        self._profiles = dict(profiles)
+        self._authority = authority
+        self._owner_active = owner_active
+        self._connections: dict[str, _Connection] = {}
+
+    def status(self):
+        return [
+            f"{name}: " + (", ".join(sorted(self._connections[name].entries)) if self._ready(name) else "not connected")
+            for name in sorted(self._profiles)
+        ]
+
+    def _ready(self, name):
+        selected = self._connections.get(name)
+        return selected is not None and selected.entries is not None and not selected.client.closed
+
+    def tool_entries(self):
+        return {alias: spec for name, connection in self._connections.items() if self._ready(name)
+                for alias, spec in connection.entries.items()}
+
+    def disconnect(self, name):
+        connection = self._connections.pop(name, None)
+        if connection is None:
+            return False
+        connection.client.close()
+        return True
+
+    def disconnect_all(self):
+        for connection in self._connections.values():
+            connection.client.close()
+        self._connections.clear()
+
+    async def connect(self, name, cancel_check):
+        profile = self._profiles.get(name)
+        if profile is None:
+            raise McpError("MCP server is not approved in this runtime")
+        prior = self._connections.get(name)
+        if prior is not None and not prior.client.closed:
+            if prior.entries is None:
+                raise McpError("MCP server is already connecting")
+            return len(prior.entries)
+        client = mcp_clients.McpHttpClient(profile, self._authority)
+        # The tentative owner is visible to shutdown, but not to sampling.
+        connection = _Connection(client)
+        self._connections[name] = connection
+        cancel = lambda: not self._owner_active() or cancel_check()
+        try:
+            definitions = await client.discover(cancel)
+            if client.closed or cancel():
+                raise McpCancelled("MCP connection cancelled")
+            entries = {}
+            for tool_name, definition in sorted(definitions.items()):
+                try:
+                    declaration = _declaration(profile, tool_name, definition)
+                except ValueError:
+                    continue
+                alias = declaration["function"]["name"]
+                if alias in entries:
+                    raise McpError("MCP tool names conflict")
+                entries[alias] = self._entry(client, tool_name, declaration)
+            if not entries:
+                raise McpError("MCP server has no approved tools with supported input schemas")
+            published = self.tool_entries()
+            if published.keys() & entries.keys() or len(published) + len(entries) > _MAX_CONNECTED_TOOLS:
+                raise McpError("Too many connected MCP tools or conflicting names")
+            connection.entries = entries
+            return len(entries)
+        finally:
+            if connection.entries is None:
+                client.close()
+                if self._connections.get(name) is connection:
+                    del self._connections[name]
+
+    def _entry(self, client, wire_name, declaration):
+        async def call(arguments, *, extra_context):
+            cancel_check = (extra_context or {}).get("cancel_check")
+            try:
+                response = await client.call_tool(
+                    wire_name, arguments, lambda: not self._owner_active() or (cancel_check is not None and cancel_check()),
+                )
+                return _project_result(response)
+            except McpError as error:
+                return tool_runtime.tool_result(False, str(error))
+
+        return {
+            "definition": declaration, "tool_kind": "function", "schema": declaration["function"]["parameters"],
+            "async_handler": call, "explore": False, "plan": False, "repair_builtin": False,
+        }

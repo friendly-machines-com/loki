@@ -15,9 +15,10 @@ import json
 import os
 import socket
 
-from . import host_ipc
+from . import host_ipc, mcp_profiles
 from .lifetimes import finish_cleanup
 from .authentications import (
+    MCP_HTTP_CREDENTIAL_KIND,
     CredentialAuthority,
     CredentialBroker,
     CredentialError,
@@ -215,6 +216,7 @@ class CredentialClient(_CapabilityConnection):
         self._pending: dict[int, asyncio.Future] = {}
         self._next_id = 0
         self._available: frozenset[CredentialRef] = frozenset()
+        self.mcp_profiles: dict[str, mcp_profiles.McpProfile] = {}
         super().__init__(reader, writer, 'credential-capability-client')
 
     @classmethod
@@ -241,12 +243,23 @@ class CredentialClient(_CapabilityConnection):
             cls, reader, writer) -> "CredentialClient":
         client = cls(reader, writer)
         try:
-            raw_refs = await client._request("describe", {})
-            if not isinstance(raw_refs, list):
-                raise CapabilityError(
-                    "credential capability describe result must be an array")
-            client._available = frozenset(
-                CredentialRef.decode(value) for value in raw_refs)
+            description = await client._request("describe", {})
+            if (not isinstance(description, dict) or description.keys() != {"refs", "mcp_profiles"}
+                    or not isinstance(description["refs"], list)
+                    or not isinstance(description["mcp_profiles"], list)
+                    or len(description["mcp_profiles"]) > mcp_profiles.MAX_PROFILES):
+                raise CapabilityError("invalid credential capability description")
+            # Only inference/account credentials are available to the existing
+            # inventory and to downstream relays. An MCP client learns its ref
+            # from the supervisor's route, never from provider configuration.
+            client._available = frozenset(CredentialRef.decode(value) for value in description["refs"])
+            if any(ref.kind == MCP_HTTP_CREDENTIAL_KIND for ref in client._available):
+                raise CapabilityError("MCP credentials cannot be offered as provider credentials")
+            profiles = [mcp_profiles.McpProfile.from_metadata(value) for value in description["mcp_profiles"]]
+            client.mcp_profiles = {profile.server_id: profile for profile in profiles}
+            if (len(client.mcp_profiles) != len(profiles)
+                    or len({profile.binding_id for profile in profiles}) != len(profiles)):
+                raise CapabilityError("duplicate MCP server profiles")
             return client
         except BaseException as error:
             await client.close()
@@ -373,12 +386,17 @@ class CredentialCapabilityServer(_CapabilityConnection):
             allowed: frozenset[CredentialRef],
             reader: asyncio.StreamReader,
             writer: asyncio.StreamWriter, *,
-            destinations=None, manage_approvals=False):
+            destinations=None, manage_approvals=False, profiles=None):
         if not allowed.issubset(authority.available()):
             raise ValueError(
                 "delegated credentials exceed the upstream authority")
         self.authority = authority
         self.allowed = allowed
+        self._profiles = list(profiles) if profiles is not None else []
+        profile_refs = {profile.credential for profile in self._profiles if profile.credential is not None}
+        if ({ref for ref in allowed if ref.kind == MCP_HTTP_CREDENTIAL_KIND} != profile_refs
+                or (self._profiles and not isinstance(authority, CredentialBroker))):
+            raise ValueError("MCP profiles require their own root-delegated credentials")
         # A relay may narrow URLs as well as references. It never gains access
         # to approval mutation merely because its upstream has that permission.
         self.destinations = (
@@ -389,10 +407,10 @@ class CredentialCapabilityServer(_CapabilityConnection):
     @classmethod
     async def create(
             cls, authority: CredentialAuthority,
-            allowed=None, *, destinations=None, manage_approvals=False
+            allowed=None, *, destinations=None, manage_approvals=False, profiles=None
     ) -> tuple["CredentialCapabilityServer", int]:
-        permitted = frozenset(
-            authority.available() if allowed is None else allowed)
+        permitted = (frozenset(ref for ref in authority.available() if ref.kind != MCP_HTTP_CREDENTIAL_KIND)
+                     if allowed is None else frozenset(allowed))
         if not permitted.issubset(authority.available()):
             raise ValueError(
                 "delegated credentials exceed the upstream authority")
@@ -408,7 +426,7 @@ class CredentialCapabilityServer(_CapabilityConnection):
             )
             server = cls(
                 authority, permitted, reader, writer,
-                destinations=destinations, manage_approvals=manage_approvals)
+                destinations=destinations, manage_approvals=manage_approvals, profiles=profiles)
             return server, child_end
         except BaseException:
             try:
@@ -474,10 +492,11 @@ class CredentialCapabilityServer(_CapabilityConnection):
 
     async def _dispatch(self, method, params):
         if method == "describe":
-            return [
-                credential.encode()
-                for credential in sorted(self.allowed)
-            ]
+            return {
+                "refs": [credential.encode() for credential in sorted(self.allowed)
+                         if credential.kind != MCP_HTTP_CREDENTIAL_KIND],
+                "mcp_profiles": [profile.to_metadata() for profile in self._profiles],
+            }
         if not isinstance(params, dict):
             raise CapabilityError("unsupported credential capability request")
         credential = CredentialRef.decode(params.get("credential"))

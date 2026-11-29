@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from . import connections, credential_capabilities, host_ipc, protocols
 from . import runtime_isolation
 from .authentications import CredentialBroker
+from .credential_errors import CredentialStorageError
 from .credentials import CredentialInventory, CredentialStore
 from .lifetimes import finish_cleanup
 
@@ -102,10 +103,13 @@ class CredentialSupervisor:
                     config.auth_spec.credential, config.credential_destinations())
         self._inventory = inventory
 
-    async def delegate(self, allowed=None, *, manage_approvals=False) -> "RuntimeDelegation":
+    async def delegate(self, allowed=None, *, manage_approvals=False, profiles=None) -> "RuntimeDelegation":
         await self.prepare_startup()
+        refs = self.inventory.credential_refs() if allowed is None else frozenset(allowed)
+        if profiles:
+            refs = refs | {profile.credential for profile in profiles if profile.credential is not None}
         return await RuntimeDelegation.create(
-            self.broker, allowed, manage_approvals=manage_approvals)
+            self.broker, refs, manage_approvals=manage_approvals, profiles=profiles)
 
     async def run_terminal_runtime(
             self, executable: str, arguments: list[str], *, allow_abstract_unix: bool = False) -> int:
@@ -116,10 +120,22 @@ class CredentialSupervisor:
         from .arguments import parse_cli_args
         try:
             options, _positional = parse_cli_args(arguments)
-            manage_approvals = not any(name == "--headless" for name, _value in options)
+            interactive = not any(name == "--headless" for name, _value in options)
         except getopt.GetoptError:
-            manage_approvals = False  # The runtime reports its CLI error.
-        delegation = await self.delegate(manage_approvals=manage_approvals)
+            interactive = False  # The runtime reports its CLI error.
+        profiles = None
+        if interactive and self.storage is not None:
+            # This is interactive terminal startup, not a request from an ACP
+            # editor or an Explore child. Snapshot approved metadata once;
+            # only the root broker can reread a secret at send time.
+            try:
+                profiles = self.storage.load_mcp_profiles()
+            except CredentialStorageError:
+                print("Could not load approved MCP servers. Check 'loki auth mcp list'.", file=sys.stderr)
+            for profile in profiles or []:
+                if profile.credential is not None:
+                    self.broker.install_mcp_http(profile)
+        delegation = await self.delegate(manage_approvals=interactive, profiles=profiles)
         process = None
         try:
             process = await runtime_isolation.start_runtime(
@@ -162,14 +178,14 @@ class RuntimeDelegation:
     credential_child: object | None
 
     @classmethod
-    async def create(cls, authority, allowed=None, *, manage_approvals=False):
+    async def create(cls, authority, allowed=None, *, manage_approvals=False, profiles=None):
         owner_parent, owner_child = host_ipc.owner_channel()
         credential_server = None
         credential_child = None
         try:
             credential_server, credential_child = await (
                 credential_capabilities.CredentialCapabilityServer.create(
-                    authority, allowed, manage_approvals=manage_approvals))
+                    authority, allowed, manage_approvals=manage_approvals, profiles=profiles))
             return cls(
                 credential_server,
                 owner_child,

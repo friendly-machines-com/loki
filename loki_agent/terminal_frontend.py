@@ -28,6 +28,8 @@ from .attachments import ImageAttachmentError, load_image_attachment
 from . import authentications
 from . import credential_capabilities
 from . import credential_runtimes
+from . import mcp_tools
+from .mcp_clients import McpError
 from . import model_requests
 from . import models as modelsdev
 from . import protocols
@@ -781,6 +783,38 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
             # Reset precedes the newline so terminal scroll-fill stays neutral.
             terminal.reset_colors_and_flags()
         print()
+
+
+async def _run_mcp_command(command_text, reader):
+    # Connect/disconnect are foreground actions, not monitor commands: a
+    # catalog change must not interleave with a turn using its handlers.
+    arguments = command_text.split()[1:]
+    connections = current_session().mcp_connections
+    if arguments in [[], ["list"]]:
+        lines = connections.status() if connections is not None else []
+        for line in lines or ["No approved MCP servers."]:
+            _print_text_line("", line, file=sys.stderr)
+        return
+    if len(arguments) != 2 or arguments[0] not in ["connect", "disconnect"]:
+        print("Usage: /mcp list | /mcp connect ID | /mcp disconnect ID", file=sys.stderr)
+        return
+    action, name = arguments
+    if action == "disconnect":
+        disconnected = connections is not None and connections.disconnect(name)
+        print("MCP server disconnected." if disconnected else "No such connected MCP server.", file=sys.stderr)
+        return
+    if connections is None:
+        print("No approved MCP servers. Approve one outside the chat and restart Loki.", file=sys.stderr)
+        return
+    _terminal_activity.set_turn_running(True)
+    try:
+        reader.cancel_event.clear()
+        count = await connections.connect(name, reader.cancel_event.is_set)
+        print(f"MCP server connected: {count} approved tool(s).", file=sys.stderr)
+    except McpError as error:
+        _print_text_line("Could not connect MCP server: ", error, file=sys.stderr)
+    finally:
+        _terminal_activity.set_turn_running(False)
 
 
 def _terminal_allowed_tools():
@@ -1688,6 +1722,9 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     # above.
                     await run_account_controls_async(command_text, session)
                     continue
+                case _ if command_text == '/mcp' or command_text.startswith('/mcp '):
+                    await _run_mcp_command(command_text, session.reader)
+                    continue
                 case '/model':
                     explicit_option = explicit_connection_option(_core.CREDENTIALS)
                     async with session.modal() as modal:
@@ -2132,6 +2169,9 @@ async def _run_credential_runtime(
         session = current_session()
         session.allow_abstract_unix = allow_abstract_unix
         _core.CREDENTIALS = runtime.install(session)
+        profiles = runtime.credential_client.mcp_profiles
+        if profiles:
+            session.mcp_connections = mcp_tools.McpConnections(profiles, runtime.credential_client, lambda: session.active)
         completed, result = await runtime.run(_run_frontend(args))
         return result if completed else 1
     finally:
