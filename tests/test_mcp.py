@@ -412,6 +412,18 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({dial["host"] for dial in peer.dials}, {"docs.example.invalid"})
                 self.assertEqual(peer.closed, len(peer.dials))
 
+    async def test_discovery_requires_an_rpc_result_not_an_http_acknowledgement(self):
+        for protocol in [mcp_clients.PROTOCOL_VERSION, "auto"]:
+            approved = replace(profile(auth="none"), protocol=protocol)
+            expected_method = "server/discover" if protocol == "auto" else "initialize"
+            peer = WirePeer(lambda _message: response(status=202))
+            client = mcp_clients.McpHttpClient(approved, None)
+            with self.subTest(protocol=protocol), mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+                with self.assertRaisesRegex(mcp_clients.McpError, "expected a result; server returned HTTP 202"):
+                    await client.discover(lambda: False)
+                self.assertEqual(peer.methods(), [expected_method])
+                self.assertEqual(peer.closed, len(peer.dials))
+
     async def test_discovery_rejects_unsupported_schemas_and_bad_acknowledgements(self):
         def unsupported(message):
             invalid = definition()
@@ -420,6 +432,7 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
 
         for reject_method, reject in [
                 ["tools/list", unsupported],
+                ["notifications/initialized", lambda _message: response(status=200)],
                 ["notifications/initialized", lambda _message: response(b"body", status=202)],
                 ["notifications/initialized", lambda _message: b"HTTP/1.1 202 OK\r\n\r\nbody"],
                 ["notifications/initialized", lambda _message: b"HTTP/1.1 202 OK\r\n"]]:

@@ -3,6 +3,7 @@ import contextlib
 import random
 import ssl
 import urllib.parse
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
 
 from . import __version__
@@ -97,7 +98,7 @@ class HttpStreamResponse:
     status: int
     reason: str
     headers: dict
-    body: object
+    body: AsyncIterable[bytes]
 
     def header(self, name: str, default: str = "") -> str:
         return self.headers.get(name.lower(), default)
@@ -121,7 +122,7 @@ class HttpBodyStream:
         self._iterated = False
         self.cancel_check = cancel_check or (lambda: False)
 
-    def __aiter__(self):
+    def __aiter__(self) -> AsyncIterator[bytes]:
         if self._iterated:
             raise RuntimeError("HTTP response body can only be consumed once")
         self._iterated = True

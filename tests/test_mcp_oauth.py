@@ -52,7 +52,11 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         async def request(method, url, *, body, headers_in, **kwargs):
             if method != "POST" or url != RESOURCE or json.loads(body)["method"] != "initialize" or set(headers_in) != {"Accept", "Content-Type"}:
                 raise AssertionError("OAuth discovery must make an unauthenticated MCP probe")
-            yield http_client.HttpStreamResponse(url, 401, "Unauthorized", {"www-authenticate": header}, None)
+            headers = {"www-authenticate": header}
+            reader = asyncio.StreamReader()
+            reader.feed_eof()
+            stream = http_client.HttpBodyStream(reader, headers, timeout=None, max_bytes=0)
+            yield http_client.HttpStreamResponse(url, 401, "Unauthorized", headers, stream)
         return request
 
     async def test_challenge_then_exact_pinned_issuer_discovery(self):

@@ -8,6 +8,7 @@ turning a child pipe into an HTTP session or sharing tool execution authority.
 from __future__ import annotations
 
 import json
+from typing import Literal, TypedDict
 
 from . import __version__
 
@@ -35,15 +36,24 @@ def _client_info():
     return {"name": "loki", "version": __version__}
 
 
-def initialization_params(protocol=LEGACY_VERSION):
+def initialization_params(protocol: str = LEGACY_VERSION) -> dict[str, object]:
     return {"protocolVersion": protocol, "capabilities": {}, "clientInfo": _client_info()}
 
 
-def initialized_notification():
+def initialized_notification() -> dict[str, object]:
     return {"jsonrpc": "2.0", "method": "notifications/initialized"}
 
 
-def discovery_request(protocol, request_id):
+class McpRequest(TypedDict):
+    """Wire envelope of a client request that must receive a matching result."""
+
+    jsonrpc: Literal["2.0"]
+    id: int
+    method: str
+    params: dict[str, object]
+
+
+def discovery_request(protocol: str, request_id: int) -> McpRequest:
     # Both the authenticated connection and the owner's unauthenticated OAuth
     # probe must identify the same discovery request for a selected revision.
     if protocol == STATELESS_VERSION:
@@ -53,7 +63,7 @@ def discovery_request(protocol, request_id):
     return {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
 
 
-def stateless_params(params):
+def stateless_params(params: dict[str, object]) -> dict[str, object]:
     return dict(params, _meta={
         "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
         "io.modelcontextprotocol/clientInfo": _client_info(),
@@ -106,22 +116,23 @@ def decode_json(raw):
         raise McpError("MCP server returned invalid JSON") from None
 
 
-def decode(raw):
+def decode(raw: bytes | str) -> dict[str, object]:
     value = decode_json(raw)
     if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
         raise McpError("MCP server returned an invalid JSON-RPC message")
     return value
 
 
-def reply_result(message, request_id):
+def reply_result(message: dict[str, object], request_id: int) -> dict[str, object]:
     if type(message.get("id")) is not int or message["id"] != request_id:
         raise McpError("MCP reply does not match the request")
-    if "error" in message or not isinstance(message.get("result"), dict):
+    result = message.get("result")
+    if "error" in message or not isinstance(result, dict):
         raise McpError("MCP server rejected the request or returned an invalid result")
-    return message["result"]
+    return result
 
 
-def reverse_reply(message, *, initialized, stateless=False):
+def reverse_reply(message: dict[str, object], *, initialized: bool, stateless: bool = False) -> dict[str, object] | None:
     method = message.get("method")
     if not isinstance(method, str) or not method or "result" in message or "error" in message:
         raise McpError("MCP server sent an invalid request")
@@ -134,7 +145,7 @@ def reverse_reply(message, *, initialized, stateless=False):
     if (not initialized or type(request_id) not in [int, str]
             or (isinstance(request_id, str) and len(request_id) > 128)):
         raise McpError("MCP server sent an unsupported request")
-    reply = {"jsonrpc": "2.0", "id": request_id}
+    reply: dict[str, object] = {"jsonrpc": "2.0", "id": request_id}
     if method == "ping":
         reply["result"] = {}
     else:
