@@ -9,8 +9,10 @@ identifies one approval, not the display name that a later approval may reuse.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
+import sys
 import urllib.parse
 from dataclasses import dataclass, field
 
@@ -49,6 +51,22 @@ def validate_server_id(value):
         raise ValueError("MCP server ID must start with a lowercase letter and use at most 32 letters, digits, '-' or '_'")
 
 
+def _validate_approval(server_id, binding_id, tools):
+    validate_server_id(server_id)
+    if not isinstance(binding_id, str) or not _BINDING_ID.fullmatch(binding_id):
+        raise ValueError("invalid MCP server binding")
+    if (not isinstance(tools, frozenset) or not 1 <= len(tools) <= MAX_PROFILE_TOOLS
+            or not all(valid_tool_name(name) for name in tools)):
+        raise ValueError(f"approve between 1 and {MAX_PROFILE_TOOLS} exact MCP tool names")
+
+
+def _parse_tools(tools):
+    if (not isinstance(tools, list) or not 1 <= len(tools) <= MAX_PROFILE_TOOLS
+            or not all(valid_tool_name(name) for name in tools) or len(set(tools)) != len(tools)):
+        raise ValueError("invalid MCP tool allowlist")
+    return frozenset(tools)
+
+
 def validate_https_url(url):
     # The HTTP client sends the supplied path. Keep the original key and reject
     # URL forms the first transport cannot send unambiguously (including IPv6
@@ -81,9 +99,7 @@ class McpProfile:
     protocol: str = LEGACY_VERSION
 
     def __post_init__(self):
-        validate_server_id(self.server_id)
-        if not isinstance(self.binding_id, str) or not _BINDING_ID.fullmatch(self.binding_id):
-            raise ValueError("invalid MCP server binding")
+        _validate_approval(self.server_id, self.binding_id, self.tools)
         validate_https_url(self.url)
         if self.protocol not in HTTP_PROTOCOLS:
             raise ValueError("invalid MCP HTTP protocol selection")
@@ -96,20 +112,13 @@ class McpProfile:
                 raise ValueError("MCP API key needs a non-reserved HTTP header name")
         elif self.header_name is not None:
             raise ValueError("an MCP header name requires header authentication")
-        if (not isinstance(self.tools, frozenset) or not 1 <= len(self.tools) <= MAX_PROFILE_TOOLS
-                or not all(valid_tool_name(name) for name in self.tools)):
-            raise ValueError(f"approve between 1 and {MAX_PROFILE_TOOLS} exact MCP tool names")
 
     @classmethod
     def from_metadata(cls, value):
         if not isinstance(value, dict) or value.keys() - {"protocol"} != _METADATA_FIELDS:
             raise ValueError("invalid MCP server profile")
-        tools = value["tools"]
-        if (not isinstance(tools, list) or not 1 <= len(tools) <= MAX_PROFILE_TOOLS
-                or not all(valid_tool_name(name) for name in tools) or len(set(tools)) != len(tools)):
-            raise ValueError("invalid MCP tool allowlist")
         return cls(value["server_id"], value["binding_id"], value["url"],
-                   value["auth_mode"], value["header_name"], frozenset(tools), value.get("protocol", LEGACY_VERSION))
+                   value["auth_mode"], value["header_name"], _parse_tools(value["tools"]), value.get("protocol", LEGACY_VERSION))
 
     def to_metadata(self):
         data = {
@@ -133,6 +142,52 @@ class McpProfile:
             return None
         return AuthSpec(self.credential, "custom" if self.header_name else "bearer",
                         self.header_name, frozenset([self.url]))
+
+
+@dataclass(frozen=True)
+class McpStdioProfile:
+    """A protected approval for exact argv and cwd, never an HTTP grant."""
+
+    server_id: str
+    binding_id: str
+    argv: list[str]
+    cwd: str
+    tools: frozenset[str]
+
+    credential = None
+
+    def __post_init__(self):
+        _validate_approval(self.server_id, self.binding_id, self.tools)
+        if not isinstance(self.argv, list) or not 1 <= len(self.argv) <= 32:
+            raise ValueError("approve a local MCP command with an explicit argument list")
+        if not all(isinstance(value, str) and len(value) <= 4096 and all(char.isprintable() for char in value)
+                   for value in [*self.argv, self.cwd]):
+            raise ValueError("invalid MCP command arguments or working directory")
+        # Reject search names and drive-relative input, without interpreting or
+        # rewriting the path. The OS receives the exact approved lookup keys;
+        # their spelling doesn't attest to the identity of a file.
+        for value in [self.argv[0], self.cwd]:
+            qualified = re.match(r"[A-Za-z]:[\\/]", value) if sys.platform == "win32" else value.startswith("/")
+            if not qualified:
+                raise ValueError("local MCP needs fully qualified executable and working directory names")
+        if len(json.dumps({"argv": self.argv, "cwd": self.cwd}, ensure_ascii=False).encode("utf-8")) > 4096:
+            raise ValueError("local MCP command and directory are too large")
+        object.__setattr__(self, "argv", list(self.argv))
+
+    def to_metadata(self):
+        return {"transport": "stdio", "server_id": self.server_id, "binding_id": self.binding_id,
+                "argv": list(self.argv), "cwd": self.cwd, "tools": sorted(self.tools)}
+
+
+McpServerProfile = McpProfile | McpStdioProfile
+
+
+def profile_from_metadata(value):
+    if isinstance(value, dict) and value.get("transport") == "stdio":
+        if value.keys() != {"transport", "server_id", "binding_id", "argv", "cwd", "tools"}:
+            raise ValueError("invalid local MCP server profile")
+        return McpStdioProfile(value["server_id"], value["binding_id"], value["argv"], value["cwd"], _parse_tools(value["tools"]))
+    return McpProfile.from_metadata(value)
 
 
 def oauth_scopes(values):
@@ -214,12 +269,16 @@ class McpOAuthGrant:
 class StoredMcpProfile:
     """Owner-only approval and credential state. Only McpProfile is delegated."""
 
-    profile: McpProfile
+    profile: McpServerProfile
     secret: str | None = field(repr=False)
     oauth: McpOAuthSettings | None = None
     grant: McpOAuthGrant | None = None
 
     def __post_init__(self):
+        if isinstance(self.profile, McpStdioProfile):
+            if self.secret is not None or self.oauth is not None or self.grant is not None:
+                raise ValueError("local MCP profiles cannot contain a credential")
+            return
         if self.profile.auth_mode == "oauth":
             if self.secret is not None or not isinstance(self.oauth, McpOAuthSettings):
                 raise ValueError("MCP OAuth requires a pinned public registration, not a static credential")

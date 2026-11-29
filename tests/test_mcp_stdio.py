@@ -1,0 +1,259 @@
+import asyncio
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from loki_agent import authentication_commands, credential_capabilities, credential_storages, credential_supervisors
+from loki_agent import host_process, mcp_messages, mcp_profiles, mcp_tools, private_files, sessions
+from loki_agent.credentials import CredentialStore
+
+
+SERVER = '''import json, os, signal, socket, sys
+
+
+def send(message):
+    print(json.dumps(dict(message, jsonrpc="2.0")), flush=True)
+
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        sys.stderr.write("untrusted diagnostics\\n" * 10000)
+        sys.stderr.flush()
+        send({"id": request["id"], "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}})
+    elif method == "tools/list":
+        send({"id": request["id"], "result": {"tools": [{"name": "check", "inputSchema": {"type": "object"}}]}})
+    elif method == "tools/call":
+        query = request["params"]["arguments"].get("query")
+        if query == "broken-frame":
+            print("not a JSON-RPC record", flush=True)
+            continue
+        if query == "leader-exit":
+            read_fd, write_fd = os.pipe()
+            if os.fork() == 0:
+                os.close(read_fd)
+                with socket.create_connection(("127.0.0.1", int(sys.argv[4]))) as witness:
+                    witness.sendall(b"alive")
+                    os.write(write_fd, b"1")
+                    os.close(write_fd)
+                    while True:
+                        signal.pause()
+            os.close(write_fd)
+            assert os.read(read_fd, 1) == b"1"
+            os._exit(0)
+        if query == "wait-to-cancel":
+            with socket.create_connection(("127.0.0.1", int(sys.argv[4]))) as witness:
+                witness.sendall(b"alive")
+                while True:
+                    signal.pause()
+        send({"id": "reverse-ping", "method": "ping"})
+        reverse = json.loads(sys.stdin.readline())
+        try:
+            with open(sys.argv[1], "a") as stream:
+                stream.write("unexpected write")
+            writable_state = True
+        except OSError:
+            writable_state = False
+        try:
+            facts = os.fstat(int(sys.argv[3]))
+            inherited_fd = facts.st_dev == int(sys.argv[5]) and facts.st_ino == int(sys.argv[6])
+        except OSError:
+            inherited_fd = False
+        text = json.dumps({"argv": sys.argv[2], "cwd": os.getcwd(), "reverse": reverse,
+                           "writable_state": writable_state, "inherited_fd": inherited_fd,
+                           "secret_in_env": "MCP_TEST_SECRET" in os.environ})
+        send({"id": request["id"], "result": {"content": [{"type": "text", "text": text}]}})
+'''
+
+
+def approval(argv, cwd):
+    return mcp_profiles.McpStdioProfile("local", "a" * 32, argv, cwd, frozenset(["check"]))
+
+
+class StdioApprovalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_approval_is_delegated_without_a_credential(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.closing(credential_storages.JsonCredentialStorage(directory)) as storage:
+            commands = [sys.executable, "--literal", "two words"]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), \
+                    mock.patch.object(authentication_commands.sys.stdin, "isatty", return_value=True), \
+                    mock.patch("builtins.input", return_value="yes"), \
+                    mock.patch.object(authentication_commands.getpass, "getpass", side_effect=AssertionError("stdio requests no secret")):
+                status = await authentication_commands.run([
+                    "mcp", "add-stdio", "local", "--cwd", directory, "--tool", "check", "--", *commands,
+                ], storage=storage)
+                self.assertEqual(status, 0)
+                self.assertEqual(await authentication_commands.run(["mcp", "list"], storage=storage), 0)
+            self.assertIn("(stdio)", output.getvalue())
+            stored = storage.load_mcp_profile("local")
+            self.assertEqual(stored.profile.argv, commands)
+            self.assertEqual(stored.profile.cwd, directory)
+            self.assertIsNone(stored.profile.credential)
+            self.assertIsNone(stored.secret)
+            root = credential_supervisors.CredentialSupervisor(CredentialStore({}), storage)
+            for profiles in [[], storage.load_mcp_profiles()]:
+                delegation = await root.delegate(profiles=profiles)
+                try:
+                    endpoint, delegation.credential_child = delegation.credential_child, None
+                    client = await credential_capabilities.CredentialClient.from_fd(endpoint)
+                    try:
+                        self.assertEqual(list(client.mcp_profiles.values()), profiles)
+                        self.assertFalse(client.available())
+                    finally:
+                        await client.close()
+                finally:
+                    await delegation.close()
+
+    def test_relative_search_names_are_not_approved(self):
+        self.assertRaises(ValueError, approval, ["mcp-server"], os.getcwd())
+        self.assertRaises(ValueError, approval, [sys.executable], ".")
+        configured = approval([sys.executable, "param; no shell"], os.getcwd())
+        self.assertEqual(mcp_profiles.profile_from_metadata(configured.to_metadata()), configured)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux restricted child launch and process groups")
+class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.addCleanup(workspace.cleanup)
+        self.workspace = workspace.name
+        self.directory = private_files.open_directory(state.name)
+        self.addCleanup(private_files.close, self.directory)
+        with tempfile.NamedTemporaryFile(dir=self.workspace, mode="w", encoding="utf-8", delete=False) as script:
+            script.write(SERVER)
+            self.script = script.name
+        with tempfile.NamedTemporaryFile(dir=state.name, mode="w", encoding="ascii", delete=False) as marker:
+            marker.write("owner")
+            self.marker = marker.name
+        loan = tempfile.TemporaryFile()
+        self.addCleanup(loan.close)
+        self.loan = loan.fileno()
+        self.loan_facts = os.fstat(self.loan)
+        os.set_inheritable(self.loan, True)
+        self.processes = []
+
+    async def spawn(self, *argv, **options):
+        # Invoke the shipped --tool-exec dispatcher, not an unsandboxed test
+        # substitute. Only the target program is a fixture.
+        process = await host_process.create_exec(
+            *argv, state_directory=self.directory, tool_command=[sys.executable, "./loki.py", "--tool-exec"], **options,
+        )
+        self.processes.append(process)
+        return process
+
+    def owner(self, *, port=0):
+        profile = approval([sys.executable, self.script, self.marker, "literal; $HOME", str(self.loan), str(port),
+                            str(self.loan_facts.st_dev), str(self.loan_facts.st_ino)], self.workspace)
+        session = sessions.Session()
+        owner = mcp_tools.McpConnections({"local": profile}, None, lambda: session.active, create_exec=self.spawn)
+        session.mcp_connections = owner
+        self.addAsyncCleanup(session.close_state)
+        return owner, session
+
+    async def test_restricted_native_stdio_keeps_exact_argv_cwd_and_no_secrets(self):
+        owner, session = self.owner()
+        with mock.patch.dict(os.environ, {"MCP_TEST_SECRET": "not-approved"}):
+            self.assertEqual(await owner.connect("local", lambda: False), 1)
+        entry = next(iter(owner.tool_entries().values()))
+        result = await entry["async_handler"]({}, extra_context={})
+        self.assertTrue(result["ok"], result)
+        data = json.loads(result["content"])
+        self.assertEqual(data["argv"], "literal; $HOME")
+        self.assertEqual(data["cwd"], self.workspace)
+        self.assertEqual(data["reverse"], {"jsonrpc": "2.0", "id": "reverse-ping", "result": {}})
+        self.assertFalse(data["writable_state"])
+        self.assertFalse(data["inherited_fd"])
+        self.assertFalse(data["secret_in_env"])
+        self.assertNotIn("untrusted diagnostics", result["content"])
+        await session.close_state()
+        self.assertFalse(owner.tool_entries())
+        self.assertIsNotNone(self.processes[0].returncode)
+        self.assertFalse((await entry["async_handler"]({}, extra_context={}))["ok"])
+
+    async def test_cancelled_launch_retires_the_native_process_before_returning(self):
+        cancel = asyncio.Event()
+        native = self.spawn
+
+        async def finish_launch(*argv, **options):
+            process = await native(*argv, **options)
+            cancel.set()
+            return process
+
+        with mock.patch.object(self, "spawn", new=finish_launch):
+            owner, _session = self.owner()
+        with self.assertRaises(mcp_messages.McpCancelled):
+            await owner.connect("local", cancel.is_set)
+        self.assertEqual(len(self.processes), 1)
+        self.assertIsNotNone(self.processes[0].returncode)
+        self.assertFalse(owner.tool_entries())
+
+    async def test_malformed_child_output_retires_the_connection(self):
+        owner, _session = self.owner()
+        await owner.connect("local", lambda: False)
+        entry = next(iter(owner.tool_entries().values()))
+        result = await entry["async_handler"]({"query": "broken-frame"}, extra_context={})
+        self.assertFalse(result["ok"])
+        self.assertNotIn("not a JSON-RPC record", result["content"])
+        self.assertFalse(owner.tool_entries())
+        self.assertIsNotNone(self.processes[0].returncode)
+
+    async def _with_family_witness(self, query, *, cancel_call):
+        accepted = asyncio.get_running_loop().create_future()
+        writer = None
+        cancel = asyncio.Event()
+
+        def accept(reader, peer_writer):
+            if not accepted.done():
+                accepted.set_result([reader, peer_writer])
+            else:
+                peer_writer.close()
+
+        server = await asyncio.start_server(accept, "127.0.0.1", 0)
+        operation = None
+        try:
+            owner, session = self.owner(port=server.sockets[0].getsockname()[1])
+            await owner.connect("local", lambda: False)
+            entry = next(iter(owner.tool_entries().values()))
+            with mock.patch.object(host_process, "signal_group", wraps=host_process.signal_group) as signal_group:
+                operation = asyncio.create_task(entry["async_handler"]({"query": query}, extra_context={"cancel_check": cancel.is_set}))
+                await asyncio.wait({accepted, operation}, return_when=asyncio.FIRST_COMPLETED)
+                self.assertTrue(accepted.done(), "local process did not open its witness")
+                reader, writer = accepted.result()
+                self.assertEqual(await reader.readexactly(5), b"alive")
+                if cancel_call:
+                    cancel.set()
+                result = await operation
+                self.assertFalse(result["ok"], result)
+                self.assertFalse(owner.tool_entries())
+                self.assertIsNotNone(self.processes[0].returncode)
+                signal_group.assert_called_once()
+                self.assertEqual(signal_group.call_args.args[2], host_process.FORCE)
+                self.assertEqual(await reader.read(), b"")
+            await session.close_state()
+        finally:
+            if operation is not None:
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)
+            if writer is None and accepted.done() and not accepted.cancelled():
+                writer = accepted.result()[1]
+            accepted.cancel()
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
+            server.close()
+            await server.wait_closed()
+
+    async def test_a_dead_leader_does_not_leave_descendant_pipes_running(self):
+        await self._with_family_witness("leader-exit", cancel_call=False)
+
+    async def test_cancellation_stops_local_program_without_replaying(self):
+        await self._with_family_witness("wait-to-cancel", cancel_call=True)
+        self.assertEqual(len(self.processes), 1)

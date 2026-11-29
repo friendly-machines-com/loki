@@ -175,6 +175,6 @@ class StatelessMcpTests(unittest.IsolatedAsyncioTestCase):
     def test_old_approval_keeps_legacy_protocol(self):
         old = profile()
         self.assertNotIn("protocol", old.to_metadata())
-        self.assertEqual(mcp_profiles.McpProfile.from_metadata(old.to_metadata()).protocol, mcp_messages.LEGACY_VERSION)
+        self.assertEqual(mcp_profiles.profile_from_metadata(old.to_metadata()).protocol, mcp_messages.LEGACY_VERSION)
         selected = replace(old, protocol=VERSION)
-        self.assertEqual(mcp_profiles.McpProfile.from_metadata(selected.to_metadata()), selected)
+        self.assertEqual(mcp_profiles.profile_from_metadata(selected.to_metadata()), selected)

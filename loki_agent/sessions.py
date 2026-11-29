@@ -169,13 +169,17 @@ class Session:
         """Retire resources after the operation owner joined prompts and launches."""
         async def retire():
             try:
-                if self.job_manager is not None:
-                    await self.job_manager.aclose()
+                if self.mcp_connections is not None:
+                    await self.mcp_connections.settle()
             finally:
                 try:
-                    await self.response_headers.save_on_exit()
+                    if self.job_manager is not None:
+                        await self.job_manager.aclose()
                 finally:
-                    self.response_headers.close()
+                    try:
+                        await self.response_headers.save_on_exit()
+                    finally:
+                        self.response_headers.close()
 
         try:
             self.begin_close()

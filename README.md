@@ -865,8 +865,8 @@ uses per-request JSON or SSE responses and supports validated `Mcp-Param-*`
 routing headers; those annotations cannot change credential or transport headers.
 Loki does not perform server-requested client input or repeat a failed call.
 
-Stdio, standalone HTTP+SSE, workspace `.mcp.json` imports, ACP, and headless MCP
-are not supported.
+Standalone HTTP+SSE, workspace `.mcp.json` imports, ACP, and headless MCP are
+not supported.
 
 #### Sign in to an MCP server with OAuth
 
@@ -907,6 +907,33 @@ refreshed if the issuer provided a refresh token. Loki does not repeat a tool
 call after an auth failure. `"$LOKI" auth mcp logout docs-oauth` removes the
 local grant without removing the server approval. It stops future leases but
 does not revoke already-issued tokens at the issuer.
+
+### Local MCP tools
+
+The interactive terminal can also start an approved local program over stdio
+using initialized MCP (`2025-11-25`). Configure it outside of the chat:
+
+```bash
+"$LOKI" auth mcp add-stdio local-docs --cwd /opt/docs-mcp --tool search -- /opt/docs-mcp/bin/server --stdio
+```
+
+Use the exact, fully qualified executable and working directory names for
+your server. On Windows use drive-rooted paths and a native executable or an
+explicit interpreter. Loki passes the arguments after `--` directly, without
+shell expansion or program search. It uses the normal restricted tool launcher
+with a minimal environment and does not hand the program broker credentials.
+Do not put secrets in the command line. Keep the executable and its
+dependencies outside tool-writable directories;
+local servers still require the [same isolation precautions](#credentials-and-isolation)
+as other tools.
+
+Restart Loki after approval and use `/mcp connect local-docs`. The child has a
+private JSON-RPC pipe for the chat, not a background job. Use
+`/mcp disconnect local-docs` to stop the process family. Closing the chat or
+cancelling an in-flight stdio request also stops it; connect explicitly again
+before further calls. Removing an approval from a separate shell does not
+stop a child that is already running; disconnect it too. Stateless stdio and
+stdio secret injection are not supported.
 
 ## Context compaction
 

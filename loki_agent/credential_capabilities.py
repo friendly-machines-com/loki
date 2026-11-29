@@ -216,7 +216,7 @@ class CredentialClient(_CapabilityConnection):
         self._pending: dict[int, asyncio.Future] = {}
         self._next_id = 0
         self._available: frozenset[CredentialRef] = frozenset()
-        self.mcp_profiles: dict[str, mcp_profiles.McpProfile] = {}
+        self.mcp_profiles: dict[str, mcp_profiles.McpServerProfile] = {}
         super().__init__(reader, writer, 'credential-capability-client')
 
     @classmethod
@@ -255,7 +255,7 @@ class CredentialClient(_CapabilityConnection):
             client._available = frozenset(CredentialRef.decode(value) for value in description["refs"])
             if any(ref.kind == MCP_HTTP_CREDENTIAL_KIND for ref in client._available):
                 raise CapabilityError("MCP credentials cannot be offered as provider credentials")
-            profiles = [mcp_profiles.McpProfile.from_metadata(value) for value in description["mcp_profiles"]]
+            profiles = [mcp_profiles.profile_from_metadata(value) for value in description["mcp_profiles"]]
             client.mcp_profiles = {profile.server_id: profile for profile in profiles}
             if (len(client.mcp_profiles) != len(profiles)
                     or len({profile.binding_id for profile in profiles}) != len(profiles)):

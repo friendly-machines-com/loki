@@ -28,8 +28,8 @@ from .attachments import ImageAttachmentError, load_image_attachment
 from . import authentications
 from . import credential_capabilities
 from . import credential_runtimes
-from . import mcp_tools
-from .mcp_clients import McpError
+from . import mcp_profiles, mcp_tools
+from .mcp_messages import McpError
 from . import model_requests
 from . import models as modelsdev
 from . import protocols
@@ -801,6 +801,12 @@ async def _run_mcp_command(command_text, reader):
     action, name = arguments
     if action == "disconnect":
         disconnected = connections is not None and connections.disconnect(name)
+        if disconnected:
+            try:
+                await connections.settle()
+            except McpError as error:
+                _print_text_line("Could not finish disconnecting MCP server: ", error, file=sys.stderr)
+                return
         print("MCP server disconnected." if disconnected else "No such connected MCP server.", file=sys.stderr)
         return
     if connections is None:
@@ -2171,7 +2177,10 @@ async def _run_credential_runtime(
         _core.CREDENTIALS = runtime.install(session)
         profiles = runtime.credential_client.mcp_profiles
         if profiles:
-            session.mcp_connections = mcp_tools.McpConnections(profiles, runtime.credential_client, lambda: session.active)
+            create_exec = (_core._tool_process_creator()
+                           if any(isinstance(profile, mcp_profiles.McpStdioProfile) for profile in profiles.values()) else None)
+            session.mcp_connections = mcp_tools.McpConnections(
+                profiles, runtime.credential_client, lambda: session.active, create_exec=create_exec)
         completed, result = await runtime.run(_run_frontend(args))
         return result if completed else 1
     finally:

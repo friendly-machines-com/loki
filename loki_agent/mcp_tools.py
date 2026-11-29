@@ -8,12 +8,14 @@ credential lookup that it could retarget. Neither client nor handler is saved.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 from dataclasses import dataclass
 
-from . import mcp_clients, mcp_headers, tool_runtime
+from . import mcp_clients, mcp_headers, mcp_profiles, mcp_stdio_clients, tool_runtime
+from .lifetimes import finish_cleanup
 from .mcp_messages import McpCancelled, McpError
 
 
@@ -152,16 +154,20 @@ def _project_result(response):
 
 @dataclass
 class _Connection:
-    client: mcp_clients.McpHttpClient
+    client: mcp_clients.McpHttpClient | mcp_stdio_clients.McpStdioClient
     entries: dict | None = None
 
 
 class McpConnections:
-    def __init__(self, profiles, authority, owner_active):
+    def __init__(self, profiles, authority, owner_active, *, create_exec=None):
         self._profiles = dict(profiles)
         self._authority = authority
         self._owner_active = owner_active
+        self._create_exec = create_exec
         self._connections: dict[str, _Connection] = {}
+        # Synchronous transcript replacement and owner revocation must close
+        # admission immediately, while teardown still has a process to join.
+        self._retiring: set[mcp_stdio_clients.McpStdioClient] = set()
 
     def status(self):
         return [
@@ -177,28 +183,54 @@ class McpConnections:
         return {alias: spec for name, connection in self._connections.items() if self._ready(name)
                 for alias, spec in connection.entries.items()}
 
+    def _retire(self, client):
+        client.close()
+        if isinstance(client, mcp_stdio_clients.McpStdioClient):
+            self._retiring.add(client)
+
     def disconnect(self, name):
         connection = self._connections.pop(name, None)
         if connection is None:
             return False
-        connection.client.close()
+        self._retire(connection.client)
         return True
 
     def disconnect_all(self):
         for connection in self._connections.values():
-            connection.client.close()
+            self._retire(connection.client)
         self._connections.clear()
+
+    async def settle(self):
+        # The foreground command or session close joins the retired owners;
+        # even repeated cancellation can't abandon their native handles.
+        retiring = self._retiring.copy()
+        if not retiring:
+            return
+        self._retiring.difference_update(retiring)
+        results = await finish_cleanup(asyncio.gather(*(client.aclose() for client in retiring), return_exceptions=True))
+        if any(isinstance(result, BaseException) for result in results):
+            raise McpError("Could not finish closing a local MCP server")
 
     async def connect(self, name, cancel_check):
         profile = self._profiles.get(name)
         if profile is None:
             raise McpError("MCP server is not approved in this runtime")
         prior = self._connections.get(name)
-        if prior is not None and not prior.client.closed:
-            if prior.entries is None:
-                raise McpError("MCP server is already connecting")
-            return len(prior.entries)
-        client = mcp_clients.McpHttpClient(profile, self._authority)
+        if prior is not None:
+            if not prior.client.closed:
+                if prior.entries is None:
+                    raise McpError("MCP server is already connecting")
+                return len(prior.entries)
+            self.disconnect(name)
+        await self.settle()
+        if not self._owner_active() or cancel_check():
+            raise McpCancelled("MCP connection cancelled")
+        if isinstance(profile, mcp_profiles.McpStdioProfile):
+            if self._create_exec is None:
+                raise McpError("Local MCP servers require an interactive terminal runtime")
+            client = mcp_stdio_clients.McpStdioClient(profile, self._create_exec)
+        else:
+            client = mcp_clients.McpHttpClient(profile, self._authority)
         # The tentative owner is visible to shutdown, but not to sampling.
         connection = _Connection(client)
         self._connections[name] = connection
@@ -226,9 +258,10 @@ class McpConnections:
             return len(entries)
         finally:
             if connection.entries is None:
-                client.close()
+                self._retire(client)
                 if self._connections.get(name) is connection:
                     del self._connections[name]
+                await self.settle()
 
     def _entry(self, client, wire_name, declaration, parameters):
         async def call(arguments, *, extra_context):

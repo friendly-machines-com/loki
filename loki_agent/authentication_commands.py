@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import datetime
 import getpass
+import json
 import secrets
 import sys
 import warnings
@@ -64,6 +65,11 @@ def _parser(program):
     add.add_argument("--issuer", help="pinned HTTPS issuer for --auth oauth")
     add.add_argument("--client-id", help="pre-registered public client ID for --auth oauth")
     add.add_argument("--callback-port", type=int, help="registered loopback port for --auth oauth")
+    local = mcp_commands.add_parser("add-stdio", help="approve a local stdio program and specific tools")
+    local.add_argument("server_id")
+    local.add_argument("--cwd", required=True, help="explicit working directory for the server")
+    local.add_argument("--tool", action="append", required=True, help="exact server tool name; repeat to approve more")
+    local.add_argument("argv", nargs="+", metavar="COMMAND", help="fully qualified executable and arguments after --")
     mcp_commands.add_parser("list", help="list approvals without connecting")
     remove = mcp_commands.add_parser("remove", help="remove a server approval")
     remove.add_argument("server_id")
@@ -87,6 +93,9 @@ async def _manage_mcp(arguments, storage):
         if not profiles:
             print("No approved MCP servers.")
         for profile in sorted(profiles, key=lambda profile: profile.server_id):
+            if isinstance(profile, mcp_profiles.McpStdioProfile):
+                print(f"{profile.server_id}: {json.dumps(profile.argv)} (stdio) — {', '.join(sorted(profile.tools))}")
+                continue
             status = profile.auth_mode
             if status == "oauth":
                 stored = storage.load_mcp_profile(profile.server_id)
@@ -108,21 +117,29 @@ async def _manage_mcp(arguments, storage):
             return 0 if removed else 1
         if len(set(arguments.tool)) != len(arguments.tool):
             raise ValueError("approve each MCP tool only once")
-        profile = mcp_profiles.McpProfile(
-            arguments.server_id, secrets.token_hex(16), arguments.url,
-            arguments.auth, arguments.header_name, frozenset(arguments.tool), arguments.protocol,
-        )
+        binding = secrets.token_hex(16)
+        tools = frozenset(arguments.tool)
         settings = None
-        if profile.auth_mode == "oauth":
-            settings = mcp_profiles.McpOAuthSettings(arguments.issuer, arguments.client_id, arguments.callback_port)
-        elif any(item is not None for item in [arguments.issuer, arguments.client_id, arguments.callback_port]):
-            raise ValueError("MCP OAuth registration options require --auth oauth")
+        local = arguments.mcp_command == "add-stdio"
+        if local:
+            profile = mcp_profiles.McpStdioProfile(arguments.server_id, binding, arguments.argv, arguments.cwd, tools)
+        else:
+            profile = mcp_profiles.McpProfile(arguments.server_id, binding, arguments.url,
+                                              arguments.auth, arguments.header_name, tools, arguments.protocol)
+            if profile.auth_mode == "oauth":
+                settings = mcp_profiles.McpOAuthSettings(arguments.issuer, arguments.client_id, arguments.callback_port)
+            elif any(item is not None for item in [arguments.issuer, arguments.client_id, arguments.callback_port]):
+                raise ValueError("MCP OAuth registration options require --auth oauth")
         if not sys.stdin.isatty():
             raise ValueError("MCP server approval requires an interactive terminal")
         if storage.load_mcp_profile(profile.server_id) is not None:
             raise ValueError("MCP server already exists; remove it before adding it again")
-        auth = profile.header_name if profile.header_name else profile.auth_mode
-        print(f"MCP endpoint: {profile.url}\nAuthentication: {auth}")
+        if local:
+            print(f"MCP stdio command: {json.dumps(profile.argv)}")
+            print(f"Working directory: {json.dumps(profile.cwd)}")
+        else:
+            auth = profile.header_name if profile.header_name else profile.auth_mode
+            print(f"MCP endpoint: {profile.url}\nAuthentication: {auth}")
         if settings is not None:
             print(f"OAuth issuer: {settings.issuer}")
             print(f"Registered redirect URI: {mcp_profiles.oauth_redirect_uri(settings.issuer, settings.callback_port)}")
@@ -131,7 +148,7 @@ async def _manage_mcp(arguments, storage):
             print("MCP server not approved.")
             return 1
         secret = None
-        if profile.auth_mode in ["bearer", "header"]:
+        if not local and profile.auth_mode in ["bearer", "header"]:
             # getpass otherwise falls back to visible input on some terminals.
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)

@@ -628,7 +628,7 @@ class JsonCredentialStorage:
             raise CredentialStorageError("invalid MCP server approval")
         metadata = {key: value for key, value in record.items() if key not in {"secret", "oauth", "grant"}}
         try:
-            profile = mcp_profiles.McpProfile.from_metadata(dict(metadata, server_id=server_id))
+            profile = mcp_profiles.profile_from_metadata(dict(metadata, server_id=server_id))
             settings = mcp_profiles.McpOAuthSettings(**record["oauth"]) if "oauth" in record else None
             grant = None
             if "grant" in record:
