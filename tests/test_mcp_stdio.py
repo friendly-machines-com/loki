@@ -26,7 +26,8 @@ for line in sys.stdin:
     if method == "initialize":
         sys.stderr.write("untrusted diagnostics\\n" * 10000)
         sys.stderr.flush()
-        send({"id": request["id"], "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}})
+        send({"id": request["id"], "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                                             "serverInfo": {"name": "fixture", "version": "1"}}})
     elif method == "tools/list":
         send({"id": request["id"], "result": {"tools": [{"name": "check", "inputSchema": {"type": "object"}}]}})
     elif method == "tools/call":
@@ -110,6 +111,14 @@ class StdioApprovalTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await delegation.close()
 
+    def test_approved_command_is_a_snapshot_not_a_borrowed_list(self):
+        supplied = [sys.executable, "literal argument"]
+        configured = approval(supplied, os.getcwd())
+        supplied[1] = "changed"
+        configured.argv.append("not approved")
+        configured.to_metadata()["argv"].clear()
+        self.assertEqual(configured.argv, [sys.executable, "literal argument"])
+
     def test_relative_search_names_are_not_approved(self):
         self.assertRaises(ValueError, approval, ["mcp-server"], os.getcwd())
         self.assertRaises(ValueError, approval, [sys.executable], ".")
@@ -153,7 +162,7 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         profile = approval([sys.executable, self.script, self.marker, "literal; $HOME", str(self.loan), str(port),
                             str(self.loan_facts.st_dev), str(self.loan_facts.st_ino)], self.workspace)
         session = sessions.Session()
-        owner = mcp_tools.McpConnections({"local": profile}, None, lambda: session.active, create_exec=self.spawn)
+        owner = mcp_tools.McpConnections({"local": profile}, mock.AsyncMock(), lambda: session.active, create_exec=self.spawn)
         session.mcp_connections = owner
         self.addAsyncCleanup(session.close_state)
         return owner, session

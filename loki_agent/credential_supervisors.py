@@ -106,8 +106,6 @@ class CredentialSupervisor:
     async def delegate(self, allowed=None, *, manage_approvals=False, profiles=None) -> "RuntimeDelegation":
         await self.prepare_startup()
         refs = self.inventory.credential_refs() if allowed is None else frozenset(allowed)
-        if profiles:
-            refs = refs | {profile.credential for profile in profiles if profile.credential is not None}
         return await RuntimeDelegation.create(
             self.broker, refs, manage_approvals=manage_approvals, profiles=profiles)
 

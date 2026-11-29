@@ -30,3 +30,40 @@ async def finish_cleanup(cleanup, *, preserve_failure=False):
         if preserve_failure:
             return result
         raise
+
+
+class OperationCancelled(Exception):
+    """The operation's owner withdrew interest, not an asyncio task cancellation."""
+
+
+async def wait_with_cancel(operation, timeout, cancel_check):
+    """Own one I/O operation until completion or abandonment.
+
+    HTTP and stdio need the same cooperative cancellation gate. A caller may
+    supply its existing phase budget; None never imposes a response deadline.
+    Cancellation wins over simultaneous completion, so an operation acquiring
+    a resource must publish it to its owner before returning, not in its result.
+    """
+    task = asyncio.create_task(operation)
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout is None else loop.time() + timeout
+    try:
+        while not cancel_check():
+            interval = 0.05
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                interval = min(interval, remaining)
+            done, _ = await asyncio.wait({task}, timeout=interval)
+            if done:
+                if cancel_check():
+                    break
+                return task.result()
+        raise OperationCancelled()
+    finally:
+        if not task.done():
+            task.cancel()
+            await finish_cleanup(asyncio.gather(task, return_exceptions=True))
+        elif not task.cancelled():
+            task.exception()  # Cancellation can win after the operation has failed.

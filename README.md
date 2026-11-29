@@ -851,10 +851,11 @@ resources.
 Profiles and keys use the existing protected credential file. The broker sends
 an MCP credential only for the exact approved endpoint, never on a redirect;
 model credentials are not shared. `"$LOKI" auth mcp remove docs` removes the
-approval and stops new authenticated requests from obtaining that key. Disconnect
-any open local connection as well, especially an anonymous one. Restart to use
-an added or replaced approval. Cancelling or losing a response does not prove
-that a remote action stopped; Loki does not automatically repeat it.
+approval. This prevents new connections and stops new authenticated requests
+from obtaining that key. Disconnect any already-open anonymous connection as
+well. Restart to use an added or replaced approval. Cancelling or losing a
+response does not prove that a remote action stopped; Loki does not automatically
+repeat it.
 
 New HTTP approvals default to `--protocol auto`: Loki probes with
 `server/discover` and falls back to `initialize` only if the discovery request
@@ -898,8 +899,9 @@ automatic client registration are not supported. Add `--no-browser` to `login`
 to open the printed URL yourself; the browser must reach the loopback callback.
 
 Review the requested scopes before continuing to the browser. If a tool needs
-additional scopes, rerun `auth mcp login docs-oauth --scope SCOPE` with the
-required scope names (repeat `--scope` for more). To start with fewer scopes,
+additional scopes, Loki shows the names the server provided in the terminal,
+not in tool history or model input. Rerun `auth mcp login docs-oauth --scope SCOPE`
+with the required names (repeat `--scope` for more). To start with fewer scopes,
 sign out first. Start a fresh Loki runtime after signing in and use
 `/mcp connect docs-oauth`; an open runtime never switches to a different grant.
 
@@ -907,8 +909,11 @@ The broker keeps refresh tokens in the protected credential file and leases
 only access tokens to the terminal. An expired or rejected token can be
 refreshed if the issuer provided a refresh token. Loki does not repeat a tool
 call after an auth failure. `"$LOKI" auth mcp logout docs-oauth` removes the
-local grant without removing the server approval. It stops future leases but
-does not revoke already-issued tokens at the issuer.
+local grant without removing the server approval. It stops future leases and
+ends local refresh work for that grant, but does not revoke tokens at the issuer.
+Loki rejects literal reflections of credentials and session IDs it has seen
+for that approval in this runtime, including after rotation or reconnect.
+This is not protection from a server encoding data it has received.
 
 ### Local MCP tools
 
@@ -930,12 +935,14 @@ local servers still require the [same isolation precautions](#credentials-and-is
 as other tools.
 
 Restart Loki after approval and use `/mcp connect local-docs`. The child has a
-private JSON-RPC pipe for the chat, not a background job. Use
-`/mcp disconnect local-docs` to stop the process family. Closing the chat or
-cancelling an in-flight stdio request also stops it; connect explicitly again
-before further calls. Removing an approval from a separate shell does not
-stop a child that is already running; disconnect it too. Stateless stdio and
-stdio secret injection are not supported.
+private JSON-RPC pipe for the chat, not a background job. Disconnecting, closing
+the chat, or cancelling an in-flight request closes the pipes and stops the
+program. On Windows Loki stops the Job Object. On POSIX it signals the
+original process group and reaps the direct child; this is not containment of
+processes that leave the group. Use a foreground server that does not detach.
+Connect explicitly again before further calls. Removing an approval prevents
+new launches but does not stop an already-running child; disconnect it too.
+Stateless stdio and stdio secret injection are not supported.
 
 ## Context compaction
 

@@ -98,7 +98,7 @@ class StatelessMcpTests(unittest.IsolatedAsyncioTestCase):
             tool = definition()
             tool["inputSchema"] = {"type": "object", "properties": properties}
             peer = WirePeer(lambda message: catalog(message, tool))
-            owner = mcp_tools.McpConnections({"docs": approved}, None, lambda: True)
+            owner = mcp_tools.McpConnections({"docs": approved}, mock.AsyncMock(), lambda: True)
             with self.subTest(properties=properties), mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
                 with self.assertRaisesRegex(mcp_messages.McpError, "no approved tools"):
                     await owner.connect("docs", lambda: False)

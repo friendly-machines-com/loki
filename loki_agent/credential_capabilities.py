@@ -272,6 +272,11 @@ class CredentialClient(_CapabilityConnection):
     def available(self) -> frozenset[CredentialRef]:
         return self._available
 
+    async def admit_mcp(self, profile: mcp_profiles.McpServerProfile) -> None:
+        if self.mcp_profiles.get(profile.server_id) != profile:
+            raise CapabilityError("MCP profile is not delegated")
+        await self._request("mcp.admit", {"binding_id": profile.binding_id})
+
     async def unapproved_destinations(self, credential, destinations):
         result = await self._request("approvals.status", {
             "credential": credential.encode(), "destinations": destinations})
@@ -392,11 +397,18 @@ class CredentialCapabilityServer(_CapabilityConnection):
                 "delegated credentials exceed the upstream authority")
         self.authority = authority
         self.allowed = allowed
-        self._profiles = list(profiles) if profiles is not None else []
-        profile_refs = {profile.credential for profile in self._profiles if profile.credential is not None}
-        if ({ref for ref in allowed if ref.kind == MCP_HTTP_CREDENTIAL_KIND} != profile_refs
-                or (self._profiles and not isinstance(authority, CredentialBroker))):
-            raise ValueError("MCP profiles require their own root-delegated credentials")
+        if any(ref.kind == MCP_HTTP_CREDENTIAL_KIND for ref in allowed):
+            raise ValueError("Provider delegation cannot include MCP credentials")
+        self._profiles: dict[str, mcp_profiles.McpServerProfile] = {}
+        for profile in profiles or []:
+            if not isinstance(authority, CredentialBroker):
+                raise ValueError("MCP profiles require a root delegation")
+            if profile.credential is not None and not authority.has_mcp_http(profile):
+                raise ValueError("MCP profile has no root credential")
+            if profile.binding_id in self._profiles:
+                raise ValueError("MCP bindings must be unique")
+            self._profiles[profile.binding_id] = profile
+        self._mcp_leases: dict[CredentialRef, asyncio.Task] = {}
         # A relay may narrow URLs as well as references. It never gains access
         # to approval mutation merely because its upstream has that permission.
         self.destinations = (
@@ -409,8 +421,7 @@ class CredentialCapabilityServer(_CapabilityConnection):
             cls, authority: CredentialAuthority,
             allowed=None, *, destinations=None, manage_approvals=False, profiles=None
     ) -> tuple["CredentialCapabilityServer", int]:
-        permitted = (frozenset(ref for ref in authority.available() if ref.kind != MCP_HTTP_CREDENTIAL_KIND)
-                     if allowed is None else frozenset(allowed))
+        permitted = authority.available() if allowed is None else frozenset(allowed)
         if not permitted.issubset(authority.available()):
             raise ValueError(
                 "delegated credentials exceed the upstream authority")
@@ -447,6 +458,16 @@ class CredentialCapabilityServer(_CapabilityConnection):
                     await finish_cleanup(wait_closed(), preserve_failure=True)
             raise
 
+    def _delegated_mcp_ref(self, params):
+        if not self._profiles or not isinstance(params, dict):
+            return None
+        try:
+            ref = CredentialRef.decode(params.get("credential"))
+        except ValueError:
+            return None
+        profile = self._profiles.get(ref.name) if ref.kind == MCP_HTTP_CREDENTIAL_KIND else None
+        return ref if profile is not None and profile.credential == ref else None
+
     async def _read_messages(self):
         try:
             while True:
@@ -454,24 +475,45 @@ class CredentialCapabilityServer(_CapabilityConnection):
                 if not raw:
                     break
                 message = _decode(raw)
-                # One capability has one ordered request stream. Processing it
-                # sequentially gives natural socket backpressure and prevents
-                # an untrusted child from creating an unbounded server task
-                # set. Credential refresh is single-flighted by the authority,
-                # so parallel server dispatch would add no useful concurrency.
-                await self._answer(message)
+                # Only a delegated MCP lease can leave the ordered provider
+                # lane. Its issuer can wait indefinitely; do not let that
+                # block inference. Bound work to one request per binding and
+                # let the existing request IDs demultiplex the replies.
+                ref = self._delegated_mcp_ref(message.get("params")) if message.get("method") == "lease" else None
+                if ref is None:
+                    await self._answer(message)
+                elif ref in self._mcp_leases:
+                    await self._answer(message, failure=CapabilityError("An MCP lease is already pending for this server"))
+                else:
+                    self._mcp_leases[ref] = asyncio.create_task(self._answer_mcp(ref, message))
         except (CapabilityError, ConnectionError, OSError, ValueError):
             pass
         finally:
-            self.close_now()
+            try:
+                self.close_now()
+            finally:
+                tasks = list(self._mcp_leases.values())
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await finish_cleanup(asyncio.gather(*tasks, return_exceptions=True))
 
-    async def _answer(self, message: dict):
+    async def _answer_mcp(self, ref, message):
+        try:
+            await self._answer(message)
+        except Exception:
+            self.close_now()
+        finally:
+            del self._mcp_leases[ref]
+
+    async def _answer(self, message: dict, *, failure: CapabilityError | None = None):
         request_id = message.get("id")
         if not isinstance(request_id, int):
             return
         try:
-            result = await self._dispatch(
-                message.get("method"), message.get("params"))
+            if failure is not None:
+                raise failure
+            result = await self._dispatch(message.get("method"), message.get("params"))
             response = {"id": request_id, "result": result}
         except Exception as error:
             # The authority may wrap a third-party response or future storage
@@ -493,16 +535,21 @@ class CredentialCapabilityServer(_CapabilityConnection):
     async def _dispatch(self, method, params):
         if method == "describe":
             return {
-                "refs": [credential.encode() for credential in sorted(self.allowed)
-                         if credential.kind != MCP_HTTP_CREDENTIAL_KIND],
-                "mcp_profiles": [profile.to_metadata() for profile in self._profiles],
+                "refs": [credential.encode() for credential in sorted(self.allowed)],
+                "mcp_profiles": [profile.to_metadata() for profile in self._profiles.values()],
             }
         if not isinstance(params, dict):
             raise CapabilityError("unsupported credential capability request")
+        if method == "mcp.admit":
+            binding_id = params.get("binding_id")
+            profile = self._profiles.get(binding_id) if isinstance(binding_id, str) else None
+            if profile is None or not isinstance(self.authority, CredentialBroker):
+                raise CapabilityError("MCP server is not delegated")
+            self.authority.admit_mcp(profile)
+            return None
         credential = CredentialRef.decode(params.get("credential"))
-        if credential not in self.allowed:
-            raise CapabilityError(
-                f"credential {credential.encode()!r} is not delegated")
+        if credential not in self.allowed and (method != "lease" or self._delegated_mcp_ref(params) is None):
+            raise CapabilityError(f"credential {credential.encode()!r} is not delegated")
         if method in {"approvals.status", "approvals.record"}:
             if not self.manage_approvals:
                 raise CapabilityError("approval requests are not available")

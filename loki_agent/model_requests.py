@@ -23,6 +23,7 @@ from pprint import pformat
 
 from . import authentications, connections, diagnostics, formats, http_client, protocols, recoveries, sse
 from . import response_headers as header_observations
+from .lifetimes import OperationCancelled, wait_with_cancel
 
 
 @dataclass(frozen=True)
@@ -1042,9 +1043,8 @@ async def async_chat_stream_request(
             try:
                 # The backoff wait itself has no duration beyond the delay:
                 # waking late from scheduling is fine, and cancellation ends it.
-                await http_client._wait_with_cancel(
-                    asyncio.sleep(delay), None, cancel)
-            except http_client.HttpRequestCancelled:
+                await wait_with_cancel(asyncio.sleep(delay), None, cancel)
+            except OperationCancelled:
                 raise recoveries.Cancelled()
 
     elapsed = time.perf_counter() - start

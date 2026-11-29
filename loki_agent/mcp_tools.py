@@ -15,7 +15,8 @@ import math
 from dataclasses import dataclass
 
 from . import mcp_clients, mcp_headers, mcp_profiles, mcp_stdio_clients, tool_runtime
-from .lifetimes import finish_cleanup
+from .authentications import CredentialError
+from .lifetimes import OperationCancelled, finish_cleanup, wait_with_cancel
 from .mcp_messages import McpCancelled, McpError
 
 
@@ -125,14 +126,16 @@ def _declaration(profile, name, definition, *, mirror_headers):
 
 def _project_result(response):
     is_error = response.get("isError", False)
-    content = response.get("content", [])
+    content = response.get("content")
     if type(is_error) is not bool or not isinstance(content, list):
         raise McpError("MCP server returned an invalid tool result")
     text = []
     non_text = False
     remaining = _MAX_RESULT_CHARS
     for block in content:
-        if not isinstance(block, dict) or block.get("type") != "text":
+        if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+            raise McpError("MCP server returned an invalid content block")
+        if block["type"] != "text":
             non_text = True
             continue
         value = block.get("text")
@@ -160,12 +163,16 @@ class _Connection:
 
 
 class McpConnections:
-    def __init__(self, profiles, authority, owner_active, *, create_exec=None):
+    def __init__(self, profiles, authority, owner_active, *, create_exec=None, report_scopes=None):
         self._profiles = dict(profiles)
         self._authority = authority
         self._owner_active = owner_active
         self._create_exec = create_exec
+        self._report_scopes = report_scopes
         self._connections: dict[str, _Connection] = {}
+        # A transcript replacement or reconnect doesn't revoke a peer's
+        # memory. Keep bounded reflection protection at runtime scope.
+        self._http_secrets: dict[str, mcp_clients.McpResponseSecrets] = {}
         # Synchronous transcript replacement and owner revocation must close
         # admission immediately, while teardown still has a process to join.
         self._retiring: set[mcp_stdio_clients.McpStdioClient] = set()
@@ -231,12 +238,21 @@ class McpConnections:
                 raise McpError("Local MCP servers require an interactive terminal runtime")
             client = mcp_stdio_clients.McpStdioClient(profile, self._create_exec)
         else:
-            client = mcp_clients.McpHttpClient(profile, self._authority)
+            protected = self._http_secrets.setdefault(profile.binding_id, mcp_clients.McpResponseSecrets())
+            client = mcp_clients.McpHttpClient(profile, self._authority, secrets=protected)
         # The tentative owner is visible to shutdown, but not to sampling.
         connection = _Connection(client)
         self._connections[name] = connection
-        cancel = lambda: not self._owner_active() or cancel_check()
+        cancel = lambda: client.closed or not self._owner_active() or cancel_check()
         try:
+            # The cached description selects what to ask the broker to admit;
+            # it is never permission to dial or start a new child by itself.
+            try:
+                await wait_with_cancel(self._authority.admit_mcp(profile), None, cancel)
+            except OperationCancelled:
+                raise McpCancelled("MCP connection cancelled") from None
+            except CredentialError:
+                raise McpError("MCP server approval was removed or is unavailable; restart Loki") from None
             definitions = await client.discover(cancel)
             if client.closed or cancel():
                 raise McpCancelled("MCP connection cancelled")
@@ -257,12 +273,21 @@ class McpConnections:
                 raise McpError("Too many connected MCP tools or conflicting names")
             connection.entries = entries
             return len(entries)
+        except mcp_clients.McpScopeRequired as error:
+            self._show_scopes(profile.server_id, error)
+            raise
         finally:
             if connection.entries is None:
                 self._retire(client)
                 if self._connections.get(name) is connection:
                     del self._connections[name]
                 await self.settle()
+
+    def _show_scopes(self, server_id, error):
+        # The terminal gets validated scope names directly, not via a tool
+        # result, hook payload or event that might be saved or sent to a model.
+        if self._report_scopes is not None and error.scopes:
+            self._report_scopes(server_id, error.scopes)
 
     def _entry(self, client, wire_name, declaration, parameters):
         async def call(arguments, *, extra_context):
@@ -274,6 +299,8 @@ class McpConnections:
                 )
                 return _project_result(response)
             except McpError as error:
+                if isinstance(error, mcp_clients.McpScopeRequired):
+                    self._show_scopes(client.profile.server_id, error)
                 return tool_runtime.tool_result(False, str(error))
 
         return {

@@ -10,54 +10,15 @@ exchange time, not discovery from a running tool call.
 from __future__ import annotations
 
 import asyncio
-import json
-import re
 import time
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, replace
 
-from . import authentications, http_client, mcp_headers, mcp_messages, mcp_profiles, oauth_logins
+from . import authentications, http_challenges, http_client, mcp_clients, mcp_headers, mcp_messages, mcp_profiles, oauth_logins
 from .oauth_logins import OAuthLoginError
 
 
 _MAX_BYTES = 256 * 1024
-_TOKEN = r"[!#$%&'*+.^_`|~A-Za-z0-9-]+"
-_SCHEME = re.compile(rf"({_TOKEN})(?:[ \t]+(.+))?")
-_PARAM = re.compile(rf'({_TOKEN})[ \t]*=[ \t]*(?:"([^\r\n]*)"|({_TOKEN}))')
-
-
-def bearer_challenge(header):
-    """Select an unambiguous Bearer challenge, not another scheme's fields."""
-    bearer = None
-    active = False
-    for part in urllib.request.parse_http_list(header):
-        if not part:
-            continue
-        parameter = _PARAM.fullmatch(part)
-        if parameter is None:
-            challenge = _SCHEME.fullmatch(part)
-            if challenge is None:
-                if active:
-                    raise OAuthLoginError("Invalid MCP Bearer challenge")
-                continue
-            active = challenge[1].lower() == "bearer"
-            if not active:
-                continue
-            if bearer is not None:
-                raise OAuthLoginError("Ambiguous MCP Bearer challenge")
-            bearer = {}
-            if challenge[2] is None:
-                continue
-            parameter = _PARAM.fullmatch(challenge[2])
-            if parameter is None:
-                raise OAuthLoginError("Invalid MCP Bearer challenge")
-        if active:
-            name = parameter[1].lower()
-            if name in bearer:
-                raise OAuthLoginError("Duplicate MCP Bearer challenge field")
-            bearer[name] = parameter[2] if parameter[2] is not None else parameter[3]
-    return bearer or {}
 
 
 def _on_origin(url, approved, purpose):
@@ -74,17 +35,10 @@ def _json(response, purpose):
     if response.truncated or response.header("content-type").split(";", 1)[0].strip().lower() != "application/json":
         raise OAuthLoginError(f"Invalid MCP {purpose} response")
 
-    def unique(pairs):
-        result = {}
-        for name, value in pairs:
-            if name in result:
-                raise ValueError("duplicate JSON field")
-            result[name] = value
-        return result
-
     try:
-        value = json.loads(response.body.decode("utf-8"), object_pairs_hook=unique)
-    except (ValueError, RecursionError):
+        http_client.require_plain_response(response.status, response.headers)
+        value = mcp_messages.decode_json(response.body)
+    except (OSError, mcp_messages.McpError):
         raise OAuthLoginError(f"Invalid MCP {purpose} response") from None
     if not isinstance(value, dict):
         raise OAuthLoginError(f"Invalid MCP {purpose} response")
@@ -99,7 +53,10 @@ def _well_known(url, suffix):
 async def _metadata(candidates, purpose, request):
     for url in candidates:
         try:
-            response = await request("GET", url, headers_in={"Accept": "application/json"}, max_bytes=_MAX_BYTES, retry_max_attempts=1)
+            response = await request(
+                "GET", url, headers_in={"Accept": "application/json"}, max_bytes=_MAX_BYTES, retry_max_attempts=1,
+                on_response_headers=http_client.require_plain_response,
+            )
         except Exception:
             raise OAuthLoginError(f"Could not read MCP {purpose}") from None
         if response.status == 404:
@@ -111,26 +68,30 @@ async def _metadata(candidates, purpose, request):
 
 
 async def _challenge(profile, stream):
-    # A non-mutating probe gets a challenge without authority or credentials.
-    # Use the selected wire framing, but leave negotiation to the MCP client.
-    message = {"jsonrpc": "2.0", "id": 1}
-    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-    if profile.protocol in mcp_messages.INITIALIZED_HTTP_VERSIONS:
-        message.update(method="initialize", params=mcp_messages.initialization_params(profile.protocol))
-    else:
-        message.update(method="server/discover", params=mcp_messages.stateless_params({}))
-        headers.update(mcp_headers.request_headers(message))
+    # Probe without a credential or tool call. In auto mode the same rejected
+    # discovery response that permits a connection to use initialize permits
+    # OAuth to seek the legacy server's challenge there, on the same endpoint.
     try:
-        async with stream("POST", profile.url, body=mcp_messages.encode(message), max_bytes=_MAX_BYTES, headers_in=headers) as response:
-            if 300 <= response.status < 400:
-                raise OAuthLoginError("MCP OAuth discovery will not follow a redirect")
-            if response.status == 401:
-                return bearer_challenge(response.header("www-authenticate"))
-            return {}
+        for request_id, protocol in enumerate(mcp_clients.discovery_protocols(profile.protocol), 1):
+            message = mcp_messages.discovery_request(protocol, request_id)
+            headers = mcp_headers.request_headers(protocol, message)
+            async with stream("POST", profile.url, body=mcp_messages.encode(message), max_bytes=_MAX_BYTES, headers_in=headers) as response:
+                mcp_clients.check_framing(response)
+                if 300 <= response.status < 400:
+                    raise OAuthLoginError("MCP OAuth discovery will not follow a redirect")
+                if response.status == 401:
+                    return http_challenges.bearer_challenge(response.header("www-authenticate"))
+                if (profile.protocol == "auto" and protocol == mcp_messages.STATELESS_VERSION
+                        and await mcp_clients.rejects_stateless_discovery(response)):
+                    continue
+                return {}
+    except http_challenges.ChallengeError:
+        raise OAuthLoginError("Invalid MCP authentication challenge") from None
     except OAuthLoginError:
         raise
     except Exception:
         raise OAuthLoginError("Could not contact the approved MCP server for authorization") from None
+    raise OAuthLoginError("MCP server did not select a supported protocol")
 
 
 @dataclass(frozen=True)
@@ -202,7 +163,7 @@ async def _post_token(endpoint, parameters, request):
     return await (request or http_client.async_http_request)(
         "POST", endpoint, body=urllib.parse.urlencode(parameters).encode("ascii"),
         headers_in={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-        max_bytes=_MAX_BYTES, retry_max_attempts=1,
+        max_bytes=_MAX_BYTES, retry_max_attempts=1, on_response_headers=http_client.require_plain_response,
     )
 
 
@@ -260,10 +221,13 @@ async def refresh(profile, settings, grant, *, request=None, now=None):
         endpoint = _on_origin(grant.token_endpoint, settings.issuer, "token endpoint")
     except OAuthLoginError:
         raise authentications.RefreshPermanentError("MCP token endpoint no longer matches the approved issuer") from None
-    previous = grant.tokens
+    previous = grant.active_tokens()
+    refresh_token = previous.refresh_token
+    if refresh_token is None:
+        raise authentications.RefreshPermanentError("MCP sign-in has no refresh token")
     try:
         response = await _post_token(endpoint, {
-            "grant_type": "refresh_token", "refresh_token": previous.refresh_token,
+            "grant_type": "refresh_token", "refresh_token": refresh_token,
             "client_id": settings.client_id, "resource": profile.url,
         }, request)
     except asyncio.CancelledError:

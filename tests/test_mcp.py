@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -214,6 +215,50 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
             await supervisor.run_terminal_runtime("selected-launcher", ["--headless"])
         self.assertEqual(received, [{"docs": approved}, {}])
 
+    async def test_deferred_provider_inventory_never_contains_mcp_bindings(self):
+        approved = profile()
+        await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(approved, TOKEN))
+        captured = CredentialStore({"LOKI_API_KEY": "provider-fixture", "LOKI_API_BASE": URL,
+                                    "LOKI_PROVIDER": "openai_chat", "LOKI_CREDENTIAL_REF": approved.credential.encode()})
+        with mock.patch.object(self.storage, "load_anthropic_subscription", return_value=mock.Mock(state="refreshing")), \
+                mock.patch.object(self.storage, "wait_for_anthropic_refresh", new=mock.AsyncMock(return_value=None)):
+            root = credential_supervisors.CredentialSupervisor(captured, self.storage)
+            root.broker.install_mcp_http(approved)
+            self.assertTrue(root.startup_pending)
+            delegation = await root.delegate(profiles=[approved])
+        self.addAsyncCleanup(delegation.close)
+        self.assertEqual(root.inventory.credential_refs(), {authentications.CredentialRef.environment("LOKI_API_KEY")})
+        descriptor, delegation.credential_child = delegation.credential_child, None
+        authority = await credential_capabilities.CredentialClient.from_fd(descriptor)
+        self.addAsyncCleanup(authority.close)
+        self.assertEqual(authority.mcp_profiles, {approved.server_id: approved})
+        self.assertEqual((await authority.lease(approved.credential, URL)).value, TOKEN)
+
+    async def test_removed_uncredentialed_approvals_cannot_initiate_connections(self):
+        remote = profile(auth="none")
+        local = mcp_profiles.McpStdioProfile("local", "f" * 32, [sys.executable], os.getcwd(), frozenset(["check"]))
+        for approved in [remote, local]:
+            await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(approved, None))
+        root = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
+        delegation = await root.delegate(profiles=self.storage.load_mcp_profiles())
+        self.addAsyncCleanup(delegation.close)
+        descriptor, delegation.credential_child = delegation.credential_child, None
+        authority = await credential_capabilities.CredentialClient.from_fd(descriptor)
+        self.addAsyncCleanup(authority.close)
+        launch = mock.AsyncMock()
+        owner = mcp_tools.McpConnections(authority.mcp_profiles, authority, lambda: True, create_exec=launch)
+        peer = WirePeer()
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            await owner.connect(remote.server_id, lambda: False)
+            owner.disconnect(remote.server_id)
+            attempts = len(peer.dials)
+            for approved in [remote, local]:
+                self.assertTrue(await self.storage.remove_mcp_profile(approved.server_id))
+                with self.assertRaisesRegex(mcp_clients.McpError, "approval was removed"):
+                    await owner.connect(approved.server_id, lambda: False)
+            self.assertEqual(len(peer.dials), attempts)
+        launch.assert_not_awaited()
+
     async def test_auth_commands_require_consent_and_keep_value_private(self):
         arguments = ["mcp", "add", "docs", "--url", URL, "--auth", "header", "--header-name", "X-Api-Key", "--tool", "search"]
         output = io.StringIO()
@@ -277,14 +322,15 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
 
         def handle(message):
             if message["method"] == "initialize":
-                return response(rpc_response(message, {"protocolVersion": june, "capabilities": {"tools": {}}}),
-                                headers={"Mcp-Session-Id": SESSION_ID})
+                return response(rpc_response(message, {
+                    "protocolVersion": june, "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"},
+                }), headers={"Mcp-Session-Id": SESSION_ID})
             if message["method"] == "tools/list":
                 return response(rpc_response(message, {"tools": [tool]}))
             return WirePeer.standard(message)
 
         peer = WirePeer(handle)
-        owner = mcp_tools.McpConnections({"docs": approved}, None, lambda: True)
+        owner = mcp_tools.McpConnections({"docs": approved}, mock.AsyncMock(), lambda: True)
         with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
             await owner.connect("docs", lambda: False)
             entry = next(iter(owner.tool_entries().values()))
@@ -375,15 +421,43 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
         for reject_method, reject in [
                 ["tools/list", unsupported],
                 ["notifications/initialized", lambda _message: response(b"body", status=202)],
+                ["notifications/initialized", lambda _message: b"HTTP/1.1 202 OK\r\n\r\nbody"],
                 ["notifications/initialized", lambda _message: b"HTTP/1.1 202 OK\r\n"]]:
             peer = WirePeer(lambda message: reject(message) if message.get("method") == reject_method else WirePeer.standard(message))
-            connections = mcp_tools.McpConnections({"docs": profile(auth="none")}, None, lambda: True)
+            connections = mcp_tools.McpConnections({"docs": profile(auth="none")}, mock.AsyncMock(), lambda: True)
             with self.subTest(method=reject_method), mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
                 with self.assertRaises(mcp_clients.McpError):
                     await connections.connect("docs", lambda: False)
                 self.assertEqual(connections.tool_entries(), {})
                 self.assertEqual(peer.methods()[-1], reject_method)
                 self.assertEqual(peer.closed, len(peer.dials))
+
+    async def test_malformed_initialized_results_do_not_publish_or_succeed(self):
+        def missing_info(message):
+            self.assertEqual(message.get("method"), "initialize")
+            return response(rpc_response(message, {"protocolVersion": mcp_clients.PROTOCOL_VERSION, "capabilities": {"tools": {}}}))
+
+        peer = WirePeer(missing_info)
+        owner = mcp_tools.McpConnections({"docs": profile(auth="none")}, mock.AsyncMock(), lambda: True)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            with self.assertRaisesRegex(mcp_clients.McpError, "implementation information"):
+                await owner.connect("docs", lambda: False)
+        self.assertFalse(owner.tool_entries())
+        self.assertEqual(peer.methods(), ["initialize"])
+
+        def missing_content(message):
+            if message.get("method") == "tools/call":
+                return response(rpc_response(message, {"isError": False}))
+            return WirePeer.standard(message)
+
+        peer = WirePeer(missing_content)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            await owner.connect("docs", lambda: False)
+            entry = next(iter(owner.tool_entries().values()))
+            result = await entry["async_handler"]({"query": "fixture"}, extra_context={})
+        self.assertFalse(result["ok"])
+        self.assertIn("invalid tool result", result["content"])
+        self.assertEqual(peer.methods().count("tools/call"), 1)
 
     async def test_cancelled_completed_dial_still_closes_writer(self):
         cancel = asyncio.Event()
@@ -398,6 +472,22 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(http_client.asyncio, "open_connection", new=connect):
             with self.assertRaises(mcp_clients.McpCancelled):
                 await client.discover(cancel.is_set)
+        self.assertEqual(len(peer.dials), 1)
+        self.assertEqual(peer.requests, [])
+        self.assertEqual(peer.closed, 1)
+
+    async def test_buffered_cancelled_completed_dial_still_closes_writer(self):
+        cancel = asyncio.Event()
+        peer = WirePeer()
+
+        async def connect(host, port, **kwargs):
+            opened = await peer.connect(host, port, **kwargs)
+            cancel.set()
+            return opened
+
+        with mock.patch.object(http_client.asyncio, "open_connection", new=connect):
+            with self.assertRaises(http_client.HttpRequestCancelled):
+                await http_client.async_http_request("POST", URL, body=b"{}", cancel_check=cancel.is_set)
         self.assertEqual(len(peer.dials), 1)
         self.assertEqual(peer.requests, [])
         self.assertEqual(peer.closed, 1)
@@ -479,7 +569,7 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
             return None
 
         peer = WirePeer(handle)
-        connections = mcp_tools.McpConnections({"docs": profile(auth="none")}, None, lambda: True)
+        connections = mcp_tools.McpConnections({"docs": profile(auth="none")}, mock.AsyncMock(), lambda: True)
         with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
             with self.assertRaises(mcp_clients.McpCancelled):
                 await connections.connect("docs", cancel.is_set)

@@ -2,8 +2,8 @@
 
 Jobs can't own this exchange: their stdin is closed, and their output files
 are not an RPC channel. Use the same restricted launcher but own three pipes
-and a process family here. The configured child receives no owner channel,
-credential capability, or ambient environment.
+and the native stop handle here (POSIX process group or Windows Job Object).
+The child receives no owner channel, credential capability or ambient environment.
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ import os
 import subprocess
 import sys
 
-from . import host_process, http_client, mcp_messages
-from .lifetimes import finish_cleanup
+from . import host_process, mcp_messages
+from .lifetimes import OperationCancelled, finish_cleanup, wait_with_cancel
 from .mcp_messages import McpCancelled, McpError
 
 
@@ -68,16 +68,14 @@ class McpStdioClient:
     async def _retire(self):
         process = self._process
         try:
+            # Signal the actual native owner even after the leader exited.
+            # POSIX groups do not include detached descendants. Don't flush
+            # stdin before retiring the pipes: a surviving reader need not
+            # drain it, and a graceful close would prevent a later abort.
             try:
-                process.stdin.close()
-            finally:
-                # A dead leader can leave descendants holding pipes. Deliver
-                # the force stop to the *owned family* before joining the
-                # leader and pipes. POSIX cannot waitpid unreapable orphans.
-                try:
-                    host_process.signal_group(process, self._pgid, host_process.FORCE)
-                except ProcessLookupError:
-                    pass
+                host_process.signal_group(process, self._pgid, host_process.FORCE)
+            except ProcessLookupError:
+                pass
         finally:
             try:
                 for task in self._observers:
@@ -94,8 +92,8 @@ class McpStdioClient:
 
     async def _wait(self, operation, cancel_check):
         try:
-            return await http_client._wait_with_cancel(operation, None, cancel_check)
-        except http_client.HttpRequestCancelled:
+            return await wait_with_cancel(operation, None, cancel_check)
+        except OperationCancelled:
             self.close()
             raise McpCancelled("MCP stdio operation cancelled; reconnect before using this server again") from None
         except asyncio.CancelledError:

@@ -785,6 +785,10 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
         print()
 
 
+def _report_mcp_scopes(server_id, scopes):
+    _print_text_line(f"MCP scopes required for {server_id}: ", ", ".join(repr(scope) for scope in sorted(scopes)), file=sys.stderr)
+
+
 async def _run_mcp_command(command_text, reader):
     # Connect/disconnect are foreground actions, not monitor commands: a
     # catalog change must not interleave with a turn using its handlers.
@@ -2180,7 +2184,9 @@ async def _run_credential_runtime(
             create_exec = (_core._tool_process_creator()
                            if any(isinstance(profile, mcp_profiles.McpStdioProfile) for profile in profiles.values()) else None)
             session.mcp_connections = mcp_tools.McpConnections(
-                profiles, runtime.credential_client, lambda: session.active, create_exec=create_exec)
+                profiles, runtime.credential_client, lambda: session.active,
+                create_exec=create_exec, report_scopes=_report_mcp_scopes,
+            )
         completed, result = await runtime.run(_run_frontend(args))
         return result if completed else 1
     finally:

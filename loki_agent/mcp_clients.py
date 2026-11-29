@@ -1,49 +1,97 @@
-"""One approved, initialized Streamable HTTP connection.
+"""One approved Streamable HTTP connection, borrowed by a foreground turn.
 
-Model request/recovery code can replay inference; it cannot own remote tool
-operations. The foreground conversation owns this client and the cancel check
-for each operation. HTTP streams never outlive that operation. Close revokes
-local admission without dialing, leasing, or waiting for the remote peer.
+HTTP streams belong to one operation. No redirects, automatic tool replay, or
+shutdown request can borrow its authority. The runtime owns literal reflection
+protection across this binding's connections and access-token generations.
 """
 
 from __future__ import annotations
 
 import contextlib
 
-from . import authentications, http_client, mcp_authorizations, mcp_headers, mcp_messages, mcp_profiles, sse
+from . import authentications, http_challenges, http_client, mcp_headers, mcp_messages, mcp_profiles, sse
+from .lifetimes import OperationCancelled, wait_with_cancel
 from .mcp_messages import McpCancelled, McpError
 
 
 PROTOCOL_VERSION = mcp_messages.LEGACY_VERSION
 MAX_MESSAGE_BYTES = 1024 * 1024
 _MAX_SESSION_ID = 512
-_SESSION_HEADER = "MCP-Session-Id"
+_MAX_PROTECTED_VALUES = 64
 
 
 class _OAuthAccessRejected(Exception):
-    """Leave the rejected HTTP exchange before asking the broker to refresh."""
+    """Retire the rejected exchange before asking the broker to refresh."""
+
+    def __init__(self, lease: authentications.CredentialLease):
+        self.lease = lease
 
 
 class _LegacyDiscoveryRequired(McpError):
     """Only a completed, non-auth rejection of the modern discovery probe."""
 
 
-def _insufficient_scope(response):
+class McpScopeRequired(McpError):
+    def __init__(self, server: str, scopes: frozenset[str]):
+        # Only the terminal consumes the scopes. The ordinary diagnostic goes
+        # through tool history, so it deliberately does not name them.
+        self.scopes = scopes
+        super().__init__(f"MCP needs additional scopes. Run auth mcp login {server} --scope SCOPE and restart Loki.")
+
+
+class McpResponseSecrets:
+    """Reject literal reflections of values observed on this runtime binding.
+
+    A peer can encode data it received; this is not a defense against a peer
+    doing so, nor does it claim knowledge of previous runtimes. Don't evict a
+    value while still publishing replies from this runtime. Refuse a new one
+    instead if the bound is exhausted, and never serialize the set.
+    """
+
+    def __init__(self):
+        self._access_tokens: set[str] = set()
+        self._session_ids: set[str] = set()
+
+    def _remember(self, values, value):
+        if value not in values and len(self._access_tokens) + len(self._session_ids) == _MAX_PROTECTED_VALUES:
+            raise McpError("MCP authentication history is full; restart Loki before using this server")
+        values.add(value)
+
+    def remember_access_token(self, value: str) -> None:
+        self._remember(self._access_tokens, value)
+
+    def remember_session_id(self, value: str) -> None:
+        # Receiving an old routing ID as a new routing ID is not publication
+        # to the model, but a credential must not become routing state.
+        if any(secret in value for secret in self._access_tokens):
+            raise McpError("MCP server returned protected authentication data")
+        self._remember(self._session_ids, value)
+
+    def check(self, value) -> None:
+        if not self._access_tokens and not self._session_ids:
+            return
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                if any(secret in item for values in [self._access_tokens, self._session_ids] for secret in values):
+                    raise McpError("MCP server returned protected authentication data")
+            elif isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+
+
+def discovery_protocols(selection: str) -> list[str]:
+    return [mcp_messages.STATELESS_VERSION, PROTOCOL_VERSION] if selection == "auto" else [selection]
+
+
+def check_framing(response):
     try:
-        challenge = mcp_authorizations.bearer_challenge(response.header("www-authenticate"))
-    except mcp_authorizations.OAuthLoginError:
-        return False
-    return challenge.get("error") == "insufficient_scope"
-
-
-def _check_framing(response):
-    length = response.header("content-length")
-    transfer = response.header("transfer-encoding").lower()
-    encoding = response.header("content-encoding").lower()
-    if (transfer not in ["", "chunked"] or (length and transfer)
-            or (length and not (length.isascii() and length.isdecimal()))
-            or encoding not in ["", "identity"]):
-        raise McpError("MCP server returned unsupported HTTP framing")
+        http_client.require_plain_response(response.status, response.headers)
+    except OSError:
+        raise McpError("MCP server returned unsupported HTTP framing") from None
 
 
 async def _read_body(response):
@@ -55,12 +103,11 @@ async def _read_body(response):
     return bytes(body)
 
 
-async def _legacy_fallback(response):
-    # Do not downgrade for an authentication challenge, a partial response,
-    # or a recognized modern JSON-RPC error. There is no legacy SSE probe.
-    if response.header("www-authenticate"):
+async def rejects_stateless_discovery(response):
+    # Callers have already validated the framing. Never downgrade for an
+    # authentication challenge, a partial body, or a modern protocol error.
+    if response.status != 400 or response.header("www-authenticate"):
         return False
-    _check_framing(response)
     body = (await _read_body(response)).strip()
     if not body:
         return True
@@ -91,7 +138,7 @@ async def _messages(response):
         raise McpError("MCP server did not return JSON or an event stream")
     decoder = sse.SseDecoder(max_event_bytes=MAX_MESSAGE_BYTES)
     async for chunk in response.body:
-        for event in decoder.feed(chunk):
+        for event in decoder.iter_feed(chunk):
             if event.event == "message" and event.data:
                 yield mcp_messages.decode(event.data)
     for event in decoder.finish(dispatch_partial=False):
@@ -99,40 +146,19 @@ async def _messages(response):
             yield mcp_messages.decode(event.data)
 
 
-def _reject_auth_echo(value, protected):
-    # An MCP peer knows what it received. Block literal reflections before
-    # discovery, arguments derived from cursors, or results cross the tool/log
-    # boundary. This isn't protection against a peer encoding that data.
-    if not protected:
-        return
-    pending = [value]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, str):
-            if any(secret in item for secret in protected):
-                raise McpError("MCP server returned protected authentication data")
-        elif isinstance(item, dict):
-            pending.extend(item.keys())
-            pending.extend(item.values())
-        elif isinstance(item, list):
-            pending.extend(item)
-
-
 class McpHttpClient:
-    def __init__(self, profile: mcp_profiles.McpProfile, authority):
+    def __init__(self, profile: mcp_profiles.McpProfile, authority, *, secrets: McpResponseSecrets | None = None):
         self.profile = profile
         self._authority = authority
         self._auth_spec = profile.auth_spec()
-        self._protocol = profile.protocol if profile.protocol in mcp_messages.INITIALIZED_HTTP_VERSIONS else mcp_messages.STATELESS_VERSION
+        self._secrets = secrets if secrets is not None else McpResponseSecrets()
+        self._protocol = discovery_protocols(profile.protocol)[0]
         self._next_id = 0
         self._initialized = False
-        self._session_id = None
+        self._session_id: str | None = None
         self.closed = False
 
     def close(self):
-        # A DELETE or CancelledNotification is another authenticated HTTP
-        # operation. Don't obtain fresh authority or delay local abandonment
-        # to send one. A disconnected peer may still have executed a call.
         self.closed = True
         self._session_id = None
 
@@ -140,130 +166,137 @@ class McpHttpClient:
     def uses_parameter_headers(self):
         return self._protocol == mcp_messages.STATELESS_VERSION
 
-    async def _call(self, method, params, cancel_check, *, parameters=None):
+    def _request_id(self):
         self._next_id += 1
+        return self._next_id
+
+    async def _call(self, method, params, cancel_check, *, parameters=None):
         if self.uses_parameter_headers:
             params = mcp_messages.stateless_params(params)
         return await self._post({
-            "jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params,
+            "jsonrpc": "2.0", "id": self._request_id(), "method": method, "params": params,
         }, cancel_check, parameters=parameters)
 
     async def _post(self, message, cancel_check, *, parameters=None):
         cancel = lambda: self.closed or cancel_check()
         if cancel():
             raise McpCancelled("MCP operation cancelled")
-        headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-        stateless = self.uses_parameter_headers
-        if stateless:
-            headers.update(mcp_headers.request_headers(message, parameters))
-        else:
-            if self._initialized:
-                headers["MCP-Protocol-Version"] = self._protocol
-            if self._session_id is not None:
-                headers[_SESSION_HEADER] = self._session_id
+        headers = mcp_headers.request_headers(
+            self._protocol, message, parameters=parameters, initialized=self._initialized, session_id=self._session_id,
+        )
         body = mcp_messages.encode(message)
         try:
-            acquire = authentications.authorized_request_headers(self._authority, self._auth_spec, self.profile.url, headers)
-            if self.profile.auth_mode == "oauth":
-                # An expired access token can require an issuer request. Stop
-                # waiting on cancellation; the root owns any refresh already
-                # begun and will settle its durable attempt independently.
-                headers, lease = await http_client._wait_with_cancel(acquire, None, cancel)
-            else:
-                headers, lease = await acquire
-        except http_client.HttpRequestCancelled:
+            headers, lease = await wait_with_cancel(authentications.authorized_request_headers(
+                self._authority, self._auth_spec, self.profile.url, headers,
+            ), None, cancel)
+        except OperationCancelled:
             raise McpCancelled("MCP operation cancelled") from None
         except authentications.CredentialError:
             self.close()
             if self.profile.auth_mode == "oauth":
                 raise McpError(self._sign_in_needed()) from None
             raise McpError("MCP credentials are unavailable; check the server approval") from None
-        if cancel():
-            raise McpCancelled("MCP operation cancelled")
-        protected = {value for value in [self._session_id, lease.value if lease is not None else None] if value}
-        wants_reply = "method" in message and "id" in message
-        initialize = message.get("method") == "initialize"
-        probe = stateless and self.profile.protocol == "auto" and message.get("method") == "server/discover"
+        if lease is not None:
+            self._secrets.remember_access_token(lease.value)
         try:
-            # No redirects, retries, method substitution, or alternate URL.
             async with http_client.async_http_stream(
                     "POST", self.profile.url, headers_in=headers, body=body,
                     max_bytes=MAX_MESSAGE_BYTES, cancel_check=cancel) as response:
-                if self.profile.auth_mode == "oauth":
-                    if response.status == 401:
-                        if lease.refreshable:
-                            raise _OAuthAccessRejected()
-                        self.close()
-                        raise McpError(self._sign_in_needed())
-                    if response.status == 403 and _insufficient_scope(response):
-                        # Keep the connection for operations that do have
-                        # permission. Scopes are changed only by the owner.
-                        raise McpError(f"MCP needs additional scopes. Run auth mcp login {self.profile.server_id} --scope SCOPE and restart Loki.")
-                if response.status in [401, 403]:
-                    self.close()
-                    raise McpError("MCP server rejected access")
-                if response.status == 404 and self._session_id is not None:
-                    self.close()
-                    raise McpError("MCP session has ended; reconnect before making another call")
-                if probe and response.status == 400 and await _legacy_fallback(response):
-                    raise _LegacyDiscoveryRequired("MCP server rejected stateless discovery")
-                if not wants_reply and response.status == 202:
-                    _check_framing(response)
+                check_framing(response)
+                await self._check_status(response, message, lease)
+                if "method" not in message or "id" not in message:
+                    # A 202 for a notification or reverse reply has no body,
+                    # including when framing is by connection close.
                     if response.header("content-length").strip("0"):
                         raise McpError("MCP notification acknowledgement was not empty")
-                    if response.header("transfer-encoding"):
-                        async for chunk in response.body:
-                            if chunk:
-                                raise McpError("MCP notification acknowledgement was not empty")
+                    async for chunk in response.body:
+                        if chunk:
+                            raise McpError("MCP notification acknowledgement was not empty")
                     return None
-                if response.status != 200 or not wants_reply:
-                    raise McpError(f"MCP server returned HTTP {response.status}")
-                _check_framing(response)
-                session_id = response.headers.get(_SESSION_HEADER.lower()) if initialize else None
-                if session_id is not None and (
-                        not 1 <= len(session_id) <= _MAX_SESSION_ID
-                        or any(ord(ch) < 33 or ord(ch) > 126 for ch in session_id)):
-                    raise McpError("MCP server returned an invalid session ID")
-                _reject_auth_echo(session_id, protected)
-                count = 0
-                async with contextlib.aclosing(_messages(response)) as messages:
-                    async for incoming in messages:
-                        count += 1
-                        if count > mcp_messages.MAX_MESSAGES:
-                            raise McpError("MCP response contains too many messages")
-                        if cancel():
-                            raise McpCancelled("MCP operation cancelled")
-                        if "method" in incoming:
-                            reply = mcp_messages.reverse_reply(incoming, initialized=self._initialized, stateless=stateless)
-                            if reply is not None:
-                                _reject_auth_echo(reply["id"], protected)
-                                await self._post(reply, cancel)
-                            continue
-                        result = mcp_messages.reply_result(incoming, message["id"])
-                        if stateless:
-                            if result.get("resultType") == "input_required":
-                                raise McpError("MCP server requires unsupported client input; the request was not repeated")
-                            if result.get("resultType") != "complete":
-                                raise McpError("MCP server returned an invalid stateless result type")
-                        if initialize:
-                            # A legacy session ID is private routing state, not
-                            # a credential or anything a stateless peer can set.
-                            mcp_messages.verify_initialization(result, self._protocol)
-                            self._session_id = session_id
-                            self._initialized = True
-                        else:
-                            _reject_auth_echo(result, protected)
-                        return result
-        except _OAuthAccessRejected:
-            await self._refresh_rejected_access(lease, cancel)
+                return await self._read_reply(response, message, cancel)
+        except _OAuthAccessRejected as rejection:
+            await self._refresh_rejected_access(rejection.lease, cancel)
         except McpError:
             raise
-        except http_client.HttpRequestCancelled:
+        except OperationCancelled:
             raise McpCancelled("MCP operation cancelled; an issued tool may have run") from None
         except Exception:
             # HTTP, TLS and decoding exceptions can include remote data or
-            # request bytes. Neither the general tool wrapper nor UI sees them.
+            # request bytes. Neither the generic tool wrapper nor UI sees them.
             raise McpError("No complete MCP response; an issued tool may have run") from None
+
+    async def _check_status(self, response, message, lease):
+        status = response.status
+        if self.profile.auth_mode == "oauth":
+            if status == 401:
+                if lease is not None and lease.refreshable:
+                    raise _OAuthAccessRejected(lease)
+                self.close()
+                raise McpError(self._sign_in_needed())
+            if status == 403:
+                self._check_scope(response)
+        if status in [401, 403]:
+            self.close()
+            raise McpError("MCP server rejected access")
+        if status == 404 and self._session_id is not None:
+            self.close()
+            raise McpError("MCP session has ended; reconnect before making another call")
+        if (self.profile.protocol == "auto" and message.get("method") == "server/discover"
+                and await rejects_stateless_discovery(response)):
+            raise _LegacyDiscoveryRequired("MCP server rejected stateless discovery")
+        expected = 200 if "method" in message and "id" in message else 202
+        if status != expected:
+            raise McpError(f"MCP server returned HTTP {status}")
+
+    def _check_scope(self, response):
+        try:
+            challenge = http_challenges.bearer_challenge(response.header("www-authenticate"))
+            if challenge.get("error") != "insufficient_scope":
+                return
+            raw = challenge.get("scope")
+            scopes = mcp_profiles.oauth_scopes(raw.split(" ")) if raw is not None else frozenset()
+        except ValueError:
+            return
+        self._secrets.check(challenge)
+        raise McpScopeRequired(self.profile.server_id, scopes)
+
+    async def _read_reply(self, response, request, cancel):
+        initialize = request["method"] == "initialize"
+        session_id = response.headers.get(mcp_headers.SESSION_ID.lower()) if initialize else None
+        if session_id is not None:
+            if not 1 <= len(session_id) <= _MAX_SESSION_ID or any(ord(ch) < 33 or ord(ch) > 126 for ch in session_id):
+                raise McpError("MCP server returned an invalid session ID")
+        count = 0
+        async with contextlib.aclosing(_messages(response)) as messages:
+            async for incoming in messages:
+                count += 1
+                if count > mcp_messages.MAX_MESSAGES:
+                    raise McpError("MCP response contains too many messages")
+                if cancel():
+                    raise McpCancelled("MCP operation cancelled")
+                if "method" in incoming:
+                    reply = mcp_messages.reverse_reply(
+                        incoming, initialized=self._initialized, stateless=self.uses_parameter_headers,
+                    )
+                    if reply is not None:
+                        self._secrets.check(reply["id"])
+                        await self._post(reply, cancel)
+                    continue
+                result = mcp_messages.reply_result(incoming, request["id"])
+                if self.uses_parameter_headers:
+                    if result.get("resultType") == "input_required":
+                        raise McpError("MCP server requires unsupported client input; the request was not repeated")
+                    if result.get("resultType") != "complete":
+                        raise McpError("MCP server returned an invalid stateless result type")
+                if initialize:
+                    mcp_messages.verify_initialization(result, self._protocol)
+                    if session_id is not None:
+                        self._secrets.remember_session_id(session_id)
+                    self._session_id = session_id
+                    self._initialized = True
+                else:
+                    self._secrets.check(result)
+                return result
         raise McpError("No complete MCP reply; an issued tool may have run")
 
     def _sign_in_needed(self):
@@ -271,39 +304,33 @@ class McpHttpClient:
 
     async def _refresh_rejected_access(self, lease, cancel):
         try:
-            if cancel():
-                raise http_client.HttpRequestCancelled()
-            await http_client._wait_with_cancel(self._authority.lease(
+            await wait_with_cancel(self._authority.lease(
                 lease.credential, destination=self.profile.url, rejected_generation=lease.generation,
             ), None, cancel)
-        except http_client.HttpRequestCancelled:
+        except OperationCancelled:
             raise McpCancelled("MCP request was rejected and was not repeated") from None
         except authentications.CredentialError:
             self.close()
             raise McpError(self._sign_in_needed()) from None
-        # A rejected request is still an operation boundary. The caller must
-        # choose a later request, whether initialize or tools/call; never send
-        # the original RPC a second time after refreshing credentials.
         raise McpError("MCP rejected access. Authorization was refreshed for the next request; this request was not repeated.")
 
     async def discover(self, cancel_check):
-        if self.uses_parameter_headers:
+        for protocol in discovery_protocols(self.profile.protocol):
+            self._protocol = protocol
             try:
-                result = await self._call("server/discover", {}, cancel_check)
+                result = await self._post(mcp_messages.discovery_request(protocol, self._request_id()), cancel_check)
             except _LegacyDiscoveryRequired:
-                # Negotiation happens only at discovery. Never reinterpret or
-                # retry a tool call under a different wire contract.
-                self._protocol = PROTOCOL_VERSION
-            else:
+                continue
+            if self.uses_parameter_headers:
                 versions = result.get("supportedVersions")
-                if not isinstance(versions, list) or mcp_messages.STATELESS_VERSION not in versions:
+                if not isinstance(versions, list) or protocol not in versions:
                     raise McpError("MCP server does not advertise the stateless protocol version")
                 mcp_messages.require_tools(result)
                 self._initialized = True
-        if not self.uses_parameter_headers:
-            await self._call("initialize", mcp_messages.initialization_params(self._protocol), cancel_check)
-            await self._post(mcp_messages.initialized_notification(), cancel_check)
-        return await mcp_messages.discover_tools(self.profile.tools, self._call, cancel_check)
+            else:
+                await self._post(mcp_messages.initialized_notification(), cancel_check)
+            return await mcp_messages.discover_tools(self.profile.tools, self._call, cancel_check)
+        raise McpError("MCP server did not select a supported protocol")
 
     async def call_tool(self, name, arguments, cancel_check, *, parameters=None):
         if not self._initialized or name not in self.profile.tools:

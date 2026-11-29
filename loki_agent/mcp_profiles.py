@@ -14,9 +14,9 @@ import math
 import re
 import sys
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 
-from .authentications import AuthSpec, CredentialRef, _visible_ascii, authorization_origin
+from .authentications import AuthSpec, CredentialRef, CredentialUnavailable, _visible_ascii, authorization_origin
 from .mcp_messages import INITIALIZED_HTTP_VERSIONS, LEGACY_VERSION, STATELESS_VERSION
 
 
@@ -150,33 +150,41 @@ class McpStdioProfile:
 
     server_id: str
     binding_id: str
-    argv: list[str]
+    command: InitVar[list[str]]
     cwd: str
     tools: frozenset[str]
+    _argv: list[str] = field(init=False, repr=False)
 
     credential = None
 
-    def __post_init__(self):
+    def __post_init__(self, command):
         _validate_approval(self.server_id, self.binding_id, self.tools)
-        if not isinstance(self.argv, list) or not 1 <= len(self.argv) <= 32:
+        if not isinstance(command, list) or not 1 <= len(command) <= 32:
             raise ValueError("approve a local MCP command with an explicit argument list")
+        argv = list(command)
         if not all(isinstance(value, str) and len(value) <= 4096 and all(char.isprintable() for char in value)
-                   for value in [*self.argv, self.cwd]):
+                   for value in [*argv, self.cwd]):
             raise ValueError("invalid MCP command arguments or working directory")
         # Reject search names and drive-relative input, without interpreting or
         # rewriting the path. The OS receives the exact approved lookup keys;
         # their spelling doesn't attest to the identity of a file.
-        for value in [self.argv[0], self.cwd]:
+        for value in [argv[0], self.cwd]:
             qualified = re.match(r"[A-Za-z]:[\\/]", value) if sys.platform == "win32" else value.startswith("/")
             if not qualified:
                 raise ValueError("local MCP needs fully qualified executable and working directory names")
-        if len(json.dumps({"argv": self.argv, "cwd": self.cwd}, ensure_ascii=False).encode("utf-8")) > 4096:
+        if len(json.dumps({"argv": argv, "cwd": self.cwd}, ensure_ascii=False).encode("utf-8")) > 4096:
             raise ValueError("local MCP command and directory are too large")
-        object.__setattr__(self, "argv", list(self.argv))
+        object.__setattr__(self, "_argv", argv)
+
+    @property
+    def argv(self) -> list[str]:
+        # A launcher or metadata consumer gets its own ordered list, never a
+        # writable reference to the snapshot that was approved and compared.
+        return self._argv.copy()
 
     def to_metadata(self):
         return {"transport": "stdio", "server_id": self.server_id, "binding_id": self.binding_id,
-                "argv": list(self.argv), "cwd": self.cwd, "tools": sorted(self.tools)}
+                "argv": self.argv, "cwd": self.cwd, "tools": sorted(self.tools)}
 
 
 McpServerProfile = McpProfile | McpStdioProfile
@@ -255,14 +263,26 @@ class McpOAuthGrant:
     state: str
     token_endpoint: str
     tokens: McpOAuthTokens | None
+    # Only a durable in-flight marker refers to a live, bounded lock slot.
+    refresh_slot: int | None = None
 
     def __post_init__(self):
         if (not isinstance(self.grant_id, str) or not _BINDING_ID.fullmatch(self.grant_id)
                 or type(self.generation) is not int or self.generation < 1
                 or self.state not in ["active", "refreshing", "reauth-required"]
-                or (not isinstance(self.tokens, McpOAuthTokens) if self.state == "active" else self.tokens is not None)):
+                or (not isinstance(self.tokens, McpOAuthTokens) if self.state == "active" else self.tokens is not None)
+                or (self.refresh_slot is not None and (
+                    self.state != "refreshing" or type(self.refresh_slot) is not int
+                    or not 0 <= self.refresh_slot < MAX_PROFILES))):
             raise ValueError("invalid MCP OAuth grant")
         validate_https_url(self.token_endpoint)
+
+    def active_tokens(self) -> McpOAuthTokens:
+        # Markers and retired grants have no leaseable bytes by construction.
+        tokens = self.tokens
+        if tokens is None:
+            raise CredentialUnavailable("MCP sign-in is not active")
+        return tokens
 
 
 @dataclass(frozen=True)

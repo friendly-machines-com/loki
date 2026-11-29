@@ -43,6 +43,16 @@ def initialized_notification():
     return {"jsonrpc": "2.0", "method": "notifications/initialized"}
 
 
+def discovery_request(protocol, request_id):
+    # Both the authenticated connection and the owner's unauthenticated OAuth
+    # probe must identify the same discovery request for a selected revision.
+    if protocol == STATELESS_VERSION:
+        method, params = "server/discover", stateless_params({})
+    else:
+        method, params = "initialize", initialization_params(protocol)
+    return {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+
+
 def stateless_params(params):
     return dict(params, _meta={
         "io.modelcontextprotocol/protocolVersion": STATELESS_VERSION,
@@ -60,6 +70,9 @@ def require_tools(result):
 def verify_initialization(result, protocol=LEGACY_VERSION):
     if result.get("protocolVersion") != protocol:
         raise McpError(f"MCP server does not support protocol {protocol}")
+    info = result.get("serverInfo")
+    if not isinstance(info, dict) or not all(isinstance(info.get(key), str) for key in ["name", "version"]):
+        raise McpError("MCP server returned invalid implementation information")
     require_tools(result)
 
 

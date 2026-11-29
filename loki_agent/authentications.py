@@ -25,7 +25,7 @@ from . import http_client
 from .credential_errors import CredentialStorageError
 
 if TYPE_CHECKING:
-    from .mcp_profiles import McpProfile
+    from .mcp_profiles import McpProfile, McpServerProfile
 
 
 MCP_HTTP_CREDENTIAL_KIND = "mcp-http"
@@ -727,10 +727,12 @@ class CredentialBroker:
     def __init__(self, storage=None):
         self._records: dict[
             CredentialRef,
-            StaticCredential
-            | OpenAIChatGPTCredential
-            | AnthropicSubscriptionCredential
-            | _McpCredential] = {}
+            StaticCredential | OpenAIChatGPTCredential | AnthropicSubscriptionCredential,
+        ] = {}
+        # available() is the provider inventory, also used before deferred
+        # startup completes and by relays. Only an explicit terminal profile
+        # delegation can reach the separate MCP registry.
+        self._mcp_records: dict[CredentialRef, _McpCredential] = {}
         self._storage = storage
         # Launch configuration belongs to this supervisor's lifetime. Only
         # storage-free authorities need in-memory user approvals; production
@@ -763,27 +765,47 @@ class CredentialBroker:
                 stored = None
             if stored is not None and stored.profile == profile and stored.grant is not None:
                 grant_id = stored.grant.grant_id
-        self._records[credential] = _McpCredential(profile, grant_id)
+        self._mcp_records[credential] = _McpCredential(profile, grant_id)
 
-    async def _lease_mcp(self, credential, destination, rejected_generation):
-        record = self._records.get(credential)
-        if not isinstance(record, _McpCredential) or destination != record.profile.url:
-            raise CredentialUnavailable("MCP credential is not approved for this endpoint")
-        profile = record.profile
-        if profile.auth_mode == "oauth":
-            if record.grant_id is None:
-                raise CredentialUnavailable("Sign in to the MCP server and restart Loki")
-            grant = await self._storage.mcp_oauth_for_lease(profile, record.grant_id, rejected_generation)
-            if grant.tokens.expires_at is not None and grant.tokens.expires_at <= time.time():
-                raise CredentialUnavailable("MCP access token has expired")
-            return CredentialLease(credential, grant.tokens.access_token, generation=grant.generation,
-                                   expires_at=grant.tokens.expires_at, refreshable=grant.tokens.refresh_token is not None)
+    def has_mcp_http(self, profile: McpServerProfile) -> bool:
+        credential = profile.credential
+        record = self._mcp_records.get(credential) if credential is not None else None
+        return record is not None and record.profile == profile
+
+    def _current_mcp_profile(self, profile: McpServerProfile):
+        if self._storage is None:
+            raise CredentialUnavailable("MCP server approval is unavailable")
         try:
             stored = self._storage.load_mcp_profile(profile.server_id)
         except CredentialStorageError:
             raise CredentialUnavailable("MCP server approval is unavailable") from None
         if stored is None or stored.profile != profile:
             raise CredentialUnavailable("MCP server approval was removed or changed")
+        return stored
+
+    def admit_mcp(self, profile: McpServerProfile) -> None:
+        # Runtime metadata names a binding; it doesn't authorize a new connect
+        # or launch after removal. No credential is needed for this check.
+        self._current_mcp_profile(profile)
+
+    async def _lease_mcp(self, credential, destination, rejected_generation):
+        record = self._mcp_records.get(credential)
+        if record is None or destination != record.profile.url:
+            raise CredentialUnavailable("MCP credential is not approved for this endpoint")
+        profile = record.profile
+        if profile.auth_mode == "oauth":
+            storage = self._storage
+            if storage is None or record.grant_id is None:
+                raise CredentialUnavailable("Sign in to the MCP server and restart Loki")
+            grant = await storage.mcp_oauth_for_lease(profile, record.grant_id, rejected_generation)
+            tokens = grant.active_tokens()
+            if tokens.expires_at is not None and tokens.expires_at <= time.time():
+                raise CredentialUnavailable("MCP access token has expired")
+            return CredentialLease(credential, tokens.access_token, generation=grant.generation,
+                                   expires_at=tokens.expires_at, refreshable=tokens.refresh_token is not None)
+        stored = self._current_mcp_profile(profile)
+        if stored.secret is None:
+            raise CredentialUnavailable("MCP server has no static credential")
         return CredentialLease(credential, stored.secret)
 
     def install_openai_subscription(

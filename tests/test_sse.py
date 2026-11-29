@@ -62,6 +62,13 @@ class SseDecoderTests(unittest.TestCase):
 
         self.assertEqual(events, [])
 
+    def test_streaming_consumer_can_apply_its_budget_before_rest_of_chunk(self):
+        decoder = sse.SseDecoder(max_event_bytes=12)
+        events = decoder.iter_feed(b"data: first\n\ndata: second line\n\n")
+        self.assertEqual(next(events), sse.SseEvent("message", "first"))
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            next(events)
+
     def test_event_size_limit_is_enforced(self):
         decoder = sse.SseDecoder(max_event_bytes=8)
 

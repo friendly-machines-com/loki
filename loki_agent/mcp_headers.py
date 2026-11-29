@@ -1,4 +1,4 @@
-"""Stateless HTTP header mirrors compiled from an admitted tool schema.
+"""MCP HTTP request headers, including mirrors compiled from approved schemas.
 
 These are routing data, not authorization. A schema can select a name only
 inside Mcp-Param- and a value only under its own argument path. Normal model
@@ -18,6 +18,7 @@ _SUFFIX = re.compile(r"[!#$%&'*+.^_`|~A-Za-z0-9-]{1,64}")
 _SAFE_INTEGER = 2**53 - 1
 _MAX_MIRROR_BYTES = 8192
 _MAX_TOTAL_BYTES = 32 * 1024
+SESSION_ID = "MCP-Session-Id"
 
 
 @dataclass(frozen=True)
@@ -68,8 +69,17 @@ def _render(value, kind):
     raise McpError("MCP argument cannot be represented in its routing header")
 
 
-def request_headers(message, parameters=None):
-    headers = {"MCP-Protocol-Version": STATELESS_VERSION, "Mcp-Method": message["method"]}
+def request_headers(protocol, message, *, parameters=None, initialized=False, session_id=None):
+    # Anonymous OAuth discovery and a credentialed connection send the same
+    # wire request. Only an initialized legacy connection adds routing state.
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    if protocol != STATELESS_VERSION:
+        if initialized:
+            headers["MCP-Protocol-Version"] = protocol
+        if session_id is not None:
+            headers[SESSION_ID] = session_id
+        return headers
+    headers.update({"MCP-Protocol-Version": protocol, "Mcp-Method": message["method"]})
     if message["method"] == "tools/call":
         params = message["params"]
         headers["Mcp-Name"] = _encode_value(params["name"])

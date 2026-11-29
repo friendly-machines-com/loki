@@ -4,15 +4,17 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import socket
 import tempfile
 import unittest
 import urllib.parse
+from dataclasses import replace
 from unittest import mock
 
-from test_mcp import WirePeer, profile, response
+from test_mcp import WirePeer, profile, response, rpc_response
 from loki_agent import authentication_commands, authentications, credential_capabilities, credential_storages
-from loki_agent import credential_supervisors, http_client, mcp_authorizations, mcp_clients, mcp_profiles, oauth_logins
+from loki_agent import credential_supervisors, http_challenges, http_client, mcp_authorizations, mcp_clients, mcp_profiles, mcp_tools, oauth_logins
 from loki_agent.credentials import CredentialStore
 
 
@@ -92,6 +94,32 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             "https://auth.example.invalid/.well-known/openid-configuration/tenant",
             "https://auth.example.invalid/tenant/.well-known/openid-configuration",
         ])
+
+    def test_challenge_quotes_and_schemes_are_parsed_before_decoding(self):
+        field = r'Digest realm="a, \"b\"", scope="elsewhere", Basic bG9raQ==, Bearer scope="docs.read", realm="", label="\"local\""'
+        self.assertEqual(http_challenges.bearer_challenge(field), {"scope": "docs.read", "realm": "", "label": '"local"'})
+        with self.assertRaises(http_challenges.ChallengeError):
+            http_challenges.bearer_challenge(r'Bearer realm="unfinished\"')
+
+    async def test_auto_login_probes_legacy_only_after_discovery_rejection(self):
+        for accepted_protocol in ["server/discover", "initialize"]:
+            def handle(message):
+                if message["method"] == accepted_protocol:
+                    return response(status=401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{PRM}"'})
+                return response(status=400)
+
+            peer = WirePeer(handle)
+            request = mock.AsyncMock(side_effect=[
+                json_response(PRM, {"resource": RESOURCE, "authorization_servers": [ISSUER]}),
+                json_response(ISSUER, metadata()),
+            ])
+            approved = replace(profile(auth="oauth"), protocol="auto")
+            with self.subTest(accepted_protocol=accepted_protocol), mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+                await mcp_authorizations.discover(approved, settings(), request=request)
+                expected = ["server/discover", "initialize"] if accepted_protocol == "initialize" else ["server/discover"]
+                self.assertEqual(peer.methods(), expected)
+                self.assertEqual(request.await_args_list[0].args[1], PRM)
+                self.assertTrue(all("authorization" not in item["headers"] for item in peer.requests))
 
     async def test_wrong_origin_or_ambiguous_challenge_is_never_fetched(self):
         for challenge in [
@@ -259,6 +287,127 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
 
+    async def test_provider_lease_does_not_wait_for_an_abandoned_mcp_refresh(self):
+        provider = authentications.CredentialRef.environment("LOKI_API_KEY")
+        root = credential_supervisors.CredentialSupervisor(CredentialStore({"LOKI_API_KEY": "fixture-provider"}), self.storage)
+        root.broker.allow_startup_destinations(provider, ["https://provider.example.invalid/v1"])
+        root.broker.install_mcp_http(self.approved)
+        delegation = await root.delegate(profiles=[self.approved])
+        self.addAsyncCleanup(delegation.close)
+        descriptor, delegation.credential_child = delegation.credential_child, None
+        client = await credential_capabilities.CredentialClient.from_fd(descriptor)
+        self.addAsyncCleanup(client.close)
+        started, retired = asyncio.Event(), asyncio.Event()
+
+        async def exchange(*_args):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                retired.set()
+
+        with mock.patch.object(mcp_authorizations, "refresh", new=exchange):
+            pending = asyncio.create_task(client.lease(self.approved.credential, RESOURCE, self.grant.generation))
+            reached = asyncio.create_task(started.wait())
+            try:
+                await asyncio.wait({pending, reached}, return_when=asyncio.FIRST_COMPLETED)
+                self.assertTrue(started.is_set())
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                with self.assertRaisesRegex(credential_capabilities.CapabilityError, "already pending"):
+                    await client.lease(self.approved.credential, RESOURCE)
+                provider_lease = await client.lease(provider, "https://provider.example.invalid/v1")
+                self.assertEqual(provider_lease.value, "fixture-provider")
+                self.assertFalse(retired.is_set(), "the provider must complete while the MCP issuer is still waiting")
+                await delegation.close()
+                self.assertTrue(retired.is_set())
+            finally:
+                await self._retire([pending, reached])
+
+    async def test_revoked_waiter_does_not_need_the_refresh_lock_to_be_released(self):
+        other = credential_storages.JsonCredentialStorage(self.temporary.name)
+        self.addCleanup(other.close)
+        started, waiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original = other._locked_file
+
+        @contextlib.asynccontextmanager
+        async def observe_lock(filename, **options):
+            waiting.set()
+            async with original(filename, **options) as result:
+                yield result
+
+        async def exchange(*_args):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # Keep the native lock held even while the owner is retiring.
+                await release.wait()
+
+        first = asyncio.create_task(self.storage.mcp_oauth_for_lease(
+            self.approved, self.grant.grant_id, self.grant.generation, refresh=exchange,
+        ))
+        second = None
+        try:
+            await started.wait()
+            with mock.patch.object(other, "_locked_file", new=observe_lock):
+                second = asyncio.create_task(other.mcp_oauth_for_lease(self.approved, self.grant.grant_id, self.grant.generation))
+                await waiting.wait()
+                self.assertFalse(second.done())
+                self.assertTrue(await self.storage.remove_mcp_login("docs"))
+                with self.assertRaises(authentications.CredentialUnavailable):
+                    await second
+                self.assertFalse(first.done())
+                release.set()
+                with self.assertRaises(authentications.CredentialUnavailable):
+                    await first
+        finally:
+            release.set()
+            await self._retire([first, second])
+
+    async def test_distinct_grants_can_own_refresh_slots_concurrently(self):
+        second_profile = replace(self.approved, server_id="other", binding_id="d" * 32)
+        await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(second_profile, None, settings()))
+        second_grant = await self.storage.store_mcp_login(self.storage.load_mcp_profile("other"), TOKEN_URL, tokens())
+        entered = asyncio.Queue()
+        release = asyncio.Event()
+
+        async def exchange(approved, *_args):
+            await entered.put(approved.server_id)
+            await release.wait()
+            return tokens("fresh-" + approved.server_id)
+
+        tasks = [asyncio.create_task(self.storage.mcp_oauth_for_lease(
+            self.approved, self.grant.grant_id, self.grant.generation, refresh=exchange,
+        ))]
+        try:
+            self.assertEqual(await entered.get(), "docs")
+            tasks.append(asyncio.create_task(self.storage.mcp_oauth_for_lease(
+                second_profile, second_grant.grant_id, second_grant.generation, refresh=exchange,
+            )))
+            self.assertEqual(await entered.get(), "other")
+            first = self.storage.load_mcp_profile("docs").grant
+            second = self.storage.load_mcp_profile("other").grant
+            self.assertEqual([first.state, second.state], ["refreshing", "refreshing"])
+            self.assertNotEqual(first.refresh_slot, second.refresh_slot)
+            release.set()
+            finished = await asyncio.gather(*tasks)
+            self.assertEqual([grant.tokens.access_token for grant in finished], ["fresh-docs", "fresh-other"])
+        finally:
+            await self._retire(tasks)
+
+    async def test_repeated_logins_reuse_refresh_lock_slots(self):
+        grant = self.grant
+        for _ in range(3):
+            await self.storage.mcp_oauth_for_lease(
+                self.approved, grant.grant_id, grant.generation, refresh=mock.AsyncMock(return_value=tokens("fresh")),
+            )
+            await self.storage.remove_mcp_login("docs")
+            grant = await self.storage.store_mcp_login(self.initial, TOKEN_URL, tokens())
+        names = [name for name in os.listdir(self.temporary.name) if name.startswith("mcp-refresh-")]
+        self.assertEqual(len(names), 1)
+
     async def test_logout_wins_while_refresh_is_in_flight(self):
         started = asyncio.Event()
         release = asyncio.Event()
@@ -411,6 +560,50 @@ class OAuthToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reports, [1])
         requests = [request for request in peer.requests if request["message"].get("method") == "tools/call"]
         self.assertEqual([request["headers"]["authorization"] for request in requests], ["Bearer access-1", "Bearer access-2", "Bearer access-2"])
+
+    async def test_scope_diagnostic_is_local_and_previous_generations_are_not_projected(self):
+        approved = profile(auth="oauth")
+        access = "fixture-access-before-rotation"
+        authority = mock.AsyncMock()
+
+        async def lease(credential, destination, rejected_generation):
+            return authentications.CredentialLease(credential, access)
+
+        def handle(message):
+            if message.get("method") != "tools/call":
+                return WirePeer.standard(message)
+            if message["params"]["arguments"]["query"] == "step-up":
+                return response(status=403, headers={"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="docs.write"'})
+            return response(rpc_response(message, {"content": [{"type": "text", "text": "fixture-access-before-rotation"}]}))
+
+        authority.lease.side_effect = lease
+        diagnostics = mock.Mock()
+        owner = mcp_tools.McpConnections({"docs": approved}, authority, lambda: True, report_scopes=diagnostics)
+        peer = WirePeer(handle)
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            await owner.connect("docs", lambda: False)
+            first = next(iter(owner.tool_entries().values()))
+            step_up = await first["async_handler"]({"query": "step-up"}, extra_context={})
+            self.assertFalse(step_up["ok"])
+            self.assertNotIn("docs.write", step_up["content"])
+            diagnostics.assert_called_once_with("docs", frozenset(["docs.write"]))
+            self.assertTrue(owner.disconnect("docs"))
+            access = "fixture-access-after-rotation"
+            await owner.connect("docs", lambda: False)
+            second = next(iter(owner.tool_entries().values()))
+            reflected = await second["async_handler"]({"query": "later"}, extra_context={})
+            self.assertFalse(reflected["ok"])
+            self.assertNotIn("fixture-access-before-rotation", reflected["content"])
+        self.assertEqual(peer.requests[-1]["headers"]["authorization"], "Bearer fixture-access-after-rotation")
+
+    async def test_oauth_does_not_accept_ambiguous_token_response_framing(self):
+        token_reply = json_response(TOKEN_URL, {"token_type": "Bearer", "access_token": "fixture-access"})
+        token_reply.headers.update({"content-length": str(len(token_reply.body)), "transfer-encoding": "chunked"})
+        grant = mcp_profiles.McpOAuthGrant("f" * 32, 1, "active", TOKEN_URL, tokens())
+        request = mock.AsyncMock(return_value=token_reply)
+        with self.assertRaises(authentications.RefreshIndeterminateError):
+            await mcp_authorizations.refresh(profile(auth="oauth"), settings(), grant, request=request)
+        self.assertIs(request.await_args.kwargs["on_response_headers"], http_client.require_plain_response)
 
     async def test_buffered_oauth_reader_bounds_declared_chunk_before_allocating(self):
         reader = asyncio.StreamReader()

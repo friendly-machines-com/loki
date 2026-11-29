@@ -6,6 +6,8 @@ import urllib.parse
 from dataclasses import dataclass
 
 from . import __version__
+from .lifetimes import OperationCancelled as HttpRequestCancelled
+from .lifetimes import finish_cleanup, wait_with_cancel
 
 
 # This is Loki's small dependency-free HTTP/1.1 transport, not a general browser
@@ -49,10 +51,6 @@ _RETRYABLE_ERRNOS = frozenset({
 })
 
 
-class HttpRequestCancelled(Exception):
-    pass
-
-
 class HttpRequestDeliveryError(OSError):
     """Transport failure annotated with whether request bytes were queued."""
 
@@ -60,58 +58,6 @@ class HttpRequestDeliveryError(OSError):
         self.cause = cause
         self.request_may_have_been_sent = request_may_have_been_sent
         super().__init__(str(cause))
-
-
-async def _wait_with_cancel(awaitable, timeout, cancel_check):
-    """Await one operation, honoring cooperative cancellation throughout.
-
-    A numeric ``timeout`` is a caller-chosen abandonment budget for this one
-    phase: expiry stops waiting here, it is not evidence about the peer.
-    ``timeout=None`` deliberately waits without a duration, for peers that
-    legitimately compute silently before answering (model inference,
-    server-side compaction, one-time credential exchange); elapsed time is
-    not evidence of failure there. Either way ``cancel_check`` is consulted
-    promptly and cancellation outranks a simultaneous completion.
-    """
-    task = asyncio.create_task(awaitable)
-    deadline = (
-        None if timeout is None
-        else asyncio.get_running_loop().time() + timeout)
-    try:
-        while True:
-            if cancel_check():
-                if task.done():
-                    try:
-                        task.result()
-                    except BaseException:
-                        pass
-                raise HttpRequestCancelled()
-            if deadline is None:
-                done, _ = await asyncio.wait({task}, timeout=0.05)
-            else:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError()
-                done, _ = await asyncio.wait(
-                    {task}, timeout=min(0.05, remaining))
-            if done:
-                # Cancellation is an instruction, not a race for whichever
-                # future happens to be inspected first.  If both completed in
-                # the same event-loop turn, cancellation wins.
-                if cancel_check():
-                    try:
-                        task.result()
-                    except BaseException:
-                        pass
-                    raise HttpRequestCancelled()
-                return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
 
 def _is_transient(exc: BaseException) -> bool:
@@ -182,7 +128,7 @@ class HttpBodyStream:
         return self._iterate()
 
     async def _read(self, awaitable):
-        return await _wait_with_cancel(
+        return await wait_with_cancel(
             awaitable, self.timeout, self.cancel_check)
 
     async def _read_exact_idle(self, size):
@@ -318,6 +264,22 @@ async def _read_headers(reader: asyncio.StreamReader) -> tuple[str, dict]:
     return status_line.decode('iso-8859-1').rstrip('\r\n'), headers_out
 
 
+def require_plain_response(status: int, headers: dict[str, str]) -> None:
+    """Reject ambiguous framing and encoded bodies before MCP consumes them.
+
+    MCP RPC, discovery metadata and token exchange use the same policy.
+    Other callers of the shared HTTP client keep their existing policy.
+    """
+    length = headers.get("content-length")
+    transfer = headers.get("transfer-encoding")
+    encoding = headers.get("content-encoding", "identity")
+    if (type(status) is not int or not 100 <= status <= 599
+            or (length is not None and not (length.isascii() and length.isdecimal()))
+            or (transfer is not None and (length is not None or transfer.lower() != "chunked"))
+            or encoding.lower() != "identity"):
+        raise OSError("HTTP response uses unsupported framing or encoding")
+
+
 async def _read_until_eof(reader: asyncio.StreamReader, max_bytes: int) -> tuple[bytes, bool]:
     chunks = []
     total = 0
@@ -426,6 +388,65 @@ def _build_raw_request(method: str, request_url: str, headers_in: dict | None = 
     return parsed, raw_request
 
 
+@contextlib.asynccontextmanager
+async def _open_http_connection(parsed, timeout, cancel):
+    # Buffered OAuth and streaming requests borrow the same socket owner. A
+    # successful dial publishes the writer before cancellation can discard
+    # its result. This owner, not a body reader, retires the connection.
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ssl_context = ssl.create_default_context() if parsed.scheme == "https" else None
+    writer: asyncio.StreamWriter | None = None
+
+    async def connect():
+        nonlocal writer
+        reader, writer = await asyncio.open_connection(
+            parsed.hostname, port, ssl=ssl_context,
+            server_hostname=parsed.hostname if ssl_context else None,
+        )
+        return reader
+
+    try:
+        reader = await wait_with_cancel(connect(), timeout, cancel)
+        if writer is None:
+            raise OSError("HTTP connection did not yield a writer")
+        yield reader, writer
+    finally:
+        if writer is not None:
+            await _retire_http_writer(writer, cancel)
+
+
+async def _retire_http_writer(writer, cancel):
+    writer.close()
+    closed = asyncio.create_task(writer.wait_closed())
+
+    def abort():
+        # A peer's TLS close handshake cannot own abandonment. Abort the
+        # underlying transport, but still join its real close notification.
+        transport = getattr(writer, "transport", None)
+        if transport is not None:
+            transport.abort()
+
+    async def observe():
+        await asyncio.shield(closed)
+
+    try:
+        owner = asyncio.current_task()
+        if owner is not None and owner.cancelling():
+            abort()
+        else:
+            await wait_with_cancel(observe(), None, cancel)
+    except HttpRequestCancelled:
+        abort()
+    except asyncio.CancelledError:
+        abort()
+        raise
+    except Exception:
+        pass  # Keep the response or its primary failure.
+    finally:
+        with contextlib.suppress(Exception):
+            await finish_cleanup(closed)
+
+
 async def _async_http_request_once(method: str, request_url: str, *, headers_in: dict | None = None,
                                    body: bytes = b'', timeout: int = HTTP_DEFAULT_TIMEOUT_S,
                                    response_timeout: float | None = None,
@@ -442,32 +463,16 @@ async def _async_http_request_once(method: str, request_url: str, *, headers_in:
     cancel = cancel_check or (lambda: False)
 
     async def request_once() -> HttpResponse:
-        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-        ssl_context = ssl.create_default_context() if parsed.scheme == 'https' else None
-        # Connection setup and request delivery each get the caller's
-        # transport budget. Waiting for the response gets ``response_timeout``
-        # instead: peers that compute before answering (model inference,
-        # server-side compaction, one-time credential exchange) are silent
-        # for arbitrarily long while healthy, so the response wait has no
-        # duration unless the caller passes one. Connection teardown below
-        # sits outside both budgets: a slow close must not discard an
-        # already-read response.
-        reader, writer = await _wait_with_cancel(
-            asyncio.open_connection(
-                parsed.hostname,
-                port,
-                ssl=ssl_context,
-                server_hostname=parsed.hostname if ssl_context else None,
-            ),
-            timeout, cancel)
-        try:
+        # Only the buffered reader owns the complete-response budget. Dial,
+        # write and retirement have the same ownership as streaming requests.
+        async with _open_http_connection(parsed, timeout, cancel) as (reader, writer):
             # Mark first, because an arbitrary transport's write() contract
             # does not prove that an exception means zero bytes were queued.
             # A false positive costs a login; a false negative can replay a
             # rotating refresh token and destroy the newer credential state.
             delivery["request_may_have_been_sent"] = True
             writer.write(raw_request)
-            await _wait_with_cancel(writer.drain(), timeout, cancel)
+            await wait_with_cancel(writer.drain(), timeout, cancel)
 
             async def response() -> HttpResponse:
                 status_line, response_headers = await _read_headers(reader)
@@ -492,15 +497,7 @@ async def _async_http_request_once(method: str, request_url: str, *, headers_in:
                     response_body, truncated = await _read_until_eof(reader, max_bytes)
                 return HttpResponse(request_url, status, reason, response_headers, response_body, truncated)
 
-            return await _wait_with_cancel(response(), response_timeout, cancel)
-        finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                # Response handling already finished or failed; close errors
-                # should not replace the real request result.
-                pass
+            return await wait_with_cancel(response(), response_timeout, cancel)
 
     try:
         return await request_once()
@@ -541,27 +538,11 @@ async def async_http_stream(method: str, request_url: str, *,
     """
     parsed, raw_request = _build_raw_request(
         method, request_url, headers_in, body, user_agent)
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    ssl_context = (
-        ssl.create_default_context() if parsed.scheme == "https" else None)
     cancel = cancel_check or (lambda: False)
-    writer = None
-
-    async def connect():
-        # Keep the writer even if cancellation wins the same turn as the
-        # successful connection. The waiter can discard a result, not a socket.
-        nonlocal writer
-        reader, writer = await asyncio.open_connection(
-            parsed.hostname, port, ssl=ssl_context,
-            server_hostname=parsed.hostname if ssl_context else None,
-        )
-        return reader
-
-    try:
-        reader = await _wait_with_cancel(connect(), timeout, cancel)
+    async with _open_http_connection(parsed, timeout, cancel) as (reader, writer):
         writer.write(raw_request)
-        await _wait_with_cancel(writer.drain(), timeout, cancel)
-        status_line, response_headers = await _wait_with_cancel(
+        await wait_with_cancel(writer.drain(), timeout, cancel)
+        status_line, response_headers = await wait_with_cancel(
             _read_headers(reader), response_timeout, cancel)
         parts = status_line.split(" ", 2)
         if len(parts) < 2 or not parts[1].isdigit():
@@ -571,20 +552,7 @@ async def async_http_stream(method: str, request_url: str, *,
         response_body = HttpBodyStream(
             reader, response_headers, timeout=response_timeout, max_bytes=max_bytes,
             cancel_check=cancel)
-        yield HttpStreamResponse(
-            request_url, status, reason, response_headers, response_body)
-    finally:
-        if writer is not None:
-            writer.close()
-            if cancel() or asyncio.current_task().cancelling():
-                # Don't wait for a peer's TLS close handshake on abandonment.
-                transport = getattr(writer, "transport", None)
-                if transport is not None:
-                    transport.abort()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+        yield HttpStreamResponse(request_url, status, reason, response_headers, response_body)
 
 
 async def async_http_request(method: str, request_url: str, *, headers_in: dict | None = None,
@@ -639,7 +607,7 @@ async def async_http_request(method: str, request_url: str, *, headers_in: dict 
             delay += random.uniform(0, retry_max_jitter_s)
             # The backoff wait itself has no duration beyond the delay:
             # waking late from scheduling is fine, and cancellation ends it.
-            await _wait_with_cancel(asyncio.sleep(delay), None, cancel)
+            await wait_with_cancel(asyncio.sleep(delay), None, cancel)
 
 
 def _redirect_location(response: HttpResponse) -> str | None:
