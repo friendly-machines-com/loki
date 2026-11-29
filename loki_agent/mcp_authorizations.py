@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 
-from . import authentications, http_client, mcp_profiles, oauth_logins
+from . import authentications, http_client, mcp_headers, mcp_messages, mcp_profiles, oauth_logins
 from .oauth_logins import OAuthLoginError
 
 
@@ -110,16 +110,18 @@ async def _metadata(candidates, purpose, request):
     raise OAuthLoginError(f"MCP {purpose} was not found")
 
 
-async def _challenge(url, stream):
-    # Probe the actual resource without credentials. A metadata challenge on
-    # initialize never requires issuing or replaying a tool operation.
-    from .mcp_clients import initialization_params
-
-    body = json.dumps({"jsonrpc": "2.0", "method": "initialize", "id": 1, "params": initialization_params()}).encode("ascii")
+async def _challenge(profile, stream):
+    # A non-mutating probe gets a challenge without authority or credentials.
+    # Use the selected wire framing, but leave negotiation to the MCP client.
+    message = {"jsonrpc": "2.0", "id": 1}
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    if profile.protocol == mcp_messages.LEGACY_VERSION:
+        message.update(method="initialize", params=mcp_messages.initialization_params())
+    else:
+        message.update(method="server/discover", params=mcp_messages.stateless_params({}))
+        headers.update(mcp_headers.request_headers(message))
     try:
-        async with stream("POST", url, body=body, max_bytes=_MAX_BYTES, headers_in={
-            "Accept": "application/json, text/event-stream", "Content-Type": "application/json",
-        }) as response:
+        async with stream("POST", profile.url, body=mcp_messages.encode(message), max_bytes=_MAX_BYTES, headers_in=headers) as response:
             if 300 <= response.status < 400:
                 raise OAuthLoginError("MCP OAuth discovery will not follow a redirect")
             if response.status == 401:
@@ -148,7 +150,7 @@ def _scope_string(value):
 
 async def discover(profile, settings, *, request=None, stream=None):
     request = request or http_client.async_http_request
-    challenge = await _challenge(profile.url, stream or http_client.async_http_stream)
+    challenge = await _challenge(profile, stream or http_client.async_http_stream)
     if "resource_metadata" in challenge:
         resource_urls = [_on_origin(challenge["resource_metadata"], profile.url, "protected resource metadata")]
     else:

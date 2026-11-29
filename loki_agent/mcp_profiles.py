@@ -15,8 +15,10 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from .authentications import AuthSpec, CredentialRef, _visible_ascii, authorization_origin
+from .mcp_messages import LEGACY_VERSION, STATELESS_VERSION
 
 
+HTTP_PROTOCOLS = ["auto", LEGACY_VERSION, STATELESS_VERSION]
 MAX_PROFILES = 8
 MAX_PROFILE_TOOLS = 16
 MAX_URL_BYTES = 2048
@@ -74,12 +76,17 @@ class McpProfile:
     auth_mode: str
     header_name: str | None
     tools: frozenset[str]
+    # Previously approved HTTP profiles have no protocol field. Don't change
+    # those connections' handshake or request framing without new approval.
+    protocol: str = LEGACY_VERSION
 
     def __post_init__(self):
         validate_server_id(self.server_id)
         if not isinstance(self.binding_id, str) or not _BINDING_ID.fullmatch(self.binding_id):
             raise ValueError("invalid MCP server binding")
         validate_https_url(self.url)
+        if self.protocol not in HTTP_PROTOCOLS:
+            raise ValueError("invalid MCP HTTP protocol selection")
         if self.auth_mode not in ["none", "bearer", "header", "oauth"]:
             raise ValueError("invalid MCP authentication mode")
         if self.auth_mode == "header":
@@ -95,17 +102,17 @@ class McpProfile:
 
     @classmethod
     def from_metadata(cls, value):
-        if not isinstance(value, dict) or value.keys() != _METADATA_FIELDS:
+        if not isinstance(value, dict) or value.keys() - {"protocol"} != _METADATA_FIELDS:
             raise ValueError("invalid MCP server profile")
         tools = value["tools"]
         if (not isinstance(tools, list) or not 1 <= len(tools) <= MAX_PROFILE_TOOLS
                 or not all(valid_tool_name(name) for name in tools) or len(set(tools)) != len(tools)):
             raise ValueError("invalid MCP tool allowlist")
         return cls(value["server_id"], value["binding_id"], value["url"],
-                   value["auth_mode"], value["header_name"], frozenset(tools))
+                   value["auth_mode"], value["header_name"], frozenset(tools), value.get("protocol", LEGACY_VERSION))
 
     def to_metadata(self):
-        return {
+        data = {
             "server_id": self.server_id,
             "binding_id": self.binding_id,
             "url": self.url,
@@ -113,6 +120,9 @@ class McpProfile:
             "header_name": self.header_name,
             "tools": sorted(self.tools),
         }
+        if self.protocol != LEGACY_VERSION:
+            data["protocol"] = self.protocol
+        return data
 
     @property
     def credential(self):

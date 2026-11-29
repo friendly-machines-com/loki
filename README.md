@@ -823,8 +823,9 @@ launcher, interpreter, and startup imports outside tool-writable mounts.
 
 Remote MCP is optional. After [connecting an AI account](#2-connect-an-ai-account),
 Loki's interactive terminal can connect to an approved HTTPS MCP server using
-initialized Streamable HTTP (`2025-11-25`). Approve a server **outside** the
-chat and name the exact tools it may expose:
+stateless Streamable HTTP (`2026-07-28`) or initialized Streamable HTTP
+(`2025-11-25`). Approve a server **outside** the chat and name the exact tools
+it may expose:
 
 ```bash
 "$LOKI" auth mcp add docs --url https://docs.example.invalid/mcp --auth bearer --tool search
@@ -855,8 +856,17 @@ any open local connection as well, especially an anonymous one. Restart to use
 an added or replaced approval. Cancelling or losing a response does not prove
 that a remote action stopped; Loki does not automatically repeat it.
 
-Stdio, standalone SSE, the stateless HTTP revision, workspace `.mcp.json`
-imports, ACP, and headless MCP are not supported.
+New HTTP approvals default to `--protocol auto`: Loki probes with
+`server/discover` and falls back to `initialize` only if the discovery request
+gets an unrecognized HTTP 400. An auth failure never triggers fallback. To
+require one revision, pass `--protocol 2026-07-28` or `--protocol 2025-11-25`.
+Existing approvals without a protocol setting keep `2025-11-25`. Stateless HTTP
+uses per-request JSON or SSE responses and supports validated `Mcp-Param-*`
+routing headers; those annotations cannot change credential or transport headers.
+Loki does not perform server-requested client input or repeat a failed call.
+
+Stdio, standalone HTTP+SSE, workspace `.mcp.json` imports, ACP, and headless MCP
+are not supported.
 
 #### Sign in to an MCP server with OAuth
 

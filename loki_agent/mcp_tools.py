@@ -13,8 +13,8 @@ import json
 import math
 from dataclasses import dataclass
 
-from . import mcp_clients, tool_runtime
-from .mcp_clients import McpCancelled, McpError
+from . import mcp_clients, mcp_headers, tool_runtime
+from .mcp_messages import McpCancelled, McpError
 
 
 _MAX_CONNECTED_TOOLS = 64
@@ -39,7 +39,7 @@ def _text(value, maximum):
     value.encode("utf-8")
 
 
-def _schema(value, depth=0):
+def _schema(value, depth=0, *, mirror_headers=False, argument_path=None):
     # The built-in registry closes object schemas and the runtime validates
     # only particular keywords. Admit a checked subset without rewriting the
     # server's semantics or pretending unknown constraints were validated.
@@ -47,8 +47,14 @@ def _schema(value, depth=0):
         raise ValueError("unsupported MCP input schema")
     kind = value.get("type")
     if (not isinstance(kind, str) or kind not in _SCHEMA_FIELDS
-            or set(value) - (_SCHEMA_FIELDS[kind] | {"type", "description"})):
+            or set(value) - (_SCHEMA_FIELDS[kind] | {"type", "description", "x-mcp-header"})):
         raise ValueError("unsupported MCP input schema")
+    # Only stateless HTTP consumes the routing hint. It is never a validation
+    # keyword or part of the declaration we give to the model or hooks.
+    cleaned = {key: item for key, item in value.items() if key != "x-mcp-header"}
+    parameters = []
+    if mirror_headers and "x-mcp-header" in value:
+        parameters.append(mcp_headers.parameter_header(value["x-mcp-header"], argument_path, kind))
     if "description" in value:
         _text(value["description"], 1024)
     if kind == "object":
@@ -60,11 +66,18 @@ def _schema(value, depth=0):
                 or len(set(required)) != len(required)
                 or type(value.get("additionalProperties", True)) is not bool):
             raise ValueError("unsupported MCP object schema")
+        if "properties" in value:
+            cleaned["properties"] = {}
         for name, subschema in props.items():
             _text(name, 128)
-            _schema(subschema, depth + 1)
+            path = [*argument_path, name] if argument_path is not None else None
+            child, mirrors = _schema(subschema, depth + 1, mirror_headers=mirror_headers, argument_path=path)
+            cleaned["properties"][name] = child
+            parameters.extend(mirrors)
     if kind == "array":
-        _schema(value.get("items"), depth + 1)
+        # Array members are not statically reachable by property keys.
+        cleaned["items"], mirrors = _schema(value.get("items"), depth + 1, mirror_headers=mirror_headers)
+        parameters.extend(mirrors)
     if "enum" in value:
         options = value["enum"]
         if not isinstance(options, list) or not 1 <= len(options) <= 64:
@@ -81,23 +94,30 @@ def _schema(value, depth=0):
             limit = value[field_name]
             if type(limit) not in [int, float] or not -1e18 <= limit <= 1e18 or not math.isfinite(limit):
                 raise ValueError("unsupported MCP numeric constraint")
+    return cleaned, parameters
 
 
-def _declaration(profile, name, definition):
+def _declaration(profile, name, definition, *, mirror_headers):
     description = definition.get("description", "")
     _text(description, 1024)
-    schema = definition.get("inputSchema")
-    _schema(schema)
-    if schema["type"] != "object" or len(json.dumps(schema).encode("ascii")) > _MAX_SCHEMA_BYTES:
-        raise ValueError("unsupported MCP tool input schema")
+    raw_schema = definition.get("inputSchema")
+    try:
+        if len(json.dumps(raw_schema).encode("ascii")) > _MAX_SCHEMA_BYTES:
+            raise ValueError("unsupported MCP tool input schema")
+    except RecursionError:
+        raise ValueError("unsupported MCP tool input schema") from None
+    schema, parameters = _schema(raw_schema, mirror_headers=mirror_headers, argument_path=[] if mirror_headers else None)
+    if schema["type"] != "object" or len({item.name.lower() for item in parameters}) != len(parameters):
+        raise ValueError("unsupported MCP tool input schema or duplicate parameter headers")
     # Aliases must fit all providers and must not be reused when an approval
     # is replaced. Wire tool names are sent unchanged, not recovered from aliases.
     digest = hashlib.sha256(f"{profile.binding_id}\0{name}".encode("ascii")).hexdigest()[:16]
     label = f"{profile.server_id}__{name}".replace(".", "_")[:42]
     alias = f"mcp__{label}_{digest}"
-    return {"type": "function", "function": {
+    declaration = {"type": "function", "function": {
         "name": alias, "description": description, "parameters": schema, "strict": False,
     }}
+    return declaration, parameters
 
 
 def _project_result(response):
@@ -190,13 +210,13 @@ class McpConnections:
             entries = {}
             for tool_name, definition in sorted(definitions.items()):
                 try:
-                    declaration = _declaration(profile, tool_name, definition)
+                    declaration, parameters = _declaration(profile, tool_name, definition, mirror_headers=client.uses_parameter_headers)
                 except ValueError:
                     continue
                 alias = declaration["function"]["name"]
                 if alias in entries:
                     raise McpError("MCP tool names conflict")
-                entries[alias] = self._entry(client, tool_name, declaration)
+                entries[alias] = self._entry(client, tool_name, declaration, parameters)
             if not entries:
                 raise McpError("MCP server has no approved tools with supported input schemas")
             published = self.tool_entries()
@@ -210,12 +230,13 @@ class McpConnections:
                 if self._connections.get(name) is connection:
                     del self._connections[name]
 
-    def _entry(self, client, wire_name, declaration):
+    def _entry(self, client, wire_name, declaration, parameters):
         async def call(arguments, *, extra_context):
             cancel_check = (extra_context or {}).get("cancel_check")
             try:
                 response = await client.call_tool(
                     wire_name, arguments, lambda: not self._owner_active() or (cancel_check is not None and cancel_check()),
+                    parameters=parameters,
                 )
                 return _project_result(response)
             except McpError as error:

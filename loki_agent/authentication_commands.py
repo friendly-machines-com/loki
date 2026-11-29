@@ -57,6 +57,8 @@ def _parser(program):
     add.add_argument("server_id")
     add.add_argument("--url", required=True)
     add.add_argument("--auth", choices=["none", "bearer", "header", "oauth"], required=True)
+    add.add_argument("--protocol", choices=mcp_profiles.HTTP_PROTOCOLS, default="auto",
+                     help="HTTP protocol revision (default: probe with server/discover)")
     add.add_argument("--header-name", help="API key header for --auth header")
     add.add_argument("--tool", action="append", required=True, help="exact server tool name; repeat to approve more")
     add.add_argument("--issuer", help="pinned HTTPS issuer for --auth oauth")
@@ -108,7 +110,7 @@ async def _manage_mcp(arguments, storage):
             raise ValueError("approve each MCP tool only once")
         profile = mcp_profiles.McpProfile(
             arguments.server_id, secrets.token_hex(16), arguments.url,
-            arguments.auth, arguments.header_name, frozenset(arguments.tool),
+            arguments.auth, arguments.header_name, frozenset(arguments.tool), arguments.protocol,
         )
         settings = None
         if profile.auth_mode == "oauth":
