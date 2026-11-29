@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import random
+import re
 import ssl
 import urllib.parse
 from collections.abc import AsyncIterable, AsyncIterator
@@ -233,13 +234,19 @@ def _validate_header_line(name, value):
         raise ValueError(f"invalid HTTP header value for {name!r}")
 
 
-async def _read_headers(reader: asyncio.StreamReader) -> tuple[str, dict]:
-    total = 0
+async def _read_response_head(reader: asyncio.StreamReader) -> tuple[int, str, dict[str, str]]:
     status_line = await reader.readline()
     if not status_line:
         raise OSError("empty HTTP response")
-    total += len(status_line)
-    header_lines = []
+    # Both body readers need the same wire check. An int status cannot tell
+    # the caller which version or spelling we accepted to produce it.
+    match = re.fullmatch(rb"HTTP/1\.[01] ([1-5][0-9]{2})(?: ([\t\x20-\x7e\x80-\xff]*))?\r?\n", status_line)
+    if match is None:
+        raise OSError("invalid HTTP status line")
+    status = int(match.group(1))
+    reason = (match.group(2) or b"").decode('iso-8859-1')
+    total = len(status_line)
+    headers: dict[str, str] = {}
     while True:
         line = await reader.readline()
         if not line:
@@ -248,24 +255,14 @@ async def _read_headers(reader: asyncio.StreamReader) -> tuple[str, dict]:
         if total > HTTP_HEADER_MAX_BYTES:
             raise OSError("HTTP headers too large")
         if line in [b'\r\n', b'\n']:
-            break
-        header_lines.append(line.decode('iso-8859-1').rstrip('\r\n'))
-
-    headers_out = {}
-    for line in header_lines:
-        if ':' not in line:
-            continue
-        name, value = line.split(':', 1)
-        key = name.strip().lower()
-        value = value.strip()
-        if key in headers_out:
-            headers_out[key] += ', ' + value
-        else:
-            headers_out[key] = value
-    return status_line.decode('iso-8859-1').rstrip('\r\n'), headers_out
+            return status, reason, headers
+        name, separator, value = line.decode('iso-8859-1').partition(':')
+        if separator:
+            key, value = name.strip().lower(), value.strip()
+            headers[key] = headers[key] + ', ' + value if key in headers else value
 
 
-def require_plain_response(status: int, headers: dict[str, str]) -> None:
+def require_plain_response(_status: int, headers: dict[str, str]) -> None:
     """Reject ambiguous framing and encoded bodies before MCP consumes them.
 
     MCP RPC, discovery metadata and token exchange use the same policy.
@@ -274,8 +271,7 @@ def require_plain_response(status: int, headers: dict[str, str]) -> None:
     length = headers.get("content-length")
     transfer = headers.get("transfer-encoding")
     encoding = headers.get("content-encoding", "identity")
-    if (type(status) is not int or not 100 <= status <= 599
-            or (length is not None and not (length.isascii() and length.isdecimal()))
+    if ((length is not None and not (length.isascii() and length.isdecimal()))
             or (transfer is not None and (length is not None or transfer.lower() != "chunked"))
             or encoding.lower() != "identity"):
         raise OSError("HTTP response uses unsupported framing or encoding")
@@ -476,12 +472,7 @@ async def _async_http_request_once(method: str, request_url: str, *, headers_in:
             await wait_with_cancel(writer.drain(), timeout, cancel)
 
             async def response() -> HttpResponse:
-                status_line, response_headers = await _read_headers(reader)
-                parts = status_line.split(' ', 2)
-                if len(parts) < 2 or not parts[1].isdigit():
-                    raise OSError(f"invalid HTTP status line: {status_line!r}")
-                status = int(parts[1])
-                reason = parts[2] if len(parts) > 2 else ''
+                status, reason, response_headers = await _read_response_head(reader)
                 if on_response_headers is not None:
                     # Some protocols mint routing state in response headers that
                     # must be used if reading this response fails and the request
@@ -543,13 +534,8 @@ async def async_http_stream(method: str, request_url: str, *,
     async with _open_http_connection(parsed, timeout, cancel) as (reader, writer):
         writer.write(raw_request)
         await wait_with_cancel(writer.drain(), timeout, cancel)
-        status_line, response_headers = await wait_with_cancel(
-            _read_headers(reader), response_timeout, cancel)
-        parts = status_line.split(" ", 2)
-        if len(parts) < 2 or not parts[1].isdigit():
-            raise OSError(f"invalid HTTP status line: {status_line!r}")
-        status = int(parts[1])
-        reason = parts[2] if len(parts) > 2 else ""
+        status, reason, response_headers = await wait_with_cancel(
+            _read_response_head(reader), response_timeout, cancel)
         response_body = HttpBodyStream(
             reader, response_headers, timeout=response_timeout, max_bytes=max_bytes,
             cancel_check=cancel)

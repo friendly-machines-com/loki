@@ -483,17 +483,32 @@ class HttpClientRequestTests(unittest.TestCase):
         self.assertFalse(response.truncated)
         self.assertEqual(response.headers["x-test"], "one, two")
 
-    def test_invalid_status_line_raises(self):
-        connector = FakeConnector([b"not-http\r\n\r\n"])
+    def test_both_body_readers_validate_the_raw_status_line(self):
+        url = "https://example.test/"
 
+        async def scenario(status):
+            connector = FakeConnector([status + b"\r\n\r\n"] * 2)
+            headers_seen = mock.Mock()
+            with PatchedOpenConnection(connector):
+                with self.assertRaisesRegex(OSError, "invalid HTTP status line"):
+                    await http_client.async_http_request("GET", url, on_response_headers=headers_seen)
+                with self.assertRaisesRegex(OSError, "invalid HTTP status line"):
+                    async with http_client.async_http_stream("GET", url):
+                        self.fail("invalid status was exposed to the caller")
+            headers_seen.assert_not_called()
+            self.assertTrue(all(writer.closed for writer in connector.writers))
+
+        for line in [b"not-http", b"not-http 200 OK", b"HTTP/2 200 OK", b"HTTP/1.1 0200 OK",
+                     b"HTTP/1.1 99", b"HTTP/1.1 600", b"HTTP/1.1 20\xb2 OK"]:
+            with self.subTest(line=line):
+                asyncio.run(scenario(line))
+
+    def test_valid_status_without_reason_on_http_1_0(self):
+        connector = FakeConnector([b"HTTP/1.0 204\r\n\r\n"])
         with PatchedOpenConnection(connector):
-            with self.assertRaises(OSError):
-                asyncio.run(http_client.async_http_request(
-                    "GET",
-                    "https://example.test/",
-                    timeout=5,
-                    max_bytes=100,
-                ))
+            response = asyncio.run(http_client.async_http_request("GET", "https://example.test/"))
+        self.assertEqual(response.status, 204)
+        self.assertEqual(response.reason, "")
 
     def test_unbounded_response_wait_still_honors_cancellation(self):
         # A peer that computes before answering stays silent while healthy,
