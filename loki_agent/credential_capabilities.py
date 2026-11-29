@@ -17,6 +17,7 @@ import socket
 from enum import StrEnum
 
 from . import host_ipc, mcp_profiles
+from .credential_errors import CredentialStorageError
 from .lifetimes import discard_reply, finish_cleanup
 from .authentications import (
     MCP_HTTP_CREDENTIAL_KIND,
@@ -40,40 +41,44 @@ class CapabilityError(CredentialError):
     pass
 
 
-class McpLeaseReason(StrEnum):
-    BUSY = "mcp-lease-busy"
-    RETRY = "mcp-lease-retry"
-    REVOKED = "mcp-lease-revoked"
-    SIGN_IN = "mcp-lease-sign-in"
+class McpCredentialReason(StrEnum):
+    BUSY = "mcp-busy"
+    RETRY = "mcp-retry"
+    REVOKED = "mcp-revoked"
+    SIGN_IN = "mcp-sign-in"
 
 
-class McpLeaseError(CapabilityError):
-    """A broker decision the runtime must not reduce to transport failure."""
+class McpCredentialError(CapabilityError):
+    """A broker decision for admission or a lease, not a transport failure."""
 
-    def __init__(self, reason: McpLeaseReason, message: str):
+    def __init__(self, reason: McpCredentialReason, message: str):
         self.reason = reason
         super().__init__(message)
 
 
-def _mcp_lease_reason(error: Exception) -> McpLeaseReason | None:
-    if isinstance(error, McpLeaseError):
+def _mcp_credential_reason(error: Exception) -> McpCredentialReason | None:
+    if isinstance(error, McpCredentialError):
         return error.reason
+    if isinstance(error, CredentialStorageError):
+        # The owner couldn't check protected state. That is not proof of
+        # revocation. A possibly sent refresh is classified by storage first.
+        return McpCredentialReason.RETRY
     if isinstance(error, RefreshTransientError):
-        return McpLeaseReason.SIGN_IN if error.request_may_have_been_sent else McpLeaseReason.RETRY
-    if isinstance(error, RefreshPermanentError | RefreshIndeterminateError):
-        return McpLeaseReason.SIGN_IN
+        return McpCredentialReason.SIGN_IN if error.request_may_have_been_sent else McpCredentialReason.RETRY
+    if isinstance(error, RefreshPermanentError):
+        return McpCredentialReason.SIGN_IN
     if isinstance(error, CredentialUnavailable):
-        return McpLeaseReason.REVOKED
+        return McpCredentialReason.REVOKED
     return None
 
 
 def _error_from_wire(message: dict) -> CapabilityError:
     text = str(message["error"])
     try:
-        reason = McpLeaseReason(message.get("error_code"))
+        reason = McpCredentialReason(message.get("error_code"))
     except (TypeError, ValueError):
         return CapabilityError(text)
-    return McpLeaseError(reason, text)
+    return McpCredentialError(reason, text)
 
 
 def _endpoint_from_fd(
@@ -515,8 +520,8 @@ class CredentialCapabilityServer(_CapabilityConnection):
                 if ref is None:
                     await self._answer(message)
                 elif ref in self._mcp_leases:
-                    await self._answer(message, mcp_lease=True, failure=McpLeaseError(
-                        McpLeaseReason.BUSY, "An MCP lease is already pending for this server",
+                    await self._answer(message, mcp_lease=True, failure=McpCredentialError(
+                        McpCredentialReason.BUSY, "An MCP lease is already pending for this server",
                     ))
                 else:
                     self._mcp_leases[ref] = asyncio.create_task(self._answer_mcp(ref, message))
@@ -557,9 +562,10 @@ class CredentialCapabilityServer(_CapabilityConnection):
                 "id": request_id,
                 "error": _safe_error_text(error),
             }
-            reason = _mcp_lease_reason(error) if mcp_lease else None
-            if reason is not None:
-                response["error_code"] = reason.value
+            if mcp_lease or message.get("method") == "mcp.admit":
+                reason = _mcp_credential_reason(error)
+                if reason is not None:
+                    response["error_code"] = reason.value
         try:
             encoded = _encode(response)
             if self._closed:

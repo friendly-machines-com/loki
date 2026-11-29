@@ -337,9 +337,9 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
                 pending.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await pending
-                with self.assertRaisesRegex(credential_capabilities.McpLeaseError, "already pending") as busy:
+                with self.assertRaisesRegex(credential_capabilities.McpCredentialError, "already pending") as busy:
                     await client.lease(self.approved.credential, RESOURCE)
-                self.assertIs(busy.exception.reason, credential_capabilities.McpLeaseReason.BUSY)
+                self.assertIs(busy.exception.reason, credential_capabilities.McpCredentialReason.BUSY)
                 provider_lease = await client.lease(provider, "https://provider.example.invalid/v1")
                 self.assertEqual(provider_lease.value, "fixture-provider")
                 self.assertFalse(retired.is_set(), "the provider must complete while the MCP issuer is still waiting")
@@ -577,14 +577,36 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
             await client.lease(self.approved.credential, TOKEN_URL)
         before_reauth = self.storage.load_mcp_profile("docs")
         await self.storage.remove_mcp_login("docs")
-        with self.assertRaises(credential_capabilities.McpLeaseError) as revoked:
+        with self.assertRaises(credential_capabilities.McpCredentialError) as revoked:
             await client.lease(self.approved.credential, RESOURCE)
-        self.assertIs(revoked.exception.reason, credential_capabilities.McpLeaseReason.REVOKED)
+        self.assertIs(revoked.exception.reason, credential_capabilities.McpCredentialReason.REVOKED)
         with self.assertRaises(credential_storages.CredentialStorageError):
             await self.storage.store_mcp_login(before_reauth, TOKEN_URL, tokens("late-access"))
         await self.storage.store_mcp_login(self.storage.load_mcp_profile("docs"), TOKEN_URL, tokens("different-login"))
         with self.assertRaises(credential_capabilities.CapabilityError):
             await client.lease(self.approved.credential, RESOURCE)
+
+    async def test_storage_failure_before_refresh_preserves_the_grant_and_allows_retry(self):
+        supervisor = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
+        supervisor.broker.install_mcp_http(self.approved)
+        delegation = await supervisor.delegate(profiles=[self.approved])
+        self.addAsyncCleanup(delegation.close)
+        endpoint, delegation.credential_child = delegation.credential_child, None
+        client = await credential_capabilities.CredentialClient.from_fd(endpoint)
+        self.addAsyncCleanup(client.close)
+        refresh = mock.AsyncMock(return_value=tokens("next-access"))
+        self.enterContext(mock.patch.object(mcp_authorizations, "refresh", new=refresh))
+
+        for operation in ["load_document", "_claim_mcp_slot"]:
+            with self.subTest(operation=operation), mock.patch.object(self.storage, operation, side_effect=OSError("fixture")):
+                with self.assertRaises(credential_capabilities.McpCredentialError) as refused:
+                    await client.lease(self.approved.credential, RESOURCE, self.grant.generation)
+                self.assertIs(refused.exception.reason, credential_capabilities.McpCredentialReason.RETRY)
+                refresh.assert_not_awaited()
+            self.assertEqual(self.storage.load_mcp_profile("docs").grant, self.grant)
+        lease = await client.lease(self.approved.credential, RESOURCE, self.grant.generation)
+        self.assertEqual(lease.value, "next-access")
+        refresh.assert_awaited_once()
 
     async def test_refresh_sends_grant_only_to_pinned_issuer_and_never_expands_scopes(self):
         request = mock.AsyncMock(return_value=json_response(TOKEN_URL, {"token_type": "Bearer", "access_token": "renewed"}))
@@ -618,7 +640,7 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
 
 class OAuthToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_lease_failure_action_depends_on_broker_reason(self):
-        reason = credential_capabilities.McpLeaseReason
+        reason = credential_capabilities.McpCredentialReason
         for decision, message, closes in [
                 [reason.BUSY, "still refreshing", False], [reason.RETRY, "try again", False],
                 [reason.REVOKED, "removed or changed", True], [reason.SIGN_IN, "auth mcp login", True]]:
@@ -629,7 +651,7 @@ class OAuthToolTests(unittest.IsolatedAsyncioTestCase):
             client = mcp_clients.McpHttpClient(approved, authority)
             with self.subTest(decision=decision), mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
                 await client.discover(lambda: False)
-                authority.lease.side_effect = credential_capabilities.McpLeaseError(decision, "fixture broker refusal")
+                authority.lease.side_effect = credential_capabilities.McpCredentialError(decision, "fixture broker refusal")
                 with self.assertRaisesRegex(mcp_clients.McpError, message):
                     await client.call_tool("search", {"query": "fixture"}, lambda: False)
                 self.assertNotIn("tools/call", peer.methods())

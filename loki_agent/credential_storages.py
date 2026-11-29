@@ -879,7 +879,7 @@ class JsonCredentialStorage:
         except (CredentialStorageError, OSError):
             if attempt is not None:
                 raise authentications.RefreshIndeterminateError("Could not finalize MCP refresh; sign in again") from None
-            raise authentications.CredentialUnavailable("MCP sign-in is unavailable") from None
+            raise CredentialStorageError("Could not read or lock MCP sign-in") from None
 
     async def _exchange_mcp_attempt(self, previous: _BoundMcpGrant, marker: mcp_profiles.McpOAuthGrant, refresh):
         def check_owner():

@@ -777,8 +777,8 @@ class CredentialBroker:
             raise CredentialUnavailable("MCP server approval is unavailable")
         try:
             stored = self._storage.load_mcp_profile(profile.server_id)
-        except CredentialStorageError:
-            raise CredentialUnavailable("MCP server approval is unavailable") from None
+        except OSError:
+            raise CredentialStorageError("Could not read MCP server approval") from None
         if stored is None or stored.profile != profile:
             raise CredentialUnavailable("MCP server approval was removed or changed")
         return stored

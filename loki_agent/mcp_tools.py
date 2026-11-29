@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from . import mcp_clients, mcp_headers, mcp_profiles, mcp_stdio_clients, tool_runtime
 from .authentications import CredentialError
+from .credential_capabilities import McpCredentialError, McpCredentialReason
 from .lifetimes import OperationCancelled, finish_cleanup, wait_with_cancel
 from .mcp_messages import McpCancelled, McpError
 
@@ -262,8 +263,13 @@ class McpConnections:
                 await wait_with_cancel(self._authority.admit_mcp(profile), None, cancel)
             except OperationCancelled:
                 raise McpCancelled("MCP connection cancelled") from None
-            except CredentialError:
-                raise McpError("MCP server approval was removed or is unavailable; restart Loki") from None
+            except CredentialError as error:
+                if isinstance(error, McpCredentialError):
+                    if error.reason == McpCredentialReason.REVOKED:
+                        raise McpError("MCP server approval was removed or changed; restart Loki") from None
+                    if error.reason == McpCredentialReason.RETRY:
+                        raise McpError("Could not read MCP server approval; try again") from None
+                raise McpError("MCP server approval is unavailable") from None
             definitions = await client.discover(cancel)
             if client.closed or cancel():
                 raise McpCancelled("MCP connection cancelled")

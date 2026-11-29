@@ -259,6 +259,34 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(peer.dials), attempts)
         launch.assert_not_awaited()
 
+    async def test_unreadable_storage_denies_admission_and_leasing_without_revocation(self):
+        approved = profile()
+        await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(approved, TOKEN))
+        root = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
+        root.broker.install_mcp_http(approved)
+        delegation = await root.delegate(profiles=[approved])
+        self.addAsyncCleanup(delegation.close)
+        endpoint, delegation.credential_child = delegation.credential_child, None
+        client = await credential_capabilities.CredentialClient.from_fd(endpoint)
+        self.addAsyncCleanup(client.close)
+        owner = mcp_tools.McpConnections(client.mcp_profiles, client, lambda: True)
+        peer = WirePeer()
+        with mock.patch.object(http_client.asyncio, "open_connection", new=peer.connect):
+            with mock.patch.object(self.storage, "load_mcp_profile", side_effect=OSError):
+                with self.assertRaisesRegex(mcp_clients.McpError, "try again"):
+                    await owner.connect(approved.server_id, lambda: False)
+                self.assertEqual(peer.dials, [])
+            await owner.connect(approved.server_id, lambda: False)
+            entry = next(iter(owner.tool_entries().values()))
+            with mock.patch.object(self.storage, "load_mcp_profile", side_effect=credential_storages.CredentialStorageError):
+                failure = await entry["async_handler"]({"query": "fixture"}, extra_context={})
+                self.assertFalse(failure["ok"])
+                self.assertIn("try again", failure["content"])
+                self.assertNotIn("tools/call", peer.methods())
+                self.assertTrue(owner.tool_entries())
+            self.assertTrue((await entry["async_handler"]({"query": "retry"}, extra_context={}))["ok"])
+            self.assertEqual(peer.methods().count("tools/call"), 1)
+
     async def test_auth_commands_require_consent_and_keep_value_private(self):
         arguments = ["mcp", "add", "docs", "--url", URL, "--auth", "header", "--header-name", "X-Api-Key", "--tool", "search"]
         output = io.StringIO()
