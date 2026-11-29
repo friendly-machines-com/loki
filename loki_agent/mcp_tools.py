@@ -49,11 +49,12 @@ def _schema(value, depth=0, *, mirror_headers=False, argument_path=None):
         raise ValueError("unsupported MCP input schema")
     kind = value.get("type")
     if (not isinstance(kind, str) or kind not in _SCHEMA_FIELDS
-            or set(value) - (_SCHEMA_FIELDS[kind] | {"type", "description", "x-mcp-header"})):
+            or set(value) - (_SCHEMA_FIELDS[kind] | {"type", "description", "default", "x-mcp-header"})):
         raise ValueError("unsupported MCP input schema")
-    # Only stateless HTTP consumes the routing hint. It is never a validation
-    # keyword or part of the declaration we give to the model or hooks.
-    cleaned = {key: item for key, item in value.items() if key != "x-mcp-header"}
+    # These annotations do not constrain an argument. HTTP can consume its
+    # routing hint; a peer's default (e.g. Microsoft Learn's default: null on
+    # a string property) must never insert a value the caller didn't supply.
+    cleaned = {key: item for key, item in value.items() if key not in {"default", "x-mcp-header"}}
     parameters = []
     if mirror_headers and "x-mcp-header" in value:
         parameters.append(mcp_headers.parameter_header(value["x-mcp-header"], argument_path, kind))

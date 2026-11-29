@@ -17,10 +17,10 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from .authentications import AuthSpec, CredentialRef, _visible_ascii, authorization_origin
-from .mcp_messages import LEGACY_VERSION, STATELESS_VERSION
+from .mcp_messages import INITIALIZED_HTTP_VERSIONS, LEGACY_VERSION, STATELESS_VERSION
 
 
-HTTP_PROTOCOLS = ["auto", LEGACY_VERSION, STATELESS_VERSION]
+HTTP_PROTOCOLS = ["auto", *INITIALIZED_HTTP_VERSIONS, STATELESS_VERSION]
 MAX_PROFILES = 8
 MAX_PROFILE_TOOLS = 16
 MAX_URL_BYTES = 2048

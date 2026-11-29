@@ -123,7 +123,7 @@ class McpHttpClient:
         self.profile = profile
         self._authority = authority
         self._auth_spec = profile.auth_spec()
-        self._protocol = PROTOCOL_VERSION if profile.protocol == PROTOCOL_VERSION else mcp_messages.STATELESS_VERSION
+        self._protocol = profile.protocol if profile.protocol in mcp_messages.INITIALIZED_HTTP_VERSIONS else mcp_messages.STATELESS_VERSION
         self._next_id = 0
         self._initialized = False
         self._session_id = None
@@ -158,7 +158,7 @@ class McpHttpClient:
             headers.update(mcp_headers.request_headers(message, parameters))
         else:
             if self._initialized:
-                headers["MCP-Protocol-Version"] = PROTOCOL_VERSION
+                headers["MCP-Protocol-Version"] = self._protocol
             if self._session_id is not None:
                 headers[_SESSION_HEADER] = self._session_id
         body = mcp_messages.encode(message)
@@ -248,7 +248,7 @@ class McpHttpClient:
                         if initialize:
                             # A legacy session ID is private routing state, not
                             # a credential or anything a stateless peer can set.
-                            mcp_messages.verify_initialization(result)
+                            mcp_messages.verify_initialization(result, self._protocol)
                             self._session_id = session_id
                             self._initialized = True
                         else:
@@ -300,8 +300,8 @@ class McpHttpClient:
                     raise McpError("MCP server does not advertise the stateless protocol version")
                 mcp_messages.require_tools(result)
                 self._initialized = True
-        if self._protocol == PROTOCOL_VERSION:
-            await self._call("initialize", mcp_messages.initialization_params(), cancel_check)
+        if not self.uses_parameter_headers:
+            await self._call("initialize", mcp_messages.initialization_params(self._protocol), cancel_check)
             await self._post(mcp_messages.initialized_notification(), cancel_check)
         return await mcp_messages.discover_tools(self.profile.tools, self._call, cancel_check)
 

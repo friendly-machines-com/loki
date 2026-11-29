@@ -767,7 +767,7 @@ class CredentialBroker:
 
     async def _lease_mcp(self, credential, destination, rejected_generation):
         record = self._records.get(credential)
-        if record is None or destination != record.profile.url:
+        if not isinstance(record, _McpCredential) or destination != record.profile.url:
             raise CredentialUnavailable("MCP credential is not approved for this endpoint")
         profile = record.profile
         if profile.auth_mode == "oauth":

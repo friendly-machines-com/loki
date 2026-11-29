@@ -115,8 +115,8 @@ async def _challenge(profile, stream):
     # Use the selected wire framing, but leave negotiation to the MCP client.
     message = {"jsonrpc": "2.0", "id": 1}
     headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-    if profile.protocol == mcp_messages.LEGACY_VERSION:
-        message.update(method="initialize", params=mcp_messages.initialization_params())
+    if profile.protocol in mcp_messages.INITIALIZED_HTTP_VERSIONS:
+        message.update(method="initialize", params=mcp_messages.initialization_params(profile.protocol))
     else:
         message.update(method="server/discover", params=mcp_messages.stateless_params({}))
         headers.update(mcp_headers.request_headers(message))

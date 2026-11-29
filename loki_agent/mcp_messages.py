@@ -13,6 +13,9 @@ from . import __version__
 
 
 LEGACY_VERSION = "2025-11-25"
+# The Microsoft Learn MCP endpoint implements the June initialized HTTP
+# binding. It uses the same tool-only framing; stdio and auto keep November.
+INITIALIZED_HTTP_VERSIONS = [LEGACY_VERSION, "2025-06-18"]
 STATELESS_VERSION = "2026-07-28"
 MAX_REQUEST_BYTES = 128 * 1024
 MAX_MESSAGES = 128
@@ -32,8 +35,8 @@ def _client_info():
     return {"name": "loki", "version": __version__}
 
 
-def initialization_params():
-    return {"protocolVersion": LEGACY_VERSION, "capabilities": {}, "clientInfo": _client_info()}
+def initialization_params(protocol=LEGACY_VERSION):
+    return {"protocolVersion": protocol, "capabilities": {}, "clientInfo": _client_info()}
 
 
 def initialized_notification():
@@ -54,9 +57,9 @@ def require_tools(result):
         raise McpError("MCP server does not advertise tools")
 
 
-def verify_initialization(result):
-    if result.get("protocolVersion") != LEGACY_VERSION:
-        raise McpError(f"MCP server does not support protocol {LEGACY_VERSION}")
+def verify_initialization(result, protocol=LEGACY_VERSION):
+    if result.get("protocolVersion") != protocol:
+        raise McpError(f"MCP server does not support protocol {protocol}")
     require_tools(result)
 
 
