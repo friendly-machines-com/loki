@@ -9,6 +9,7 @@ The child receives no owner channel, credential capability or ambient environmen
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -55,6 +56,7 @@ class McpStdioClient:
         self._observers: list[asyncio.Task[None]] = []
         self._retirement: asyncio.Task[None] | None = None
         self._pending: _PendingRequest | None = None
+        self._deferred_replies: list[bytes] | None = None
         self._next_id = 0
         self._initialized = False
         self._closed = False
@@ -172,8 +174,7 @@ class McpStdioClient:
         stdin = process.stdin
         if stdin is None:
             raise McpError("MCP stdio server input is unavailable")
-        # Apply backpressure before admitting another record. Once submitted,
-        # the matching reply, not a late stdin close, completes the RPC.
+        # Bound earlier reverse writes before publishing another request ID.
         await stdin.drain()
         if self.closed:
             raise McpError("MCP stdio server is disconnected")
@@ -183,9 +184,29 @@ class McpStdioClient:
             if self._pending is not None:
                 raise McpError("MCP stdio server already has a pending request")
             self._pending = request
-        stdin.write(record)
-        if stdin.is_closing():
-            raise OSError("MCP stdio input closed during write")
+        # Later reverse writes cannot share this frame's delivery receipt.
+        # The reader can still run and queue bounded replies without waiting
+        # for stdin (a real server can be blocked while writing stdout).
+        deferred: list[bytes] = []
+        self._deferred_replies = deferred
+        try:
+            await stdin.write_record(record)
+        finally:
+            self._deferred_replies = None
+        for reply in deferred:
+            self._send_reverse(stdin, reply)
+
+    def _send_reverse(self, stdin: streams.PipeWriter, record: bytes) -> None:
+        if self.closed or stdin.is_closing():
+            return
+        deferred = self._deferred_replies
+        if deferred is not None:
+            deferred.append(record)
+        else:
+            # Loss of a later reverse write cannot invalidate the RPC's
+            # already confirmed delivery. Its stdout reply still owns it.
+            with contextlib.suppress(OSError):
+                stdin.write(record)
 
     async def _watch_exit(self, process, replies: asyncio.Task[None]) -> None:
         try:
@@ -218,10 +239,8 @@ class McpStdioClient:
                 message = mcp_messages.decode(line)
                 if "method" in message:
                     reply = mcp_messages.reverse_reply(message, initialized=self._initialized)
-                    if reply is not None and not self.closed and not stdin.is_closing():
-                        # Never wait for stdin from the stdout owner. The
-                        # message limit bounds reverse writes between replies.
-                        stdin.write(_record(reply))
+                    if reply is not None:
+                        self._send_reverse(stdin, _record(reply))
                     continue
                 pending = self._pending
                 if (pending is None or pending.response.done()
@@ -245,7 +264,13 @@ class McpStdioClient:
         pending = _PendingRequest(number, asyncio.get_running_loop().create_future())
 
         async def exchange() -> dict[str, object]:
-            await self._send(frame, request=pending)
+            try:
+                await self._send(frame, request=pending)
+            except OSError:
+                # A matching reply is also proof of delivery if stdout wins
+                # over the asynchronous write/close notification.
+                if not pending.response.done():
+                    raise
             return await pending.response
 
         try:

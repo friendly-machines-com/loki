@@ -148,12 +148,55 @@ class StdioApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mcp_profiles.profile_from_metadata(configured.to_metadata()), configured)
 
 
+class StdioWriteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_incomplete_write_fails_but_late_input_close_leaves_reply_intact(self):
+        for delivered in [False, True]:
+            queued = asyncio.Event()
+            messages = asyncio.Queue()
+            pipe = mock.Mock(is_closing=mock.Mock(return_value=False), get_write_buffer_size=mock.Mock(return_value=20))
+            transport = mock.Mock(get_pipe_transport=mock.Mock(side_effect=lambda fd: pipe if fd == 0 else None))
+            protocol = streams.ProcessProtocol()
+            protocol.connection_made(transport)
+
+            def write(_record):
+                protocol.pause_writing()
+                queued.set()
+
+            pipe.write.side_effect = write
+            process = SimpleNamespace(
+                stdin=protocol.stdin, stdout=streams.BufferedReader(messages.get),
+                stderr=streams.BufferedReader(mock.AsyncMock(return_value=b"")),
+                returncode=None, aclose=mock.AsyncMock(),
+            )
+            client = mcp_stdio_clients.McpStdioClient(approval([sys.executable], os.getcwd()), mock.AsyncMock(return_value=process))
+            with self.subTest(delivered=delivered), mock.patch.object(mcp_stdio_clients, "sys", SimpleNamespace(platform="linux")):
+                try:
+                    await client._launch(lambda: False)
+                    async with running_fixture_task(client._call("tools/call", {}, lambda: False)) as call:
+                        await observe_fixture(queued.wait(), call)
+                        if not delivered:
+                            # The process and stdout are still open after this
+                            # asynchronous failure of the queued frame.
+                            protocol.pipe_connection_lost(0, BrokenPipeError("fixture write failed"))
+                            with self.assertRaisesRegex(mcp_messages.McpError, "write failed; the request was not repeated"):
+                                await call
+                        else:
+                            pipe.get_write_buffer_size.return_value = 0
+                            protocol.resume_writing()
+                            protocol.pipe_connection_lost(0, None)
+                            request = json.loads(pipe.write.call_args.args[0])
+                            messages.put_nowait(mcp_messages.encode({"jsonrpc": "2.0", "id": request["id"], "result": {}}) + b"\n")
+                            self.assertEqual(await call, {})
+                finally:
+                    await client.aclose()
+
+
 class WindowsStdioExitTests(unittest.IsolatedAsyncioTestCase):
     async def test_job_stop_leaves_the_reply_reader_running(self):
         messages = asyncio.Queue()
         sent, exited, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        stdin = mock.Mock(drain=mock.AsyncMock(), is_closing=mock.Mock(return_value=False))
-        stdin.write.side_effect = lambda _record: sent.set()
+        stdin = mock.Mock(drain=mock.AsyncMock(), is_closing=mock.Mock(return_value=False),
+                          write_record=mock.AsyncMock(side_effect=lambda _record: sent.set()))
         process = SimpleNamespace(
             stdin=stdin, stdout=streams.BufferedReader(messages.get),
             stderr=streams.BufferedReader(mock.AsyncMock(return_value=b"")),
@@ -173,7 +216,7 @@ class WindowsStdioExitTests(unittest.IsolatedAsyncioTestCase):
                     await observe_fixture(stopped.wait(), call)
                     self.assertTrue(client.closed)
                     self.assertFalse(call.done(), "leader exit is not a reply")
-                    request = json.loads(stdin.write.call_args.args[0])
+                    request = json.loads(stdin.write_record.await_args.args[0])
                     messages.put_nowait(mcp_messages.encode({"jsonrpc": "2.0", "id": request["id"], "result": {}}) + b"\n")
                     messages.put_nowait(b"")
                     self.assertEqual(await call, {})

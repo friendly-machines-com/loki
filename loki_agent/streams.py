@@ -77,9 +77,39 @@ class PipeWriter:
     def __init__(self, transport, protocol):
         self.transport = transport
         self._protocol = protocol
+        self._record: asyncio.Future[None] | None = None
 
     def write(self, data):
         self.transport.write(data)
+
+    async def write_record(self, data: bytes) -> None:
+        """Confirm one MCP frame; the caller must defer later writes until it returns.
+
+        Ordinary drain() only observes backpressure and may return with queued
+        bytes. Zero-buffer flow notification settles this frame synchronously
+        in the transport callback, before a later pipe close can replace it.
+        """
+        if self._record is not None:
+            raise RuntimeError('pipe already has a record to confirm')
+        if self.is_closing():
+            raise ConnectionResetError('pipe is closed')
+        self.transport.set_write_buffer_limits(high=0, low=0)
+        receipt = asyncio.get_running_loop().create_future()
+        self._record = receipt
+        try:
+            self.write(data)
+            if not self.is_closing() and self.transport.get_write_buffer_size() == 0:
+                self._finish_record(None)
+            await receipt
+        finally:
+            self._record = None
+            if not receipt.done():
+                receipt.cancel()
+
+    def _finish_record(self, error):
+        receipt = self._record
+        if receipt is not None:
+            _closed(receipt, error)
 
     async def drain(self):
         if self.transport.is_closing():
@@ -153,8 +183,7 @@ class ProcessProtocol(asyncio.SubprocessProtocol):
 
     def pipe_connection_lost(self, fd, error):
         if fd == 0:
-            _closed(self._stdin_closed, error)
-            self._writable.set()
+            self._lose_stdin(error)
         else:
             chunks = self._read_pipes.pop(fd, None)
             if chunks is not None:
@@ -196,12 +225,21 @@ class ProcessProtocol(asyncio.SubprocessProtocol):
         self._writable.clear()
 
     def resume_writing(self):
+        stdin = self.stdin
+        if stdin is not None:
+            stdin._finish_record(None)
+        self._writable.set()
+
+    def _lose_stdin(self, error):
+        stdin = self.stdin
+        if stdin is not None:
+            stdin._finish_record(error if error is not None else ConnectionResetError('pipe closed before write completed'))
+        _closed(self._stdin_closed, error)
         self._writable.set()
 
     def connection_lost(self, error):
         _closed(self.closed, error)
-        _closed(self._stdin_closed, error)
-        self._writable.set()
+        self._lose_stdin(error)
 
 
 class Process:
