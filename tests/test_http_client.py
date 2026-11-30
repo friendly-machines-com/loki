@@ -467,8 +467,8 @@ class HttpClientRequestTests(unittest.TestCase):
             b"X-Test: two\r\n"
             b"\r\n"
             b"3\r\nabc\r\n"
-            b"4;ext=value\r\ndefg\r\n"
-            b"0\r\n\r\n"
+            b"4;ext=\"one;two\"\r\ndefg\r\n"
+            b"0\r\nX-Trailer: complete\r\n\r\n"
         ])
 
         with PatchedOpenConnection(connector):
@@ -502,6 +502,31 @@ class HttpClientRequestTests(unittest.TestCase):
                      b"HTTP/1.1 99", b"HTTP/1.1 600", b"HTTP/1.1 20\xb2 OK"]:
             with self.subTest(line=line):
                 asyncio.run(scenario(line))
+
+    def test_both_body_readers_require_valid_wire_framing(self):
+        url = "https://example.test/"
+        status = b"HTTP/1.1 200 Fixture\r\n"
+        chunked = status + b"Transfer-Encoding: chunked\r\n\r\n"
+
+        async def scenario(packet, diagnostic):
+            connector = FakeConnector([packet] * 2)
+            with PatchedOpenConnection(connector):
+                with self.assertRaisesRegex(OSError, diagnostic):
+                    await http_client.async_http_request("GET", url)
+                with self.assertRaisesRegex(OSError, diagnostic):
+                    async with http_client.async_http_stream("GET", url) as response:
+                        async for _chunk in response.body:
+                            pass
+            self.assertTrue(all(writer.closed for writer in connector.writers))
+
+        for packet, diagnostic in [
+                [status + b"X-Note : fixture\r\n\r\n", "invalid HTTP header field"],
+                [chunked + b"3 \r\nabc\r\n0\r\n\r\n", "invalid HTTP chunk size"],
+                [chunked + b'1;note="unfinished\r\nx\r\n0\r\n\r\n', "invalid HTTP chunk size"],
+                [chunked + b"0\r\nX-Note : fixture\r\n\r\n", "invalid HTTP header field"],
+        ]:
+            with self.subTest(diagnostic=diagnostic):
+                asyncio.run(scenario(packet, diagnostic))
 
     def test_valid_status_without_reason_on_http_1_0(self):
         connector = FakeConnector([b"HTTP/1.0 204\r\n\r\n"])

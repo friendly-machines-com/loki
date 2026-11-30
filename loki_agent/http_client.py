@@ -36,6 +36,16 @@ HTTP_MAX_RESPONSE_BYTES = 50 * 1024 * 1024
 # headers remain caller-owned and therefore cannot silently fork Loki's name.
 APPLICATION_USER_AGENT = f"loki/{__version__}"
 
+# Both body readers consume the same HTTP/1 wire grammar. Normalized headers
+# can support a caller's framing policy, but cannot validate the original syntax.
+_TOKEN = rb"[!#$%&'*+.^_`|~A-Za-z0-9-]+"
+_FIELD_LINE = re.compile(rb"(?P<name>" + _TOKEN + rb"):(?P<value>[\t\x20-\x7e\x80-\xff]*)\r?\n")
+_QUOTED_STRING = rb'"(?:[\t\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
+_CHUNK_LINE = re.compile(
+    rb"(?P<size>[0-9A-Fa-f]+)(?:[ \t]*;[ \t]*" + _TOKEN
+    + rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN + rb"|" + _QUOTED_STRING + rb"))?)*\r\n"
+)
+
 
 # Errno values for which retrying is safe: the failure is transport-level and
 # the server is unlikely to have processed the request. HTTP-parsing OSErrors
@@ -182,16 +192,7 @@ class HttpBodyStream:
 
     async def _iterate_chunked(self):
         while True:
-            line = await self._read(self.reader.readline())
-            if not line:
-                raise OSError("unexpected EOF in chunked HTTP response")
-            size_text = line.split(b";", 1)[0].strip()
-            try:
-                size = int(size_text, 16)
-            except ValueError:
-                raise OSError(f"invalid chunk size {size_text!r}")
-            if size < 0:
-                raise OSError(f"invalid chunk size {size_text!r}")
+            size = _chunk_size(await self._read(self.reader.readline()))
             if size == 0:
                 await _read_chunk_trailers(lambda: self._read(self.reader.readline()))
                 return
@@ -234,17 +235,26 @@ def _validate_header_line(name, value):
         raise ValueError(f"invalid HTTP header value for {name!r}")
 
 
+def _read_field(line: bytes) -> tuple[str, str]:
+    match = _FIELD_LINE.fullmatch(line)
+    if match is None:
+        raise OSError("invalid HTTP header field")
+    name = match.group("name").decode("ascii").lower()
+    value = match.group("value").strip(b" \t").decode("iso-8859-1")
+    return name, value
+
+
 async def _read_response_head(reader: asyncio.StreamReader) -> tuple[int, str, dict[str, str]]:
     status_line = await reader.readline()
     if not status_line:
         raise OSError("empty HTTP response")
     # Both body readers need the same wire check. An int status cannot tell
     # the caller which version or spelling we accepted to produce it.
-    match = re.fullmatch(rb"HTTP/1\.[01] ([1-5][0-9]{2})(?: ([\t\x20-\x7e\x80-\xff]*))?\r?\n", status_line)
+    match = re.fullmatch(rb"HTTP/1\.[01] (?P<status>[1-5][0-9]{2})(?: (?P<reason>[\t\x20-\x7e\x80-\xff]*))?\r?\n", status_line)
     if match is None:
         raise OSError("invalid HTTP status line")
-    status = int(match.group(1))
-    reason = (match.group(2) or b"").decode('iso-8859-1')
+    status = int(match.group("status"))
+    reason = (match.group("reason") or b"").decode('iso-8859-1')
     total = len(status_line)
     headers: dict[str, str] = {}
     while True:
@@ -256,10 +266,8 @@ async def _read_response_head(reader: asyncio.StreamReader) -> tuple[int, str, d
             raise OSError("HTTP headers too large")
         if line in [b'\r\n', b'\n']:
             return status, reason, headers
-        name, separator, value = line.decode('iso-8859-1').partition(':')
-        if separator:
-            key, value = name.strip().lower(), value.strip()
-            headers[key] = headers[key] + ', ' + value if key in headers else value
+        name, value = _read_field(line)
+        headers[name] = headers[name] + ', ' + value if name in headers else value
 
 
 def require_plain_response(_status: int, headers: dict[str, str]) -> None:
@@ -310,6 +318,15 @@ async def _read_content_length(reader: asyncio.StreamReader, length: int,
     return body, truncated
 
 
+def _chunk_size(line: bytes) -> int:
+    if not line:
+        raise OSError("unexpected EOF in chunked HTTP response")
+    match = _CHUNK_LINE.fullmatch(line)
+    if match is None:
+        raise OSError("invalid HTTP chunk size or extension")
+    return int(match.group("size"), 16)
+
+
 async def _read_chunk_trailers(readline):
     trailer_bytes = 0
     while True:
@@ -321,22 +338,14 @@ async def _read_chunk_trailers(readline):
             raise OSError("HTTP response trailers too large")
         if trailer in [b"\r\n", b"\n"]:
             return
+        _read_field(trailer)
 
 
 async def _read_chunked_body(reader: asyncio.StreamReader, max_bytes: int) -> tuple[bytes, bool]:
     chunks = []
     total = 0
     while True:
-        line = await reader.readline()
-        if not line:
-            raise OSError("unexpected EOF in chunked HTTP response")
-        size_text = line.split(b';', 1)[0].strip()
-        try:
-            size = int(size_text, 16)
-        except ValueError:
-            raise OSError(f"invalid chunk size {size_text!r}")
-        if size < 0:
-            raise OSError(f"invalid chunk size {size_text!r}")
+        size = _chunk_size(await reader.readline())
         if size == 0:
             await _read_chunk_trailers(reader.readline)
             return b''.join(chunks), False

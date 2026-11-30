@@ -12,6 +12,7 @@ import urllib.parse
 from dataclasses import replace
 from unittest import mock
 
+from test_http_client import FakeConnector
 from test_mcp import WirePeer, profile, response, rpc_response
 from loki_agent import authentication_commands, authentications, credential_capabilities, credential_storages
 from loki_agent import credential_supervisors, http_challenges, http_client, mcp_authorizations, mcp_clients, mcp_profiles, mcp_tools, oauth_logins
@@ -742,13 +743,14 @@ class OAuthToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer.requests[-1]["headers"]["authorization"], "Bearer fixture-access-after-rotation")
 
     async def test_oauth_does_not_accept_ambiguous_token_response_framing(self):
-        token_reply = json_response(TOKEN_URL, {"token_type": "Bearer", "access_token": "fixture-access"})
-        token_reply.headers.update({"content-length": str(len(token_reply.body)), "transfer-encoding": "chunked"})
         grant = mcp_profiles.McpOAuthGrant("f" * 32, 1, "active", TOKEN_URL, tokens())
-        request = mock.AsyncMock(return_value=token_reply)
-        with self.assertRaises(authentications.RefreshIndeterminateError):
-            await mcp_authorizations.refresh(profile(auth="oauth"), settings(), grant, request=request)
-        self.assertIs(request.await_args.kwargs["on_response_headers"], http_client.require_plain_response)
+        connector = FakeConnector([b"HTTP/1.1 200 Fixture\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"])
+        with mock.patch.object(http_client.asyncio, "open_connection", new=connector.open_connection):
+            with self.assertRaises(authentications.RefreshTransientError) as refused:
+                await mcp_authorizations.refresh(profile(auth="oauth"), settings(), grant)
+        self.assertTrue(refused.exception.request_may_have_been_sent)
+        writer, = connector.writers
+        self.assertTrue(writer.closed)
 
     async def test_buffered_oauth_reader_bounds_declared_chunk_before_allocating(self):
         reader = asyncio.StreamReader()

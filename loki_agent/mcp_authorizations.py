@@ -35,10 +35,10 @@ def _json(response, purpose):
     if response.truncated or response.header("content-type").split(";", 1)[0].strip().lower() != "application/json":
         raise OAuthLoginError(f"Invalid MCP {purpose} response")
 
+    # The shared HTTP reader already checked framing before consuming the body.
     try:
-        http_client.require_plain_response(response.status, response.headers)
         value = mcp_messages.decode_json(response.body)
-    except (OSError, mcp_messages.McpError):
+    except mcp_messages.McpError:
         raise OAuthLoginError(f"Invalid MCP {purpose} response") from None
     if not isinstance(value, dict):
         raise OAuthLoginError(f"Invalid MCP {purpose} response")
