@@ -27,6 +27,7 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 
 from .lifetimes import finish_cleanup
 from . import streams
@@ -74,6 +75,22 @@ def release_group(process):
         close = getattr(process, 'close_family', None)
         if close is not None:
             close()
+
+
+class GroupRetirementError(OSError):
+    """The native owner could not attest to stopping its process group."""
+
+
+async def retire_guarded_process(process: streams.Process, stop: Callable[[], None] | None = None) -> None:
+    # Both the published owner and startup rollback must observe the same
+    # guardian result. Rollback may have closed its stop pipe during creation.
+    try:
+        if stop is not None:
+            stop()
+        if await process.wait() != 0:
+            raise GroupRetirementError(errno.EIO, "MCP process group cleanup failed")
+    finally:
+        await process.aclose()
 
 
 async def create_posix_process(*command, on_cancel=None, after_spawn=None, stop_unpublished_group=None,
@@ -144,14 +161,13 @@ async def create_posix_process(*command, on_cancel=None, after_spawn=None, stop_
                         selected_process = await creation
                     except (asyncio.CancelledError, Exception):
                         return
+                if stop_unpublished_group is not None:
+                    await retire_guarded_process(selected_process)
+                    return
                 try:
-                    # The target may already have execed and forked before
-                    # startup publication. Only a group created by this launch
-                    # is ours to retire; hooks otherwise keep their direct-child
-                    # lifetime contract.
-                    if stop_unpublished_group is not None:
-                        await selected_process.wait()
-                    elif options.get('start_new_session'):
+                    # Only a group created by the ordinary launch is ours to
+                    # retire; hooks otherwise keep their direct-child lifetime.
+                    if options.get('start_new_session'):
                         try:
                             os.killpg(selected_process.pid, signal.SIGKILL)
                         except ProcessLookupError:

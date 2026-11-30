@@ -200,7 +200,7 @@ class WindowsStdioExitTests(unittest.IsolatedAsyncioTestCase):
         process = SimpleNamespace(
             stdin=stdin, stdout=streams.BufferedReader(messages.get),
             stderr=streams.BufferedReader(mock.AsyncMock(return_value=b"")),
-            returncode=None, wait=exited.wait, aclose=mock.AsyncMock(),
+            returncode=None, wait=exited.wait, aclose=mock.AsyncMock(), close_pipes=mock.Mock(),
         )
         client = mcp_stdio_clients.McpStdioClient(approval([sys.executable], os.getcwd()), mock.AsyncMock(return_value=process))
         with mock.patch.object(mcp_stdio_clients, "sys", new=SimpleNamespace(platform="win32")), \
@@ -225,6 +225,31 @@ class WindowsStdioExitTests(unittest.IsolatedAsyncioTestCase):
             stop.assert_called_once_with(process, None, host_process.FORCE)
             release.assert_called_once_with(process)
             process.aclose.assert_awaited_once()
+
+    async def test_failed_job_stop_reports_now_and_keeps_the_same_job_for_retry(self):
+        profile = approval([sys.executable], os.getcwd())
+        owner = mcp_tools.McpConnections({"local": profile}, mock.AsyncMock(), lambda: True)
+        client = mcp_stdio_clients.McpStdioClient(profile, mock.AsyncMock())
+        process = mock.Mock(returncode=None, wait=mock.AsyncMock(), aclose=mock.AsyncMock())
+        client._process = process
+        with mock.patch.object(mcp_stdio_clients, "sys", new=SimpleNamespace(platform="win32")), \
+                mock.patch.object(host_process, "signal_group", side_effect=[OSError("fixture stop failed"), None]) as stop, \
+                mock.patch.object(host_process, "group_exists", return_value=False) as exists, \
+                mock.patch.object(host_process, "release_group") as release:
+            owner._retire(client)
+            with self.assertRaisesRegex(mcp_messages.McpError, "Could not finish closing"):
+                await owner.settle()
+            process.close_pipes.assert_called_once()
+            process.wait.assert_not_awaited()
+            process.aclose.assert_not_awaited()
+            exists.assert_not_called()
+            release.assert_not_called()
+            self.assertTrue(owner.disconnect("local"))
+            await owner.settle()
+            self.assertEqual(stop.call_args_list, [mock.call(process, None, host_process.FORCE)] * 2)
+            process.aclose.assert_awaited_once()
+            release.assert_called_once_with(process)
+            self.assertFalse(owner.disconnect("local"))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux restricted child launch and process groups")
@@ -259,11 +284,14 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         self.processes.append(process)
         return process
 
-    def owner(self, *, port=0):
+    def owner(self, *, port=0, report_cleanup_failure=None):
         profile = approval([sys.executable, self.script, self.marker, "literal; $HOME", str(self.loan), str(port),
                             str(self.loan_facts.st_dev), str(self.loan_facts.st_ino)], self.workspace)
         session = sessions.Session()
-        owner = mcp_tools.McpConnections({"local": profile}, mock.AsyncMock(), lambda: session.active, create_exec=self.spawn)
+        owner = mcp_tools.McpConnections(
+            {"local": profile}, mock.AsyncMock(), lambda: session.active,
+            create_exec=self.spawn, report_cleanup_failure=report_cleanup_failure,
+        )
         session.mcp_connections = owner
         self.addAsyncCleanup(session.close_state)
         return owner, session
@@ -288,25 +316,41 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.processes[0].returncode)
         self.assertFalse((await entry["async_handler"]({}, extra_context={}))["ok"])
 
-    async def test_written_reply_is_delivered_after_the_guardian_exits(self):
-        owner, session = self.owner()
-        await owner.connect("local", lambda: False)
+    async def _final_reply(self, owner):
         entry = next(iter(owner.tool_entries().values()))
         process = self.processes[0]
         pipe = process._process._transport.get_pipe_transport(1)
         # Keep the bytes in the real pipe until the process observer has run.
         pipe.pause_reading()
-        try:
-            async with running_fixture_task(entry["async_handler"]({"query": "reply-and-exit"}, extra_context={})) as call:
-                await observe_fixture(process.wait(), call)
-                self.assertFalse(owner.tool_entries())
-                pipe.resume_reading()
-                result = await call
-                self.assertTrue(result["ok"], result)
-                self.assertEqual(result["content"], "final fixture")
-        finally:
-            await session.close_state()
-        self.assertEqual(process.returncode, 0, "guardian completed despite the target's nonzero exit")
+        async with running_fixture_task(entry["async_handler"]({"query": "reply-and-exit"}, extra_context={})) as call:
+            await observe_fixture(process.wait(), call)
+            self.assertFalse(owner.tool_entries())
+            pipe.resume_reading()
+            result = await call
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["content"], "final fixture")
+
+    async def test_written_reply_is_delivered_after_the_guardian_exits(self):
+        owner, _session = self.owner()
+        await owner.connect("local", lambda: False)
+        await self._final_reply(owner)
+        self.assertEqual(self.processes[0].returncode, 0, "guardian completed despite the target's nonzero exit")
+
+    async def test_failed_cleanup_is_reported_separately_from_a_valid_final_reply(self):
+        report = mock.Mock()
+        owner, session = self.owner(report_cleanup_failure=report)
+        await owner.connect("local", lambda: False)
+        process = self.processes[0]._process
+        wait = process.wait
+
+        async def failed_cleanup():
+            await wait()
+            return 2
+
+        with mock.patch.object(process, "wait", new=failed_cleanup):
+            await self._final_reply(owner)
+        await session.close_state()
+        report.assert_called_once_with("local")
 
     async def test_retirement_reports_a_failed_guardian_outcome(self):
         owner, _session = self.owner()
@@ -372,25 +416,35 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
             stop.assert_called_once()
             reap.assert_called_once_with(123, 0)
 
-    async def test_revoking_unpublished_stdio_closes_its_owner_without_numeric_signal(self):
-        checks = 0
+    async def test_revoking_unpublished_stdio_reports_the_guardian_outcome_without_numeric_signal(self):
+        wait = streams.Process.wait
+        for expected in [mcp_messages.McpCancelled, host_process.GroupRetirementError]:
+            checks = 0
 
-        def admitted():
-            nonlocal checks
-            checks += 1
-            if checks == 2:
-                raise mcp_messages.McpCancelled("fixture revocation before publication")
+            def admitted():
+                nonlocal checks
+                checks += 1
+                if checks == 2:
+                    raise mcp_messages.McpCancelled("fixture revocation before publication")
 
-        with mock.patch.object(host_process.os, "killpg", wraps=os.killpg) as runtime_killpg:
-            with self.assertRaisesRegex(mcp_messages.McpCancelled, "before publication"):
-                await self.spawn(
-                    sys.executable, "-c", "import sys; sys.stdin.read()",
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    owned_group=True, before_resume=admitted, **host_process.spawn_kwargs(),
-                )
-            runtime_killpg.assert_not_called()
-        self.assertEqual(checks, 2)
-        self.assertEqual(self.processes, [])
+            async def observe_outcome(process):
+                result = await wait(process)
+                # The real guard still retires the server and pipes; substitute
+                # only whether it could confirm that work to the caller.
+                return 2 if expected is host_process.GroupRetirementError else result
+
+            with self.subTest(expected=expected), \
+                    mock.patch.object(streams.Process, "wait", new=observe_outcome), \
+                    mock.patch.object(host_process.os, "killpg", wraps=os.killpg) as runtime_killpg:
+                with self.assertRaises(expected):
+                    await self.spawn(
+                        sys.executable, "-c", "import sys; sys.stdin.read()",
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        owned_group=True, before_resume=admitted, **host_process.spawn_kwargs(),
+                    )
+                runtime_killpg.assert_not_called()
+                self.assertEqual(checks, 2)
+                self.assertEqual(self.processes, [])
 
     async def test_launch_without_all_pipes_is_retired_before_catalog_publication(self):
         native = self.spawn

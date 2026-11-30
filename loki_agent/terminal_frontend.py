@@ -789,6 +789,10 @@ def _report_mcp_scopes(server_id, scopes):
     _print_text_line(f"MCP scopes required for {server_id}: ", ", ".join(repr(scope) for scope in sorted(scopes)), file=sys.stderr)
 
 
+def _report_mcp_cleanup_failure(server_id: str) -> None:
+    _print_text_line("Could not finish closing MCP stdio server: ", server_id, file=sys.stderr)
+
+
 async def _run_mcp_command(command_text, reader):
     # Connect/disconnect are foreground actions, not monitor commands: a
     # catalog change must not interleave with a turn using its handlers.
@@ -2187,6 +2191,7 @@ async def _run_credential_runtime(
             session.mcp_connections = mcp_tools.McpConnections(
                 profiles, runtime.credential_client, lambda: session.active,
                 create_exec=create_exec, report_scopes=_report_mcp_scopes,
+                report_cleanup_failure=_report_mcp_cleanup_failure,
             )
         completed, result = await runtime.run(_run_frontend(args))
         return result if completed else 1

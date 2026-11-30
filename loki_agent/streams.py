@@ -270,15 +270,19 @@ class Process:
     def kill(self):
         self._transport.kill()
 
+    def close_pipes(self) -> None:
+        # Windows MCP must be able to abandon I/O after a refused Job stop
+        # without closing the transport, which would try to kill the leader.
+        # Never flush abandoned stdin or wait for a descendant's output EOF.
+        with ExitStack() as cleanup:
+            for fd in [2, 1, 0]:
+                pipe = self._transport.get_pipe_transport(fd)
+                if pipe is not None and not pipe.is_closing():
+                    cleanup.callback(pipe.abort if fd == 0 else pipe.close)
+
     def close(self):
-        # Explicit retirement discards pending stdin and descendant-held output;
-        # normal completion retains the transport's ordinary flush semantics.
         try:
-            with ExitStack() as cleanup:
-                for fd in [2, 1, 0]:
-                    pipe = self._transport.get_pipe_transport(fd)
-                    if pipe is not None and not pipe.is_closing():
-                        cleanup.callback(pipe.abort if fd == 0 else pipe.close)
+            self.close_pipes()
         finally:
             self._transport.close()
 

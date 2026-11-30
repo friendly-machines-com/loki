@@ -173,12 +173,13 @@ class _Connection:
 
 
 class McpConnections:
-    def __init__(self, profiles, authority, owner_active, *, create_exec=None, report_scopes=None):
+    def __init__(self, profiles, authority, owner_active, *, create_exec=None, report_scopes=None, report_cleanup_failure=None):
         self._profiles = dict(profiles)
         self._authority = authority
         self._owner_active = owner_active
         self._create_exec = create_exec
         self._report_scopes = report_scopes
+        self._report_cleanup_failure = report_cleanup_failure
         self._connections: dict[str, _Connection] = {}
         # A transcript replacement or reconnect doesn't revoke a peer's
         # memory. Keep bounded reflection protection at runtime scope.
@@ -211,7 +212,7 @@ class McpConnections:
     def disconnect(self, name):
         connection = self._connections.pop(name, None)
         if connection is None:
-            return False
+            return any(client.profile.server_id == name for client in self._retiring)
         self._retire(connection.client)
         return True
 
@@ -226,8 +227,12 @@ class McpConnections:
         retiring = self._retiring.copy()
         if not retiring:
             return
-        self._retiring.difference_update(retiring)
-        results = await finish_cleanup(asyncio.gather(*(client.aclose() for client in retiring), return_exceptions=True))
+        try:
+            results = await finish_cleanup(asyncio.gather(*(client.aclose() for client in retiring), return_exceptions=True))
+        finally:
+            # Failed Windows stops keep native authority for an explicit
+            # retry. POSIX guardian loss, in contrast, leaves no handle to retry.
+            self._retiring.difference_update(client for client in retiring if client.retired)
         if any(isinstance(result, BaseException) for result in results):
             raise McpError("Could not finish closing a local MCP server")
 
@@ -248,7 +253,9 @@ class McpConnections:
         if isinstance(profile, mcp_profiles.McpStdioProfile):
             if self._create_exec is None:
                 raise McpError("Local MCP servers require an interactive terminal runtime")
-            client = mcp_stdio_clients.McpStdioClient(profile, self._create_exec)
+            client = mcp_stdio_clients.McpStdioClient(
+                profile, self._create_exec, report_cleanup_failure=self._report_cleanup_failure,
+            )
         else:
             protected = self._http_secrets.setdefault(profile.binding_id, mcp_clients.McpResponseSecrets())
             client = mcp_clients.McpHttpClient(profile, self._authority, secrets=protected)

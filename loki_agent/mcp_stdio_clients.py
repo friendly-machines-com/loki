@@ -49,9 +49,10 @@ class _PendingRequest:
 class McpStdioClient:
     uses_parameter_headers = False
 
-    def __init__(self, profile: mcp_profiles.McpStdioProfile, create_exec):
+    def __init__(self, profile: mcp_profiles.McpStdioProfile, create_exec, *, report_cleanup_failure: Callable[[str], None] | None = None):
         self.profile = profile
         self._create_exec = create_exec
+        self._report_cleanup_failure = report_cleanup_failure
         self._process = None
         self._observers: list[asyncio.Task[None]] = []
         self._retirement: asyncio.Task[None] | None = None
@@ -87,40 +88,66 @@ class McpStdioClient:
             self._retirement = retirement
             retirement.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
 
-    async def aclose(self):
+    @property
+    def retired(self) -> bool:
+        """No published process remains for the connection owner to stop."""
+        return self._process is None
+
+    def _notify_cleanup_failure(self) -> None:
+        if self._report_cleanup_failure is not None:
+            with contextlib.suppress(OSError):
+                self._report_cleanup_failure(self.profile.server_id)
+
+    async def aclose(self) -> None:
         self.close()
         retirement = self._retirement
         if retirement is not None:
             try:
                 await finish_cleanup(retirement)
             except (OSError, RuntimeError):
+                # This caller observes the failed attempt. If a Windows Job
+                # handle remains, another disconnect may retry that same job.
+                if self._retirement is retirement:
+                    self._retirement = None
                 raise McpError("Could not finish closing the MCP stdio server") from None
 
     async def _retire(self, process, replies: asyncio.Task[None] | None) -> None:
         try:
-            # Windows owns the kernel Job Object. POSIX aclose instead owns
-            # the guardian's stop pipe; the runtime never signals its PGID.
-            if sys.platform == "win32":
-                try:
-                    host_process.signal_group(process, None, host_process.FORCE)
-                except ProcessLookupError:
-                    pass
-                if replies is not None:
-                    # On leader exit stop the job first, then let stdout read
-                    # through EOF. Explicit close cancels that same reader.
-                    await asyncio.gather(replies, return_exceptions=True)
-        finally:
-            try:
+            if sys.platform != "win32":
+                # The guardian, not the runtime, owns POSIX group signalling.
                 self.close()
                 try:
                     await process.aclose()
-                    if sys.platform == "win32":
-                        while host_process.group_exists(process, None):
-                            await asyncio.sleep(0.05)
                 finally:
-                    await asyncio.gather(*self._observers, return_exceptions=True)
-            finally:
+                    self._process = None
+                return
+
+            try:
+                host_process.signal_group(process, None, host_process.FORCE)
+            except ProcessLookupError:
+                pass  # A job already empty needs no stop.
+            except (OSError, RuntimeError):
+                # Retire local I/O, not the native owner, and don't wait for
+                # processes we have no evidence were stopped.
+                process.close_pipes()
+                raise
+            if replies is not None:
+                # On leader exit stop the job first, then let stdout read
+                # through EOF. Explicit close cancels that same reader.
+                await asyncio.gather(replies, return_exceptions=True)
+            self.close()
+            process.close_pipes()
+            await process.wait()  # Reap before aclose can try another stop.
+            await process.aclose()
+            while host_process.group_exists(process, None):
+                await asyncio.sleep(0.05)
+            try:
                 host_process.release_group(process)
+            finally:
+                self._process = None
+        finally:
+            self.close()
+            await asyncio.gather(*self._observers, return_exceptions=True)
 
     async def _wait(self, operation: Coroutine[Any, Any, _Result], cancel_check: Callable[[], bool]) -> _Result:
         try:
@@ -140,11 +167,17 @@ class McpStdioClient:
         async def acquire():
             # Acquire before returning across a cancellation race. A pending
             # native start that never returns is retired by the launcher.
-            process = await self._create_exec(
-                *self.profile.argv, cwd=self.profile.cwd, env=_environment(), close_fds=True,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                owning=False, owned_group=True, before_resume=admitted, **host_process.spawn_kwargs(),
-            )
+            try:
+                process = await self._create_exec(
+                    *self.profile.argv, cwd=self.profile.cwd, env=_environment(), close_fds=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    owning=False, owned_group=True, before_resume=admitted, **host_process.spawn_kwargs(),
+                )
+            except host_process.GroupRetirementError:
+                # The cancellation gate can discard the launch result, but a
+                # failed rollback is a separate terminal diagnostic.
+                self._notify_cleanup_failure()
+                raise
             self._process = process
             admitted()
 
@@ -305,4 +338,9 @@ class McpStdioClient:
             return await self._call("tools/call", {"name": name, "arguments": arguments}, cancel_check)
         finally:
             if self.closed:
-                await self.aclose()
+                try:
+                    await self.aclose()
+                except McpError:
+                    # The operation's result (or cancellation) has already
+                    # been decided. Report native cleanup only to the owner.
+                    self._notify_cleanup_failure()

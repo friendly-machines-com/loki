@@ -16,7 +16,7 @@ import os
 import signal
 import sys
 
-from . import host_ipc, process_groups, streams
+from . import host_ipc, host_process, process_groups, streams
 from .arguments import abstract_unix_launch_args, read_abstract_unix_launch_args
 from .lifetimes import finish_cleanup
 
@@ -91,22 +91,10 @@ class _OwnedPosixProcess:
         return await self._process.wait()
 
     async def aclose(self) -> None:
-        async def retire():
-            try:
-                self._stop.close()
-                # Only the guardian can attest to signalling and reaping
-                # while the original group identity is still pinned.
-                if await self._process.wait() != 0:
-                    raise OSError(errno.EIO, 'MCP process group cleanup failed')
-            finally:
-                await self._process.aclose()
-
-        await finish_cleanup(retire())
+        await finish_cleanup(host_process.retire_guarded_process(self._process, self._stop.close))
 
 
 async def create_exec(tool_command, state_directory, command, *, allow_abstract_unix, owned_group=False, **options):
-    from . import host_process
-
     if not command:
         raise ValueError('command must not be empty')
     # These options would replace/reinterpret the first exec, which must be
