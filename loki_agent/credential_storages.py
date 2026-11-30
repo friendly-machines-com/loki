@@ -347,6 +347,13 @@ def _mcp_grant_from_record(record: object) -> mcp_profiles.McpOAuthGrant:
     )
 
 
+def _check_mcp_token_roles(tokens: mcp_profiles.McpOAuthTokens, previous: mcp_profiles.McpOAuthTokens | None) -> None:
+    # Shape validation covers one response. Both login and refresh must also
+    # keep already known issuer-only secrets out of resource access (and vice versa).
+    if previous is not None and (tokens.access_token == previous.refresh_token or tokens.refresh_token == previous.access_token):
+        raise CredentialStorageError("MCP issuer reused a token in the wrong role")
+
+
 class JsonCredentialStorage:
     """Small, locked, atomically replaced JSON credential database."""
 
@@ -746,17 +753,30 @@ class JsonCredentialStorage:
             self._write_document_at(directory_fd, document)
             return True
 
-    async def store_mcp_login(self, previous, token_endpoint, tokens):
+    async def store_mcp_login(
+            self, previous: mcp_profiles.StoredMcpProfile, token_endpoint: str, tokens: mcp_profiles.McpOAuthTokens,
+    ) -> mcp_profiles.McpOAuthGrant:
         """Commit new consent, without replacing a different profile or login."""
         name = previous.profile.server_id
         async with self._locked_document() as [directory_fd, document]:
             record = self._mcp_records(document).get(name)
             current = self._mcp_record(name, record) if record is not None else None
-            expected_id = previous.grant.grant_id if previous.grant is not None else None
-            actual_id = current.grant.grant_id if current is not None and current.grant is not None else None
-            if (current is None or current.profile != previous.profile or current.oauth != previous.oauth
-                    or current.oauth is None or expected_id != actual_id):
+            if current is None or current.profile != previous.profile or current.oauth != previous.oauth or current.oauth is None:
                 raise CredentialStorageError("MCP approval or sign-in changed; start login again")
+            reviewed = previous.grant
+            latest = current.grant
+            if (reviewed.grant_id if reviewed is not None else None) != (latest.grant_id if latest is not None else None):
+                raise CredentialStorageError("MCP approval or sign-in changed; start login again")
+            # Requesting the union isn't proof that it was granted. A refresh
+            # may finish during browser consent; check both known generations
+            # before replacing the durable grant, while still under the lock.
+            for prior in [reviewed, latest if latest != reviewed else None]:
+                if prior is None:
+                    continue
+                scopes = prior.approved_scopes()
+                if scopes is None or not scopes.issubset(tokens.scopes):
+                    raise CredentialStorageError("MCP issuer did not retain existing scopes; previous grant was not replaced")
+                _check_mcp_token_roles(tokens, prior.tokens)
             grant = mcp_profiles.McpOAuthGrant(secrets.token_hex(16), self._next_revision(document),
                                                "active", token_endpoint, tokens)
             replace(current, grant=grant)  # Validate issuer binding before publication.
@@ -895,6 +915,12 @@ class JsonCredentialStorage:
             tokens = await wait_with_cancel(refresh(previous.profile, previous.oauth, previous.grant), None, check_owner)
             if not isinstance(tokens, mcp_profiles.McpOAuthTokens):
                 raise authentications.RefreshIndeterminateError("MCP refresh returned invalid credentials")
+            prior = previous.grant.active_tokens()
+            _check_mcp_token_roles(tokens, prior)
+            if tokens.refresh_token == prior.refresh_token:
+                # The old refresh token may have been consumed. A repeated
+                # value in the reply does not authorize sending it again.
+                tokens = replace(tokens, refresh_token=None)
         except asyncio.CancelledError:
             # At an IPC owner shutdown delivery is uncertain. The durable
             # marker, even if a second cancellation interrupts cleanup, never

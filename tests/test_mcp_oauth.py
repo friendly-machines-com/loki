@@ -605,6 +605,7 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.storage.load_mcp_profile("docs").grant, self.grant)
         lease = await client.lease(self.approved.credential, RESOURCE, self.grant.generation)
         self.assertEqual(lease.value, "next-access")
+        self.assertFalse(lease.refreshable, "a previously submitted refresh token must not be published again")
         refresh.assert_awaited_once()
 
     async def test_terminal_startup_installs_the_grant_from_its_single_snapshot(self):
@@ -630,6 +631,26 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(runtime_isolation, "close_runtime_process"):
             self.assertEqual(await supervisor.run_terminal_runtime("selected-launcher", []), 0)
 
+    async def test_step_up_only_replaces_the_grant_if_existing_scopes_and_token_roles_are_preserved(self):
+        reviewed = self.storage.load_mcp_profile("docs")
+        latest = await self.storage.mcp_oauth_for_lease(
+            self.approved, self.grant.grant_id, self.grant.generation,
+            refresh=mock.AsyncMock(return_value=tokens("rotated-access", "rotated-refresh")),
+        )
+        expanded = SCOPES | {"docs.extra"}
+        for candidate, message in [
+                [replace(tokens("new-access", "new-refresh"), scopes=frozenset(["docs.extra"])), "retain existing scopes"],
+                [replace(tokens("refresh-one", "new-refresh"), scopes=expanded), "wrong role"],
+                [replace(tokens("new-access", "rotated-access"), scopes=expanded), "wrong role"]]:
+            with self.subTest(message=message), self.assertRaisesRegex(credential_storages.CredentialStorageError, message):
+                await self.storage.store_mcp_login(reviewed, TOKEN_URL, candidate)
+            self.assertEqual(self.storage.load_mcp_profile("docs").grant, latest)
+        saved = await self.storage.store_mcp_login(
+            reviewed, TOKEN_URL, replace(tokens("new-access", "new-refresh"), scopes=expanded),
+        )
+        self.assertEqual(saved.approved_scopes(), expanded)
+        self.assertNotEqual(saved.grant_id, latest.grant_id)
+
     async def test_refresh_sends_grant_only_to_pinned_issuer_and_never_expands_scopes(self):
         request = mock.AsyncMock(return_value=json_response(TOKEN_URL, {"token_type": "Bearer", "access_token": "renewed"}))
         result = await mcp_authorizations.refresh(self.approved, settings(), self.grant, request=request)
@@ -645,12 +666,24 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(authentications.RefreshIndeterminateError):
             await mcp_authorizations.refresh(self.approved, settings(), self.grant, request=request)
 
-    async def test_refresh_cannot_reuse_a_token_in_the_other_role(self):
+    async def test_refresh_cannot_publish_a_token_in_the_other_role(self):
         for access, refresh in [
                 ["equal-fixture", "equal-fixture"], ["refresh-one", "new-refresh"], ["new-access", "access-one"]]:
+            await self.storage.remove_mcp_login("docs")
+            grant = await self.storage.store_mcp_login(self.initial, TOKEN_URL, tokens())
             reply = json_response(TOKEN_URL, {"token_type": "Bearer", "access_token": access, "refresh_token": refresh})
-            with self.subTest(access=access, refresh=refresh), self.assertRaises(authentications.RefreshIndeterminateError):
-                await mcp_authorizations.refresh(self.approved, settings(), self.grant, request=mock.AsyncMock(return_value=reply))
+            request = mock.AsyncMock(return_value=reply)
+
+            async def exchange(profile, registration, grant):
+                return await mcp_authorizations.refresh(profile, registration, grant, request=request)
+
+            with self.subTest(access=access, refresh=refresh):
+                with self.assertRaises(authentications.RefreshIndeterminateError):
+                    await self.storage.mcp_oauth_for_lease(self.approved, grant.grant_id, grant.generation, refresh=exchange)
+                retired = self.storage.load_mcp_profile("docs").grant
+                self.assertIsNone(retired.tokens)
+                self.assertEqual(retired.state, "reauth-required")
+                request.assert_awaited_once()
 
     async def test_expired_access_token_refreshes_without_a_rejection(self):
         await self.storage.remove_mcp_login("docs")

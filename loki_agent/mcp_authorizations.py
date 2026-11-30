@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import time
 import urllib.parse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from . import authentications, http_challenges, http_client, mcp_clients, mcp_headers, mcp_messages, mcp_profiles, oauth_logins
 from .oauth_logins import OAuthLoginError
@@ -223,6 +223,7 @@ async def refresh(
         profile: mcp_profiles.McpProfile, settings: mcp_profiles.McpOAuthSettings,
         grant: mcp_profiles.McpOAuthGrant, *, request=None, now=None,
 ) -> mcp_profiles.McpOAuthTokens:
+    """Decode a candidate; protected storage owns whether it can replace the grant."""
     try:
         endpoint = _on_origin(grant.token_endpoint, settings.issuer, "token endpoint")
     except OAuthLoginError:
@@ -249,15 +250,6 @@ async def refresh(
     if response.status != 200:
         raise authentications.RefreshIndeterminateError("MCP token refresh did not complete")
     try:
-        tokens = _tokens(response, previous.scopes, now=now)
+        return _tokens(response, previous.scopes, now=now)
     except OAuthLoginError:
         raise authentications.RefreshIndeterminateError("MCP token refresh returned invalid credentials") from None
-    if tokens.access_token == refresh_token or tokens.refresh_token == previous.access_token:
-        # Preserve the boundary across generations too: resource servers see
-        # access tokens, while refresh tokens belong only to the issuer exchange.
-        raise authentications.RefreshIndeterminateError("MCP issuer reused a token in the wrong role")
-    # Public-client MCP refresh tokens rotate. A missing or repeated token
-    # doesn't prove that the consumed token is safe to use a second time.
-    if tokens.refresh_token == refresh_token:
-        tokens = replace(tokens, refresh_token=None)
-    return tokens
