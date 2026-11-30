@@ -703,10 +703,11 @@ class JsonCredentialStorage:
             value["retained_scopes"] = sorted(retained_scopes)
         return value
 
-    def load_mcp_profiles(self) -> list[mcp_profiles.McpServerProfile]:
+    def load_mcp_profiles(self) -> list[mcp_profiles.StoredMcpProfile]:
+        """Read one owner-only snapshot, including the login tied to each approval."""
         records = self._mcp_records(self.load_document())
-        profiles = [self._mcp_record(name, record).profile for name, record in records.items()]
-        if len({profile.binding_id for profile in profiles}) != len(profiles):
+        profiles = [self._mcp_record(name, record) for name, record in records.items()]
+        if len({stored.profile.binding_id for stored in profiles}) != len(profiles):
             raise CredentialStorageError("duplicate MCP server bindings")
         return profiles
 

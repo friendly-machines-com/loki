@@ -109,6 +109,23 @@ class CredentialSupervisor:
         return await RuntimeDelegation.create(
             self.broker, refs, manage_approvals=manage_approvals, profiles=profiles)
 
+    def _mcp_snapshot(self) -> list[mcp_profiles.McpServerProfile]:
+        # Terminal startup installs bindings and delegates metadata from the
+        # same validated read. Discard the owner-only records before launch.
+        if self.storage is None:
+            return []
+        try:
+            approvals = self.storage.load_mcp_profiles()
+        except (CredentialStorageError, OSError):
+            print("Could not load approved MCP servers. Check 'loki auth mcp list'.", file=sys.stderr)
+            return []
+        for stored in approvals:
+            profile = stored.profile
+            if isinstance(profile, mcp_profiles.McpProfile) and profile.credential is not None:
+                grant = stored.grant
+                self.broker.install_mcp_http(profile, grant_id=grant.grant_id if grant is not None else None)
+        return [stored.profile for stored in approvals]
+
     async def run_terminal_runtime(
             self, executable: str, arguments: list[str], *, allow_abstract_unix: bool = False) -> int:
         """Run one terminal/headless child while serving its credentials."""
@@ -121,18 +138,7 @@ class CredentialSupervisor:
             interactive = not any(name == "--headless" for name, _value in options)
         except getopt.GetoptError:
             interactive = False  # The runtime reports its CLI error.
-        profiles = None
-        if interactive and self.storage is not None:
-            # This is interactive terminal startup, not a request from an ACP
-            # editor or an Explore child. Snapshot approved metadata once;
-            # only the root broker can reread a secret at send time.
-            try:
-                profiles = self.storage.load_mcp_profiles()
-            except CredentialStorageError:
-                print("Could not load approved MCP servers. Check 'loki auth mcp list'.", file=sys.stderr)
-            for profile in profiles or []:
-                if isinstance(profile, mcp_profiles.McpProfile) and profile.credential is not None:
-                    self.broker.install_mcp_http(profile)
+        profiles = self._mcp_snapshot() if interactive else []
         delegation = await self.delegate(manage_approvals=interactive, profiles=profiles)
         process = None
         try:

@@ -16,6 +16,7 @@ from test_http_client import FakeConnector
 from test_mcp import WirePeer, profile, response, rpc_response
 from loki_agent import authentication_commands, authentications, credential_capabilities, credential_storages
 from loki_agent import credential_supervisors, http_challenges, http_client, mcp_authorizations, mcp_clients, mcp_profiles, mcp_tools, oauth_logins
+from loki_agent import runtime_isolation
 from loki_agent.credentials import CredentialStore
 
 
@@ -263,7 +264,7 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
         primary = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
         sibling = credential_supervisors.CredentialSupervisor(CredentialStore({}), other)
         for supervisor in [primary, sibling]:
-            supervisor.broker.install_mcp_http(self.approved)
+            supervisor._mcp_snapshot()
         started = asyncio.Event()
         release = asyncio.Event()
         waiting = asyncio.Event()
@@ -314,8 +315,7 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
         provider = authentications.CredentialRef.environment("LOKI_API_KEY")
         root = credential_supervisors.CredentialSupervisor(CredentialStore({"LOKI_API_KEY": "fixture-provider"}), self.storage)
         root.broker.allow_startup_destinations(provider, ["https://provider.example.invalid/v1"])
-        root.broker.install_mcp_http(self.approved)
-        delegation = await root.delegate(profiles=[self.approved])
+        delegation = await root.delegate(profiles=root._mcp_snapshot())
         self.addAsyncCleanup(delegation.close)
         descriptor, delegation.credential_child = delegation.credential_child, None
         client = await credential_capabilities.CredentialClient.from_fd(descriptor)
@@ -561,8 +561,7 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lease_has_only_access_token_and_cannot_switch_grants(self):
         supervisor = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
-        supervisor.broker.install_mcp_http(self.approved)
-        delegation = await supervisor.delegate(profiles=self.storage.load_mcp_profiles())
+        delegation = await supervisor.delegate(profiles=supervisor._mcp_snapshot())
         self.addAsyncCleanup(delegation.close)
         endpoint, delegation.credential_child = delegation.credential_child, None
         client = await credential_capabilities.CredentialClient.from_fd(endpoint)
@@ -589,8 +588,7 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_storage_failure_before_refresh_preserves_the_grant_and_allows_retry(self):
         supervisor = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
-        supervisor.broker.install_mcp_http(self.approved)
-        delegation = await supervisor.delegate(profiles=[self.approved])
+        delegation = await supervisor.delegate(profiles=supervisor._mcp_snapshot())
         self.addAsyncCleanup(delegation.close)
         endpoint, delegation.credential_child = delegation.credential_child, None
         client = await credential_capabilities.CredentialClient.from_fd(endpoint)
@@ -608,6 +606,29 @@ class GrantTests(unittest.IsolatedAsyncioTestCase):
         lease = await client.lease(self.approved.credential, RESOURCE, self.grant.generation)
         self.assertEqual(lease.value, "next-access")
         refresh.assert_awaited_once()
+
+    async def test_terminal_startup_installs_the_grant_from_its_single_snapshot(self):
+        supervisor = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
+        read = self.storage.load_document
+
+        async def adopt(_image, _args, _workspace, _environment, delegation, **_kwargs):
+            endpoint, delegation.credential_child = delegation.credential_child, None
+            client = await credential_capabilities.CredentialClient.from_fd(endpoint)
+            try:
+                self.assertEqual(client.mcp_profiles, {"docs": self.approved})
+                snapshot.assert_called_once_with()
+                lease = await client.lease(self.approved.credential, RESOURCE)
+                self.assertEqual(lease.generation, self.grant.generation)
+                self.assertEqual(lease.value, "access-one")
+            finally:
+                await client.close()
+            return mock.Mock(wait=mock.AsyncMock(return_value=0), returncode=0)
+
+        with mock.patch.object(self.storage, "load_document", wraps=read) as snapshot, \
+                mock.patch.object(runtime_isolation, "configured_workspace", return_value="."), \
+                mock.patch.object(runtime_isolation, "start_runtime", new=adopt), \
+                mock.patch.object(runtime_isolation, "close_runtime_process"):
+            self.assertEqual(await supervisor.run_terminal_runtime("selected-launcher", []), 0)
 
     async def test_refresh_sends_grant_only_to_pinned_issuer_and_never_expands_scopes(self):
         request = mock.AsyncMock(return_value=json_response(TOKEN_URL, {"token_type": "Bearer", "access_token": "renewed"}))

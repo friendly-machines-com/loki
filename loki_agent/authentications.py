@@ -750,21 +750,13 @@ class CredentialBroker:
             raise ValueError("MCP credentials require an approved server profile")
         self._records[credential] = StaticCredential(credential, value)
 
-    def install_mcp_http(self, profile: McpProfile) -> None:
-        # Unlike provider keys, an MCP secret is never independently eligible
-        # for destination approval. Keep only the snapshot here; every lease
-        # rereads the binding and value together from the protected document.
+    def install_mcp_http(self, profile: McpProfile, *, grant_id: str | None) -> None:
+        # The supervisor selects both from one protected snapshot. A separate
+        # read here could mistake an unreadable or changed record for absence
+        # of a login. Keep only the binding; each lease checks the live record.
         credential = profile.credential
-        if credential is None or self._storage is None:
-            raise ValueError("MCP credential requires protected storage")
-        grant_id = None
-        if profile.auth_mode == "oauth":
-            try:
-                stored = self._storage.load_mcp_profile(profile.server_id)
-            except CredentialStorageError:
-                stored = None
-            if stored is not None and stored.profile == profile and stored.grant is not None:
-                grant_id = stored.grant.grant_id
+        if credential is None or self._storage is None or (profile.auth_mode != "oauth" and grant_id is not None):
+            raise ValueError("MCP credential requires protected storage and a matching approval")
         self._mcp_records[credential] = _McpCredential(profile, grant_id)
 
     def has_mcp_http(self, profile: McpServerProfile) -> bool:

@@ -110,7 +110,7 @@ class StdioApprovalTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(profile.credential)
             self.assertIsNone(stored.secret)
             root = credential_supervisors.CredentialSupervisor(CredentialStore({}), storage)
-            for profiles in [[], storage.load_mcp_profiles()]:
+            for profiles in [[], root._mcp_snapshot()]:
                 delegation = await root.delegate(profiles=profiles)
                 try:
                     endpoint, delegation.credential_child = delegation.credential_child, None

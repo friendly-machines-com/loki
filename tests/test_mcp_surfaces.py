@@ -49,7 +49,7 @@ class McpSurfaceAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shipped_headless_runtime_receives_no_mcp_authority(self):
         supervisor = credential_supervisors.CredentialSupervisor(CredentialStore(self.environment), self.storage)
-        supervisor.broker.install_mcp_http(self.approved)
+        supervisor._mcp_snapshot()
         descriptions, observe = self.observe_handoffs()
         with observe, mock.patch.object(sys, "argv", ["./loki.py"]):
             status = await supervisor.run_terminal_runtime("./loki.py", ["--headless", "--shell-cwd", self.workspace, "--prompt", "Inspect the fixture"])
@@ -59,7 +59,7 @@ class McpSurfaceAuthorityTests(unittest.IsolatedAsyncioTestCase):
     async def test_shipped_acp_worker_receives_no_mcp_authority(self):
         output = []
         front = acp.Front(None, output.append, CredentialStore(self.environment), self.storage)
-        front.credential_broker.install_mcp_http(self.approved)
+        front.credential_broker.install_mcp_http(self.approved, grant_id=None)
         descriptions, observe = self.observe_handoffs()
         configs = [{"name": "docs", "type": "http", "url": URL}]
         try:
@@ -79,8 +79,7 @@ class McpSurfaceAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_subagent_and_ordinary_tool_get_no_mcp_authority_from_approved_parent(self):
         supervisor = credential_supervisors.CredentialSupervisor(CredentialStore(self.environment), self.storage)
-        supervisor.broker.install_mcp_http(self.approved)
-        delegation = await supervisor.delegate(profiles=self.storage.load_mcp_profiles())
+        delegation = await supervisor.delegate(profiles=supervisor._mcp_snapshot())
         self.addAsyncCleanup(delegation.close)
         endpoint, delegation.credential_child = delegation.credential_child, None
         client = await credential_capabilities.CredentialClient.from_fd(endpoint)

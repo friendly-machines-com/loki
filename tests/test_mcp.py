@@ -125,7 +125,7 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
         await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(approved, TOKEN))
         supervisor = credential_supervisors.CredentialSupervisor(
             CredentialStore({"LOKI_API_KEY": "provider-key"}), self.storage)
-        supervisor.broker.install_mcp_http(approved)
+        profiles = supervisor._mcp_snapshot()
         fallback = await supervisor.delegate()
         self.addAsyncCleanup(fallback.close)
         endpoint, fallback.credential_child = fallback.credential_child, None
@@ -135,7 +135,7 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(credential_capabilities.CapabilityError):
             await fallback_client.lease(approved.credential, URL)
 
-        terminal = await supervisor.delegate(manage_approvals=True, profiles=self.storage.load_mcp_profiles())
+        terminal = await supervisor.delegate(manage_approvals=True, profiles=profiles)
         self.addAsyncCleanup(terminal.close)
         endpoint, terminal.credential_child = terminal.credential_child, None
         client = await credential_capabilities.CredentialClient.from_fd(endpoint)
@@ -223,9 +223,9 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.storage, "load_anthropic_subscription", return_value=mock.Mock(state="refreshing")), \
                 mock.patch.object(self.storage, "wait_for_anthropic_refresh", new=mock.AsyncMock(return_value=None)):
             root = credential_supervisors.CredentialSupervisor(captured, self.storage)
-            root.broker.install_mcp_http(approved)
+            profiles = root._mcp_snapshot()
             self.assertTrue(root.startup_pending)
-            delegation = await root.delegate(profiles=[approved])
+            delegation = await root.delegate(profiles=profiles)
         self.addAsyncCleanup(delegation.close)
         self.assertEqual(root.inventory.credential_refs(), {authentications.CredentialRef.environment("LOKI_API_KEY")})
         descriptor, delegation.credential_child = delegation.credential_child, None
@@ -240,7 +240,7 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
         for approved in [remote, local]:
             await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(approved, None))
         root = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
-        delegation = await root.delegate(profiles=self.storage.load_mcp_profiles())
+        delegation = await root.delegate(profiles=root._mcp_snapshot())
         self.addAsyncCleanup(delegation.close)
         descriptor, delegation.credential_child = delegation.credential_child, None
         authority = await credential_capabilities.CredentialClient.from_fd(descriptor)
@@ -263,8 +263,7 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
         approved = profile()
         await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(approved, TOKEN))
         root = credential_supervisors.CredentialSupervisor(CredentialStore({}), self.storage)
-        root.broker.install_mcp_http(approved)
-        delegation = await root.delegate(profiles=[approved])
+        delegation = await root.delegate(profiles=root._mcp_snapshot())
         self.addAsyncCleanup(delegation.close)
         endpoint, delegation.credential_child = delegation.credential_child, None
         client = await credential_capabilities.CredentialClient.from_fd(endpoint)
@@ -308,8 +307,8 @@ class McpAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(TOKEN, repr(stored))
 
     async def test_provider_updates_preserve_mcp_profile(self):
-        approved = profile(auth="none")
-        await self.storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(approved, None))
+        approved = mcp_profiles.StoredMcpProfile(profile(auth="none"), None)
+        await self.storage.add_mcp_profile(approved)
         openai = await self.storage.store_openai_login(authentications.OpenAITokenSet("access-a", "refresh-a"))
         anthropic = await self.storage.store_anthropic_login(authentications.AnthropicTokenSet(
             "access-b", "refresh-b", authentications.ANTHROPIC_OAUTH_CLIENT_ID, authentications.ANTHROPIC_OAUTH_SCOPES,
@@ -661,8 +660,7 @@ class McpToolLoopTests(unittest.IsolatedAsyncioTestCase):
         approved = profile()
         await storage.add_mcp_profile(mcp_profiles.StoredMcpProfile(approved, TOKEN))
         root = credential_supervisors.CredentialSupervisor(CredentialStore({}), storage)
-        root.broker.install_mcp_http(approved)
-        delegation = await root.delegate(profiles=storage.load_mcp_profiles())
+        delegation = await root.delegate(profiles=root._mcp_snapshot())
         self.addAsyncCleanup(delegation.close)
         endpoint, delegation.credential_child = delegation.credential_child, None
         authority = await credential_capabilities.CredentialClient.from_fd(endpoint)

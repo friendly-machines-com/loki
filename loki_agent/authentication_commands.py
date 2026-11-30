@@ -153,17 +153,17 @@ async def _approve_mcp_stdio(arguments, storage: credential_storages.JsonCredent
 
 async def _manage_mcp(arguments, storage: credential_storages.JsonCredentialStorage) -> int:
     if arguments.mcp_command == "list":
-        profiles = storage.load_mcp_profiles()
-        if not profiles:
+        approvals = storage.load_mcp_profiles()
+        if not approvals:
             print("No approved MCP servers.")
-        for profile in sorted(profiles, key=lambda profile: profile.server_id):
+        for stored in sorted(approvals, key=lambda entry: entry.profile.server_id):
+            profile = stored.profile
             if isinstance(profile, mcp_profiles.McpStdioProfile):
                 print(f"{profile.server_id}: {json.dumps(profile.argv)} (stdio) — {', '.join(sorted(profile.tools))}")
                 continue
             status = profile.auth_mode
             if status == "oauth":
-                stored = storage.load_mcp_profile(profile.server_id)
-                grant = stored.grant if stored is not None and stored.profile == profile else None
+                grant = stored.grant
                 state = None if grant is None else grant.state
                 status = {"active": "OAuth; signed in", "refreshing": "OAuth; refresh pending"}.get(state, "OAuth; sign-in required")
             print(f"{profile.server_id}: {profile.url} ({status}) — {', '.join(sorted(profile.tools))}")
