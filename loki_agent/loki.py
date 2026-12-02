@@ -28,6 +28,7 @@ from functools import partial
 from . import connections
 from . import compactions
 from . import diagnostics
+from . import google_subscriptions
 from . import model_requests
 from . import recoveries
 from . import files
@@ -2103,6 +2104,11 @@ async def run_toolless_completion_async(
     turn = await async_chat_completion(
         transcript_items, tools=[], codex_turn_state=codex_turn_state,
         reasoning_effort=reasoning_effort, thinking=thinking, **kwargs)
+    if isinstance(turn, formats.DecodedTurn) and turn.metadata.get("protocol") == google_subscriptions.PROTOCOL:
+        if not turn.complete:
+            raise protocols.ProtocolError(turn.metadata["stop_reason"])
+        if formats.response_tool_calls(turn.items):
+            raise protocols.ProtocolError("Google AI Ultra requested tools while reading the page")
     if not turn:
         return ""
     return "\n".join(

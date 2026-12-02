@@ -14,14 +14,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import math
+import secrets
 import time
 import urllib.parse
 from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable, Protocol, TYPE_CHECKING
 
-from . import http_client
+from . import es256_signatures, google_subscriptions, http_client
 from .credential_errors import CredentialStorageError
 
 if TYPE_CHECKING:
@@ -125,6 +127,10 @@ class CredentialRef:
     @classmethod
     def anthropic_subscription(cls) -> "CredentialRef":
         return cls("anthropic-subscription", "anthropic")
+
+    @classmethod
+    def google_ai_ultra(cls) -> "CredentialRef":
+        return cls(google_subscriptions.PROVIDER_ID, "google")
 
     def encode(self) -> str:
         return f"{self.kind}:{self.name}"
@@ -452,6 +458,56 @@ class RefreshIndeterminateError(RefreshPermanentError):
     pass
 
 
+@dataclass(frozen=True)
+class GoogleAITokenSet:
+    """The owner keeps the bound key and refresh token together for one grant.
+
+    Other subscription records cannot supply a DPoP key. A Google refresh can
+    replace token bytes and the nonce, but cannot change the client or key.
+    Only the bearer and its lease metadata cross into the inference runtime.
+    """
+
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    signing_key: str = field(repr=False)
+    client_id: str
+    scope: str
+    expires_at: float
+    last_refresh: float
+    nonce: str | None = field(default=None, repr=False)
+    grant_id: str | None = None
+
+    def normalized(self, now=None) -> "GoogleAITokenSet":
+        if (not _visible_ascii(self.access_token) or not _visible_ascii(self.refresh_token)
+                or self.access_token == self.refresh_token):
+            raise ValueError("Google AI Ultra returned invalid access or refresh tokens")
+        if not isinstance(self.signing_key, str) or not 0 < len(self.signing_key) <= 8192:
+            raise ValueError("Google AI Ultra has no usable signing key")
+        if not _visible_ascii(self.client_id, max_size=512) or not _visible_ascii(self.scope, max_size=512):
+            raise ValueError("Google AI Ultra has an invalid client registration or scope")
+        if self.grant_id is not None and not _visible_ascii(self.grant_id, max_size=128):
+            raise ValueError("Google AI Ultra has an invalid grant ID")
+        if self.nonce is not None and not _visible_ascii(self.nonce, max_size=1024):
+            raise ValueError("Google AI Ultra returned an invalid DPoP nonce")
+        try:
+            valid_times = all(type(value) in {int, float} and math.isfinite(value)
+                              for value in [self.last_refresh, self.expires_at])
+        except OverflowError:
+            valid_times = False
+        if not valid_times or self.expires_at <= self.last_refresh:
+            raise ValueError("Google AI Ultra has an invalid token expiry")
+        return self
+
+
+def require_google_ai_registration():
+    client_id = google_subscriptions.OAUTH_CLIENT_ID
+    client_secret = google_subscriptions.OAUTH_CLIENT_SECRET
+    if (not _visible_ascii(client_id, max_size=512)
+            or (client_secret is not None and not _visible_ascii(client_secret, max_size=512))):
+        raise CredentialUnavailable("Google AI Ultra sign-in is not available yet")
+    return client_id
+
+
 class CredentialAuthority(Protocol):
     async def lease(
             self, credential: CredentialRef, destination: str,
@@ -713,6 +769,25 @@ class AnthropicSubscriptionCredential(_RotatingSubscriptionCredential):
         return self._tokens.last_refresh <= now - ANTHROPIC_FALLBACK_REFRESH_INTERVAL_S
 
 
+class GoogleAISubscriptionCredential(_RotatingSubscriptionCredential):
+    """The supervisor owns freshness; the common lease never carries DPoP state."""
+
+    _provider_label = google_subscriptions.PROVIDER_NAME
+    _token_set_type = GoogleAITokenSet
+
+    def __init__(self, tokens, *, rotate, clock):
+        super().__init__(CredentialRef.google_ai_ultra(), tokens, rotate=rotate, clock=clock)
+
+    def _lease(self):
+        return CredentialLease(self.credential, self._tokens.access_token,
+                               generation=self._generation, expires_at=self._tokens.expires_at,
+                               refreshable=True)
+
+    def _needs_proactive_refresh(self, now):
+        lifetime = self._tokens.expires_at - self._tokens.last_refresh
+        return self._tokens.expires_at <= now + min(5 * 60, lifetime / 10)
+
+
 @dataclass(frozen=True)
 class _McpCredential:
     # The profile binds the destination. An OAuth supervisor additionally
@@ -727,7 +802,7 @@ class CredentialBroker:
     def __init__(self, storage=None):
         self._records: dict[
             CredentialRef,
-            StaticCredential | OpenAIChatGPTCredential | AnthropicSubscriptionCredential,
+            StaticCredential | _RotatingSubscriptionCredential,
         ] = {}
         # available() is the provider inventory, also used before deferred
         # startup completes and by relays. Only an explicit terminal profile
@@ -824,6 +899,13 @@ class CredentialBroker:
         self._records[credential] = AnthropicSubscriptionCredential(
             tokens, rotate=rotate, clock=clock)
 
+    def install_google_ai_subscription(self, tokens, *, rotate, clock=time.time):
+        if (tokens.client_id != require_google_ai_registration()
+                or tokens.scope != google_subscriptions.QUOTA_SCOPE):
+            raise CredentialUnavailable("Sign in again to use Google AI Ultra")
+        record = GoogleAISubscriptionCredential(tokens, rotate=rotate, clock=clock)
+        self._records[record.credential] = record
+
     def _check_destinations(self, credential, destinations):
         if credential.kind == MCP_HTTP_CREDENTIAL_KIND:
             raise CredentialUnavailable("MCP endpoints are approved with their server profiles")
@@ -851,6 +933,11 @@ class CredentialBroker:
                 raise CredentialUnavailable(
                     "Anthropic subscription destination is not supported")
 
+        if credential.kind == google_subscriptions.PROVIDER_ID:
+            if (credential != CredentialRef.google_ai_ultra()
+                    or any(destination != google_subscriptions.QUOTA_URL for destination in destinations)):
+                raise CredentialUnavailable("Google AI Ultra can only be used with its subscription endpoint")
+
     def allow_startup_destinations(self, credential, destinations):
         """Grant only the exact URLs derived from captured launch configuration."""
         self._check_destinations(credential, destinations)
@@ -859,7 +946,7 @@ class CredentialBroker:
     async def unapproved_destinations(self, credential, destinations):
         self._check_destinations(credential, destinations)
         if credential.kind in {
-                "openai-subscription", "anthropic-subscription"}:
+                "openai-subscription", "anthropic-subscription", google_subscriptions.PROVIDER_ID}:
             return []
         approved = self._startup_destinations.get(credential, frozenset())
         if all(destination in approved for destination in destinations):
@@ -1379,3 +1466,103 @@ def refreshed_anthropic_tokens(
 async def rotate_anthropic_tokens(
         current: AnthropicTokenSet) -> AnthropicTokenSet:
     return refreshed_anthropic_tokens(current, await request_anthropic_token_refresh(current))
+
+
+def _google_ai_token_set(data, *, key, client_id, nonce, current, now):
+    if not isinstance(data, dict):
+        raise ValueError("Google did not return a token response")
+    token_type = data.get("token_type")
+    if not isinstance(token_type, str) or token_type.lower() != "bearer":
+        raise ValueError("Google did not return a bearer token")
+    scope = google_subscriptions.QUOTA_SCOPE
+    # An omitted scope means the original grant; other scopes were not
+    # requested and do not stand in for access to the subscription quota.
+    if data.get("scope", scope) != scope:
+        raise ValueError("Google did not grant the requested AI Ultra scope")
+    expires_in = data.get("expires_in")
+    if type(expires_in) is not int or not 0 < expires_in <= 30 * 24 * 60 * 60:
+        raise ValueError("Google returned an invalid token expiry")
+    access = data.get("access_token")
+    refresh = data.get("refresh_token", current.refresh_token if current is not None else None)
+    if current is not None and (access == current.refresh_token or refresh == current.access_token):
+        raise ValueError("Google used a token in the wrong role")
+    return GoogleAITokenSet(access, refresh, key, client_id, scope, now + expires_in, now,
+                            nonce=nonce, grant_id=current.grant_id if current is not None else None).normalized()
+
+
+async def exchange_google_ai_tokens(form, key, *, current=None, request=None, clock=time.time):
+    """The login owner and broker use one token request and proof contract.
+
+    Unlike API calls, this POST carries an issuer-only grant and proof. There
+    is no automatic delivery retry; only Google's explicit nonce rejection
+    may request a second proof for a grant it did not consume.
+    """
+    client_id = require_google_ai_registration()
+    if current is not None and (current.client_id != client_id or current.scope != google_subscriptions.QUOTA_SCOPE):
+        raise RefreshPermanentError("Sign in again to use Google AI Ultra")
+    form = {**form, "client_id": client_id}
+    if google_subscriptions.OAUTH_CLIENT_SECRET is not None:
+        form["client_secret"] = google_subscriptions.OAUTH_CLIENT_SECRET
+    body = urllib.parse.urlencode(form).encode("ascii")
+    code = form.get("code")
+    nonce = current.nonce if current is not None else None
+    url = google_subscriptions.TOKEN_URL
+    for attempt in range(2):
+        claims = {
+            "htm": "POST", "htu": url, "iat": int(clock()),
+            # Google specifies a hash of the code for the initial exchange;
+            # refresh proofs instead have a unique ID for every HTTP request.
+            "jti": (base64.urlsafe_b64encode(hashlib.sha256(code.encode("utf-8")).digest()).rstrip(b"=").decode("ascii")
+                    if code is not None else secrets.token_urlsafe(24)),
+        }
+        if nonce is not None:
+            claims["nonce"] = nonce
+        try:
+            proof = es256_signatures.sign_dpop(key, claims)
+        except es256_signatures.SigningUnavailable as error:
+            raise RefreshTransientError(str(error), request_may_have_been_sent=False) from None
+        if not _visible_ascii(proof):
+            raise RefreshTransientError("Google AI Ultra could not sign the token request")
+        try:
+            response = await (request or http_client.async_http_request)(
+                "POST", url, body=body,
+                headers_in={"Content-Type": "application/x-www-form-urlencoded",
+                            "Accept": "application/json", "DPoP": proof},
+                response_timeout=None, max_bytes=256 * 1024, retry_max_attempts=1,
+            )
+        except Exception as error:
+            raise RefreshTransientError(
+                "Could not reach Google to authorize AI Ultra",
+                request_may_have_been_sent=getattr(error, "request_may_have_been_sent", True),
+            ) from None
+        try:
+            data = None if response.truncated else json.loads(response.body.decode("utf-8"))
+        except (ValueError, RecursionError):
+            data = None
+        returned_nonce = response.headers.get("dpop-nonce")
+        error_code = _refresh_error_code(data)
+        if 200 <= response.status < 300:
+            try:
+                return _google_ai_token_set(data, key=key, client_id=client_id,
+                                            nonce=returned_nonce if returned_nonce is not None else nonce,
+                                            current=current, now=clock())
+            except ValueError as error:
+                raise RefreshIndeterminateError(str(error)) from None
+        if (attempt == 0 and response.status == 400 and error_code == "use_dpop_nonce"
+                and _visible_ascii(returned_nonce, max_size=1024)):
+            nonce = returned_nonce
+            continue
+        if error_code in ["invalid_client", "unauthorized_client", "disabled_client"]:
+            raise RefreshPermanentError("Google has not authorized this app for AI Ultra")
+        if error_code in ["invalid_grant", "invalid_token"]:
+            raise RefreshPermanentError("Sign in again to use Google AI Ultra")
+        raise RefreshTransientError(f"Google AI Ultra authorization failed (HTTP {response.status})",
+                                    request_may_have_been_sent=True)
+    raise AssertionError("the final Google token response must settle the request")
+
+
+async def rotate_google_ai_tokens(current, *, request=None, clock=time.time):
+    return await exchange_google_ai_tokens(
+        {"grant_type": "refresh_token", "refresh_token": current.refresh_token},
+        current.signing_key, current=current, request=request, clock=clock,
+    )

@@ -792,6 +792,22 @@ therefore fail before displaying a prompt. Other POSIX systems do not gain the
 Linux credential-mount cover. Avoid weakening your host's security settings just
 to make an unknown container configuration start; use an environment you control.
 
+#### Google AI Ultra (not available yet)
+
+Ultra sign-in uses the subscriber's quota, not a Gemini API key. It is
+inactive until Loki has an approved Desktop OAuth client and plan catalog in
+`loki_agent/google_subscriptions.py` and an ES256 signer in
+`loki_agent/es256_signatures.py`. The placeholder rejects sign-in before a
+browser or a network request is started. Do not copy another app's registration.
+
+Once enabled, use `"$LOKI" auth login google-ai-ultra` and select a configured
+Ultra model with `/model`. ACP reads the same saved login on its next start.
+`auth status google-ai-ultra` and `auth logout google-ai-ultra` manage the local
+grant; close any running sessions that already hold access. The quota route
+uses SSE even with `LOKI_STREAM=0`, which buffers presentation. Only text and
+local function tools are supported; a conversation with another provider's tool
+calls cannot be replayed as Ultra tool history.
+
 #### Host abstract Unix sockets on Linux
 
 Linux **tool commands** (Bash, Glob/Grep's `rg`, and external hooks) cannot

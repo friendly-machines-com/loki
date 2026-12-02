@@ -6,6 +6,7 @@ import urllib.parse
 from dataclasses import dataclass, replace
 
 from . import authentications
+from . import google_subscriptions
 from . import models
 from . import openai_models
 from . import protocols
@@ -370,6 +371,10 @@ def _auth_spec(provider_kind, credential_ref, request_urls,
             raise ValueError(
                 "authentication scheme requires a credential reference")
         return None
+    if credential_ref.kind == google_subscriptions.PROVIDER_ID:
+        if auth_header is not None or auth_scheme not in {None, "bearer"}:
+            raise ValueError("Google AI Ultra requires bearer authentication")
+        return authentications.AuthSpec(credential_ref, authorized_urls=frozenset({google_subscriptions.QUOTA_URL}))
     if auth_scheme is not None:
         scheme = auth_scheme
     elif credential_ref.kind == "openai-subscription":
@@ -490,6 +495,17 @@ def make_runtime_config(
             or chat_provider.kind != protocols.ANTHROPIC_MESSAGES
             or models_url is not None):
         raise ValueError("Anthropic subscription requires the Messages protocol without model discovery")
+    google_credential = credential_ref is not None and credential_ref.kind == google_subscriptions.PROVIDER_ID
+    google_protocol = chat_provider.kind == google_subscriptions.PROTOCOL
+    google_provider = provider_id == google_subscriptions.PROVIDER_ID
+    if google_credential or google_protocol or google_provider:
+        # Apply the same rule to launch configuration, picker, save/restore
+        # and child reconstruction. A saved descriptor cannot install trust.
+        if (not (google_protocol and google_provider)
+                or credential_ref != CredentialRef.google_ai_ultra()):
+            raise ValueError("Google AI Ultra requires its own subscription sign-in and endpoint")
+        if not isinstance(model, str) or model not in google_subscriptions.MODEL_NAMES:
+            raise ValueError("This model is not configured for Google AI Ultra")
     authentications.validate_authorization_target(
         auth_spec, chat_provider.chat_url)
     return RuntimeConfig(
@@ -618,6 +634,9 @@ def build_config_from_env(
     config_provider_id = (
         models.OPENAI_SUBSCRIPTION_PROVIDER_ID
         if subscription else delegated_provider_id)
+    google_subscription = credential_ref == CredentialRef.google_ai_ultra()
+    if google_subscription and config_provider_id is None:
+        config_provider_id = google_subscriptions.PROVIDER_ID
 
     config_model = credentials.get("LOKI_MODEL") or ""
     return make_runtime_config(
@@ -632,8 +651,8 @@ def build_config_from_env(
         auth_scheme=credentials.get("LOKI_AUTH_SCHEME") or None,
         provider_id=config_provider_id,
         provider_name=(
-            "OpenAI ChatGPT subscription"
-            if subscription else "Explicit LOKI_* connection"),
+            "OpenAI ChatGPT subscription" if subscription else
+            google_subscriptions.PROVIDER_NAME if google_subscription else "Explicit LOKI_* connection"),
         credential_ref=credential_ref,
         stream=_bool_setting("LOKI_STREAM", False, credentials),
         prompt_cache=_bool_setting(

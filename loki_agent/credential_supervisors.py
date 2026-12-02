@@ -20,9 +20,9 @@ import contextlib
 import sys
 from dataclasses import dataclass
 
-from . import connections, credential_capabilities, host_ipc, mcp_profiles, protocols
+from . import connections, credential_capabilities, google_subscriptions, host_ipc, mcp_profiles, protocols
 from . import runtime_isolation
-from .authentications import CredentialBroker
+from .authentications import CredentialBroker, CredentialUnavailable
 from .credential_errors import CredentialStorageError
 from .credentials import CredentialInventory, CredentialStore
 from .lifetimes import finish_cleanup
@@ -54,8 +54,15 @@ class CredentialSupervisor:
                     rotate=storage.rotate_openai_subscription,
                 )
             stored_anthropic = storage.load_anthropic_subscription(strict=False)
-        if stored_anthropic is None or stored_anthropic.state != "refreshing":
-            self._finish_startup(stored_anthropic)
+        stored_google = self._load_google_ai()
+        if not any(stored is not None and stored.state == "refreshing"
+                   for stored in [stored_anthropic, stored_google]):
+            self._finish_startup(stored_anthropic, stored_google)
+
+    def _load_google_ai(self):
+        if self.storage is not None and google_subscriptions.OAUTH_CLIENT_ID is not None:
+            return self.storage.load_google_ai_subscription(strict=False)
+        return None
 
     @property
     def startup_pending(self) -> bool:
@@ -76,9 +83,13 @@ class CredentialSupervisor:
         if self.startup_pending:
             async with self._startup_lock:
                 if self.startup_pending:
-                    self._finish_startup(await self.storage.wait_for_anthropic_refresh())
+                    stored_anthropic = await self.storage.wait_for_anthropic_refresh()
+                    stored_google = self._load_google_ai()
+                    if stored_google is not None and stored_google.state == "refreshing":
+                        stored_google = await self.storage.wait_for_google_ai_refresh()
+                    self._finish_startup(stored_anthropic, stored_google)
 
-    def _finish_startup(self, stored_anthropic):
+    def _finish_startup(self, stored_anthropic, stored_google):
         if (stored_anthropic is not None
                 and stored_anthropic.state == "active"
                 and stored_anthropic.tokens is not None):
@@ -86,6 +97,13 @@ class CredentialSupervisor:
                 stored_anthropic.tokens,
                 rotate=self.storage.rotate_anthropic_subscription,
             )
+        if stored_google is not None and stored_google.state == "active" and stored_google.tokens is not None:
+            # A registration change disables the old grant. Other providers
+            # still start; only a new Google login can use the new client.
+            with contextlib.suppress(CredentialUnavailable):
+                self.broker.install_google_ai_subscription(
+                    stored_google.tokens, rotate=self.storage.rotate_google_ai_subscription,
+                )
         inventory = CredentialInventory(self.environment, self.broker.available())
 
         # Use the same pure configuration/route derivation as the runtime.

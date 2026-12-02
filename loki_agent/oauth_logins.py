@@ -32,7 +32,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 
-from . import authentications, http_client
+from . import authentications, es256_signatures, google_subscriptions, http_client
 
 
 OPENAI_ISSUER = "https://auth.openai.com"
@@ -564,4 +564,38 @@ async def start_anthropic_browser_login(
         lambda redirect, pkce, state: anthropic_authorization_url(redirect, pkce, state, client_id=client_id),
         lambda code, redirect, pkce, state: exchange_anthropic_authorization_code(
             code, redirect, pkce, state, client_id=client_id, request=request),
+    )
+
+
+async def start_google_ai_browser_login(*, request=None):
+    # The listener is shared with the other browser flows. Google differs in
+    # the registration and the key that must survive this particular grant.
+    # Check both before creating the listener or showing an authorization URL.
+    try:
+        client_id = authentications.require_google_ai_registration()
+        key = es256_signatures.create_key()
+    except (authentications.CredentialError, es256_signatures.SigningUnavailable) as error:
+        raise OAuthLoginError(str(error)) from None
+
+    def authorize(redirect, pkce, state):
+        query = urllib.parse.urlencode({
+            "client_id": client_id, "response_type": "code", "redirect_uri": redirect,
+            "scope": google_subscriptions.QUOTA_SCOPE, "access_type": "offline",
+            "prompt": "consent", "code_challenge": pkce.challenge,
+            "code_challenge_method": "S256", "state": state,
+        })
+        return f"{google_subscriptions.AUTHORIZE_URL}?{query}"
+
+    async def exchange(code, redirect, pkce, _state):
+        try:
+            return await authentications.exchange_google_ai_tokens({
+                "grant_type": "authorization_code", "code": code,
+                "redirect_uri": redirect, "code_verifier": pkce.verifier,
+            }, key, request=request)
+        except authentications.CredentialError as error:
+            raise OAuthLoginError(str(error)) from None
+
+    return await _start_browser_login(
+        google_subscriptions.PROVIDER_NAME, google_subscriptions.CALLBACK_PATH,
+        [0], "127.0.0.1", authorize, exchange, issuer=google_subscriptions.ISSUER,
     )

@@ -23,7 +23,7 @@ from .diagnostics import debug_json, exception_text
 from .jobs import ManualShellError
 from . import command_deliveries
 from . import compactions
-from . import formats
+from . import formats, google_subscriptions
 from .attachments import ImageAttachmentError, load_image_attachment
 from . import authentications
 from . import credential_capabilities
@@ -706,9 +706,9 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
         terminal.set_background_color(ERROR_COLOR)
         print("Streaming response error: ", end="")
         terminal.write_text(model_requests.format_error(error), multiline=True)
-        print(
-            "\nSet LOKI_STREAM=0 to disable streaming for this connection.",
-            end="")
+        config = current_config()
+        if config is None or config.chat_provider.kind != google_subscriptions.PROTOCOL:
+            print("\nSet LOKI_STREAM=0 to disable streaming for this connection.", end="")
         terminal.reset_colors_and_flags()
         print()
         sys.stdout.flush()

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from . import formats
+from . import formats, google_subscriptions
 
 
 def token_count(value):
@@ -67,6 +67,15 @@ def normalize_usage(protocol, raw):
             if None in [input_tokens, cached, created]:
                 return None
             input_tokens += cached + created
+    elif protocol == google_subscriptions.PROTOCOL:
+        # Ultra already includes cache hits in input; thought tokens are
+        # separate from its visible output count.
+        input_tokens = token_count(raw.get("total_input_tokens"))
+        output_tokens = token_count(raw.get("total_output_tokens"))
+        thought_tokens = token_count(raw.get("total_thought_tokens", 0))
+        if output_tokens is None or thought_tokens is None:
+            return None
+        output_tokens += thought_tokens
     else:
         return None
     if input_tokens is None or output_tokens is None:

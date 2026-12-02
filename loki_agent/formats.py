@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 
 from .diagnostics import debug_json
-from . import openai_models, process_outputs
+from . import google_subscriptions, openai_models, process_outputs
 
 
 logger = logging.getLogger(__name__)
@@ -17,6 +17,7 @@ REPLACEMENT_SCHEMA = "day-agent.session.v5"
 OPENAI_CHAT = "openai_chat"
 ANTHROPIC_MESSAGES = "anthropic_messages"
 OPENAI_RESPONSES = "openai_responses"
+GOOGLE_THOUGHT = "google_thought"
 TRUSTED_ACCESS_FOR_CYBER = "trusted_access_for_cyber"
 _PROVIDER_NOTICE_MESSAGES = {
     TRUSTED_ACCESS_FOR_CYBER: (
@@ -423,6 +424,14 @@ def reasoning_segments(items, *, source=None):
                 segments.append((
                     ("anthropic", thinking_index), "thinking", text))
             thinking_index += 1
+        elif item_type == GOOGLE_THOUGHT:
+            # The stream uses the same step index to deduplicate live text.
+            # Never render the opaque signature alongside the summary.
+            index = item.get("index")
+            text = item.get("summary")
+            if isinstance(text, str) and text:
+                segments.append(((google_subscriptions.PROTOCOL, index if type(index) is int else item_index),
+                                 "summary", text))
         elif item_type == "openai_reasoning":
             value = item.get("value")
             if isinstance(value, dict):

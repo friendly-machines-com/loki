@@ -17,16 +17,17 @@ import sys
 import warnings
 import webbrowser
 
-from . import credential_storages, mcp_authorizations, mcp_profiles, oauth_logins
+from . import credential_storages, google_subscriptions, mcp_authorizations, mcp_profiles, oauth_logins
 
 
 def _parser(program):
     parser = argparse.ArgumentParser(prog=f"{program} auth")
     commands = parser.add_subparsers(dest="command", required=True)
+    providers = ["openai", "anthropic", google_subscriptions.PROVIDER_ID]
 
     login = commands.add_parser(
         "login", help="sign in to a provider")
-    login.add_argument("provider", choices=["openai", "anthropic"])
+    login.add_argument("provider", choices=providers)
     login.add_argument(
         "--client-id",
         help="override the bundled Anthropic OAuth client ID (Anthropic only)",
@@ -46,11 +47,11 @@ def _parser(program):
     status = commands.add_parser(
         "status", help="show persistent login status")
     status.add_argument(
-        "provider", nargs="?", choices=["openai", "anthropic"])
+        "provider", nargs="?", choices=providers)
 
     logout = commands.add_parser(
         "logout", help="remove a persistent login")
-    logout.add_argument("provider", choices=["openai", "anthropic"])
+    logout.add_argument("provider", choices=providers)
 
     mcp = commands.add_parser("mcp", help="manage approved MCP servers")
     mcp_commands = mcp.add_subparsers(dest="mcp_command", required=True)
@@ -345,10 +346,39 @@ def _show_anthropic_status(stored):
     return 0
 
 
+async def _login_google_ai(arguments, storage):
+    if arguments.client_id is not None or arguments.device_code:
+        print("Google AI Ultra uses browser sign-in with Loki's own registration.", file=sys.stderr)
+        return 2
+    login = await oauth_logins.start_google_ai_browser_login()
+    tokens = await _complete_browser_login(login, no_browser=arguments.no_browser,
+                                           provider=google_subscriptions.PROVIDER_NAME)
+    await storage.store_google_ai_login(tokens)
+    print("Logged in: Google AI Ultra")
+    return 0
+
+
+def _show_google_ai_status(stored):
+    if google_subscriptions.OAUTH_CLIENT_ID is None:
+        print("Google AI Ultra: sign-in is not available yet")
+        return 1
+    if stored is None or stored.state != "active" or stored.tokens is None or (
+            stored.tokens.client_id != google_subscriptions.OAUTH_CLIENT_ID
+            or stored.tokens.scope != google_subscriptions.QUOTA_SCOPE):
+        print("Google AI Ultra: no active login")
+        return 1
+    print("Google AI Ultra: logged in")
+    print(f"Access token expires: {_time_text(stored.tokens.expires_at)}")
+    return 0
+
+
 def _show_combined_status(storage):
     statuses = storage.load_subscription_statuses()
     codes = []
-    for provider, show in {"openai": _show_openai_status, "anthropic": _show_anthropic_status}.items():
+    show_status = {"openai": _show_openai_status, "anthropic": _show_anthropic_status}
+    if google_subscriptions.OAUTH_CLIENT_ID is not None:
+        show_status[google_subscriptions.PROVIDER_ID] = _show_google_ai_status
+    for provider, show in show_status.items():
         stored = statuses[provider]
         if isinstance(stored, credential_storages.CredentialStorageError):
             print(f"{provider}: saved login is invalid; log in again", file=sys.stderr)
@@ -378,14 +408,22 @@ async def run(arguments, *, program="loki", storage=None):
         if parsed.command == "login":
             if parsed.provider == "anthropic":
                 return await _login_anthropic(parsed, credential_storage)
+            if parsed.provider == google_subscriptions.PROVIDER_ID:
+                return await _login_google_ai(parsed, credential_storage)
             return await _login_openai(parsed, credential_storage)
         if parsed.command == "status":
             if parsed.provider == "anthropic":
                 return _show_anthropic_status(credential_storage.load_anthropic_subscription())
             if parsed.provider == "openai":
                 return _show_openai_status(credential_storage.load_openai_subscription())
+            if parsed.provider == google_subscriptions.PROVIDER_ID:
+                return _show_google_ai_status(credential_storage.load_google_ai_subscription())
             return _show_combined_status(credential_storage)
         if parsed.command == "logout":
+            if parsed.provider == google_subscriptions.PROVIDER_ID:
+                removed = await credential_storage.remove_google_ai_subscription()
+                print("Logged out: Google AI Ultra" if removed else "Google AI Ultra: not logged in")
+                return 0
             if parsed.provider == "anthropic":
                 removed = await credential_storage.remove_anthropic_subscription()
                 if removed:

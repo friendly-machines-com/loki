@@ -5,6 +5,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from . import formats
+from . import google_subscriptions
 from . import openai_models
 
 
@@ -128,7 +129,7 @@ _CODING_PLAN_ALIASES = {
 # Wire protocols this client can actually speak. Single source of truth:
 # consumers reference this instead of re-listing the constants, so adding a
 # protocol here is all that is needed to teach the rest of the code about it.
-SUPPORTED_PROTOCOLS = [OPENAI_CHAT, ANTHROPIC_MESSAGES, OPENAI_RESPONSES]
+SUPPORTED_PROTOCOLS = [OPENAI_CHAT, ANTHROPIC_MESSAGES, OPENAI_RESPONSES, google_subscriptions.PROTOCOL]
 RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite"
 
 
@@ -950,6 +951,9 @@ class Provider:
                 if responses_tools:
                     payload["tools"] = responses_tools
             return payload
+        if self.kind == google_subscriptions.PROTOCOL:
+            from . import google_interactions
+            return google_interactions.request_payload(items, tools, model, self.max_tokens, target)
         if self.kind == DUMMY:
             # Never sent over the wire; async_chat_completion short-circuits on
             # this kind before any HTTP happens.
@@ -972,7 +976,7 @@ class Provider:
             reasoning_retention=reasoning_retention,
             reasoning_traces=reasoning_traces,
         )
-        if self.kind != DUMMY:
+        if self.kind not in {DUMMY, google_subscriptions.PROTOCOL}:
             payload["stream"] = True
         if self.kind == OPENAI_CHAT:
             # This is the Chat protocol's opt-in, not a provider identity
@@ -992,6 +996,9 @@ class Provider:
         if self.kind == OPENAI_RESPONSES:
             return OpenAIResponsesStreamAccumulator(
                 callback, on_reasoning_delta)
+        if self.kind == google_subscriptions.PROTOCOL:
+            from . import google_interactions
+            return google_interactions.InteractionsStream(callback, on_reasoning_delta)
         raise StreamProtocolError(
             f"streaming is not implemented for protocol {self.kind!r}")
 
@@ -1002,6 +1009,9 @@ class Provider:
             turn = formats.anthropic_response_to_items(response)
         elif self.kind == OPENAI_RESPONSES:
             turn = formats.openai_responses_response_to_items(response)
+        elif self.kind == google_subscriptions.PROTOCOL:
+            from . import google_interactions
+            return google_interactions.decode_response(response)
         else:
             raise ProtocolError(f"unknown protocol {self.kind!r}")
         if self.openai_request_profile is not None and any(item.get("type") == "compaction" for item in turn.items):
@@ -1828,6 +1838,8 @@ def normalize_protocol(value):
 
 
 def detect_protocol_from_url(url):
+    if url == google_subscriptions.QUOTA_URL:
+        return google_subscriptions.PROTOCOL
     path = urllib.parse.urlparse(url).path.rstrip("/")
     # Infer protocol only from a configured chat endpoint path. A base URL
     # without a recognized endpoint path needs an explicit provider.
@@ -1883,7 +1895,7 @@ def detect_protocol_from_response(response):
 def resolve_protocol(url, override=AUTO):
     requested = normalize_protocol(override)
     if requested != AUTO:
-        if requested not in [OPENAI_CHAT, ANTHROPIC_MESSAGES, OPENAI_RESPONSES, DUMMY]:
+        if requested != DUMMY and requested not in SUPPORTED_PROTOCOLS:
             raise ProviderDetectionError(f"unknown provider {override!r}")
         return requested
     detected = detect_protocol_from_url(url)
@@ -1934,6 +1946,10 @@ def _v1_root(parsed):
 
 
 def endpoint_urls(input_url, protocol, models_url=None):
+    if protocol == google_subscriptions.PROTOCOL:
+        if input_url != google_subscriptions.QUOTA_URL or models_url is not None:
+            raise ProtocolError("Google AI Ultra requires its exact subscription endpoint")
+        return input_url, None
     parsed = urllib.parse.urlparse(input_url)
     if not parsed.scheme or not parsed.netloc:
         raise ProtocolError(f"unsupported URL {input_url!r}")
@@ -2058,7 +2074,7 @@ def make_provider(input_url, provider=AUTO, models_url=None,
             openai_request_profile=None,
         )
     chat_url, resolved_models_url = endpoint_urls(input_url, protocol, models_url=models_url)
-    if model_discovery:
+    if model_discovery and protocol != google_subscriptions.PROTOCOL:
         model_urls = model_url_candidates(input_url, protocol, resolved_models_url,
                                           explicit_models_url=models_url)
     else:

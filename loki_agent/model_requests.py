@@ -22,6 +22,7 @@ from email.utils import parsedate_to_datetime
 from pprint import pformat
 
 from . import authentications, connections, diagnostics, formats, http_client, protocols, recoveries, sse
+from . import google_interactions, google_subscriptions
 from . import response_headers as header_observations
 from .lifetimes import OperationCancelled, wait_with_cancel
 
@@ -245,6 +246,20 @@ class StreamingApiError(ApiError):
         return detail
 
 
+class GoogleAIQuotaError(StreamingApiError):
+    # Ultra has no buffered mode to suggest and its quota errors may arrive
+    # as JSON, an array of Status objects, or SSE. Only a known per-minute
+    # rejection permits another sampling request under existing recovery.
+    def __init__(self, request_url, status, reason, body, *, headers):
+        code, message, retryable = google_interactions.quota_rejection(status, body)
+        super().__init__(request_url, status, reason, json.dumps({"error": {"code": code, "message": message}}),
+                         headers=headers)
+        self.retry_forbidden = not retryable
+
+    def formatted(self, *, include_streaming_hint=True):
+        return super().formatted(include_streaming_hint=False)
+
+
 def format_error(error: BaseException, *, include_streaming_hint: bool = True) -> str:
     """Render a request failure without changing its type or retry facts.
 
@@ -282,6 +297,8 @@ def failure_event(error) -> dict | None:
             "stop_reason": error.metadata.get("stop_reason"),
             "protocol_data": copy.deepcopy(error.metadata.get("protocol_data")),
         }
+        if error.metadata.get("protocol") == google_subscriptions.PROTOCOL:
+            failure["retry_forbidden"] = True
         native = failure["protocol_data"]
         native = native.get(formats.OPENAI_RESPONSES) if isinstance(native, dict) else None
         if status == "failed" and isinstance(native, dict):
@@ -297,7 +314,10 @@ def failure_event(error) -> dict | None:
         kind = "network_error"
     else:
         return None
-    return {"type": kind, "error": error}
+    failure = {"type": kind, "error": error}
+    if getattr(error, "retry_forbidden", False):
+        failure["retry_forbidden"] = True
+    return failure
 
 
 def _codex_turn_state_for_request(
@@ -796,8 +816,9 @@ async def _async_chat_stream_request_once(
                 response.headers, codex_turn_state)
         iterator = response.body.__aiter__()
         first_chunk = await _first_body_chunk(iterator, cancel_check)
+        google = config.chat_provider.kind == google_subscriptions.PROTOCOL
 
-        if response.status >= 400:
+        if response.status >= 400 or (google and not 200 <= response.status < 300):
             try:
                 response_body = await _collect_stream_body(
                     iterator, first_chunk, cancel_check)
@@ -808,12 +829,13 @@ async def _async_chat_stream_request_once(
                 raise
             response_text = http_client.decode_text(
                 response_body, response.headers)
-            raise StreamingApiError(
-                request_url, response.status, response.reason, response_text,
-                headers=response.headers)
+            error_type = GoogleAIQuotaError if google else StreamingApiError
+            raise error_type(request_url, response.status, response.reason, response_text, headers=response.headers)
 
         if _stream_body_kind(
                 response.header("content-type"), first_chunk) == "json":
+            if google:
+                raise protocols.StreamProtocolError("Google AI Ultra did not send a response stream")
             try:
                 response_body = await _collect_stream_body(
                     iterator, first_chunk, cancel_check)
@@ -952,11 +974,10 @@ async def async_chat_stream_request(
         _prepare_codex_session_headers(base_headers, context)
     base_headers.setdefault("Accept", "text/event-stream")
     kind = config.chat_provider.kind if config else None
-    idempotency_header = (
-        LLM_IDEMPOTENCY_HEADER_ANTHROPIC
-        if kind == protocols.ANTHROPIC_MESSAGES
-        else LLM_IDEMPOTENCY_HEADER_OPENAI)
-    base_headers[idempotency_header] = uuid.uuid4().hex
+    if kind != google_subscriptions.PROTOCOL:
+        idempotency_header = (LLM_IDEMPOTENCY_HEADER_ANTHROPIC if kind == protocols.ANTHROPIC_MESSAGES
+                              else LLM_IDEMPOTENCY_HEADER_OPENAI)
+        base_headers[idempotency_header] = uuid.uuid4().hex
     client_user_agent = _prepare_anthropic_client_headers(
         base_headers, config, context)
 
@@ -1012,6 +1033,12 @@ async def async_chat_stream_request(
                 # accounting and preserves the same idempotency key.
                 transport_attempt = 0
                 continue
+            if kind == google_subscriptions.PROTOCOL and not isinstance(exc, GoogleAIQuotaError):
+                # An accepted quota POST can fail before the first delta. No
+                # idempotency contract was supplied for replay from this point.
+                exc.retry_forbidden = True
+            if getattr(exc, "retry_forbidden", False):
+                raise
             if recovery is not None:
                 failure = failure_event(exc)
                 if output_started or failure is None:
@@ -1020,8 +1047,8 @@ async def async_chat_stream_request(
                     continue
                 raise
             retryable_response_error = (
-                isinstance(exc, protocols.ResponseApiError)
-                and exc.retryable)
+                isinstance(exc, GoogleAIQuotaError)
+                or (isinstance(exc, protocols.ResponseApiError) and exc.retryable))
             if (output_started or transport_attempt >= HTTP_RETRY_MAX_ATTEMPTS_LLM
                     or not (
                         retryable_response_error
@@ -1161,7 +1188,9 @@ async def async_chat_completion(transcript_items: list, tools, report_errors: bo
         context.config.chat_provider.chat_url,
         context.conversation_id,
     )
-    if context.config.stream:
+    # The quota method has only an SSE contract. The connection's stream flag
+    # still controls callbacks/display, not a second Google request format.
+    if context.config.stream or context.config.chat_provider.kind == google_subscriptions.PROTOCOL:
         payload = context.config.chat_provider.streaming_chat_payload(
             transcript_items,
             tools,
@@ -1177,12 +1206,12 @@ async def async_chat_completion(transcript_items: list, tools, report_errors: bo
             "context": context,
             "request_headers":
                 context.config.chat_provider.headers,
-            "on_text_delta": on_text_delta,
+            "on_text_delta": on_text_delta if context.config.stream else None,
             "cancel_check": cancel_check,
             "report_errors": report_errors,
             "show_timing": False,
         }
-        if on_reasoning_delta is not None:
+        if context.config.stream and on_reasoning_delta is not None:
             request_kwargs["on_reasoning_delta"] = on_reasoning_delta
         if codex_turn_state is not None:
             request_kwargs["codex_turn_state"] = codex_turn_state

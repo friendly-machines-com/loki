@@ -19,7 +19,7 @@ from . import connections, model_requests
 from . import tool_contracts
 from . import credential_capabilities
 from . import credential_runtimes
-from . import formats
+from . import formats, google_subscriptions
 from . import host_ipc
 from . import loki as _core
 from . import protocols
@@ -189,6 +189,10 @@ async def run_prompt_async(subagent_type: str, prompt: str,
             if isinstance(error, Exception):
                 raise error
             raise OSError(str(error))
+        if event.get('type') in ['response_incomplete', 'response_failed']:
+            config = _core.current_config()
+            if config is not None and config.chat_provider.kind == google_subscriptions.PROTOCOL:
+                raise protocols.ProtocolError(event['stop_reason'])
 
     return await _core.run_tool_loop_async(
         messages, allowed=allowed, thinking=thinking, on_event=request_event)

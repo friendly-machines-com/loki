@@ -746,9 +746,8 @@ class ResumeTranscriptRenderer:
                 rendered = self._reasoning_blocks(item, event) + self._message_blocks(item, label=label)
             elif item_type == "function_call":
                 rendered = self._tool_call_blocks(item)
-            elif item_type == "openai_reasoning":
-                rendered = self._reasoning_blocks(item, event)
             elif item_type in [
+                    "openai_reasoning", formats.GOOGLE_THOUGHT,
                     "anthropic_thinking",
                     "anthropic_redacted_thinking"]:
                 rendered = self._reasoning_blocks(item, event)

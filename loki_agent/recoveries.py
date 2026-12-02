@@ -223,6 +223,11 @@ class TurnRecovery:
             return False
         if failure["type"] not in MODEL_FAILURE_TYPES:
             raise ValueError("recovery requires a model failure")
+        if failure.get("retry_forbidden") is True:
+            # The Ultra executor already refused replay of this ambiguous
+            # or final rejection. The history owner must not retry it either.
+            self._finished = True
+            return False
         try:
             fields = failure_fields(failure)
             # Request executors can replay an unchanged prepared request; the

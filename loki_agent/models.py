@@ -29,6 +29,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from . import authentications
+from . import google_subscriptions
 from . import http_client
 from . import openai_models
 from . import protocols
@@ -62,6 +63,7 @@ _LOKI_REASONING_EFFORT_PROFILE_KEY = "_loki_reasoning_effort_profile"
 _LOKI_SYNTHETIC_KEY = "_loki_synthetic"
 _OPENAI_SUBSCRIPTION_SENTINEL = object()
 _ANTHROPIC_SUBSCRIPTION_SENTINEL = object()
+_GOOGLE_AI_SENTINEL = object()
 OPENAI_SUBSCRIPTION_PROVIDER_ID = "openai-subscription"
 ANTHROPIC_SUBSCRIPTION_PROVIDER_ID = "anthropic-subscription"
 
@@ -350,8 +352,9 @@ def normalize_catalog(data):
     This function never mutates the raw downloaded or cached catalog.
     """
     # Only Loki can bind these provider IDs to broker-owned credentials.
-    # Downloaded data must not manufacture or shadow either provider.
-    reserved = {OPENAI_SUBSCRIPTION_PROVIDER_ID, ANTHROPIC_SUBSCRIPTION_PROVIDER_ID}
+    # Downloaded data must not manufacture or shadow a subscription.
+    reserved = {OPENAI_SUBSCRIPTION_PROVIDER_ID, ANTHROPIC_SUBSCRIPTION_PROVIDER_ID,
+                google_subscriptions.PROVIDER_ID}
     normalized = data
     if reserved.intersection(data):
         normalized = {key: value for key, value in data.items() if key not in reserved}
@@ -575,6 +578,21 @@ def add_anthropic_subscription_catalog(data):
         _LOKI_SYNTHETIC_KEY: _ANTHROPIC_SUBSCRIPTION_SENTINEL,
     }
     return normalized
+
+
+def _add_google_ai_catalog(data):
+    # Google Ultra has no quota model-list request in the reference contract.
+    # Only Loki's configured plan models enter the existing picker; the
+    # downloaded catalog cannot nominate a model that spends this quota.
+    provider_id = google_subscriptions.PROVIDER_ID
+    return {**data, provider_id: {
+        "id": provider_id, "name": google_subscriptions.PROVIDER_NAME,
+        "api": google_subscriptions.QUOTA_URL, "env": [],
+        "models": {model: {"id": model, "name": name, "tool_call": True}
+                   for model, name in google_subscriptions.MODEL_NAMES.items()},
+        _LOKI_CREDENTIAL_REF_KEY: authentications.CredentialRef.google_ai_ultra().encode(),
+        _LOKI_SYNTHETIC_KEY: _GOOGLE_AI_SENTINEL,
+    }}
 
 
 def openai_request_profile(provider_entry, model_entry):
@@ -878,8 +896,14 @@ async def ensure_index(
         # without sending the credential to the catalog or caching it there.
         data = add_anthropic_subscription_catalog(data)
 
+    google_credential = authentications.CredentialRef.google_ai_ultra()
+    has_google = bool(google_subscriptions.MODEL_NAMES and credential_authority is not None
+                      and google_credential in credential_authority.available())
+    if has_google:
+        data = _add_google_ai_catalog(data)
+
     if models_dev_error is not None and not (
-            has_subscription and subscription_error is None):
+            has_google or (has_subscription and subscription_error is None)):
         if subscription_error is not None and diagnostic_writer is not None:
             diagnostic_writer(
                 f"OpenAI subscription model discovery failed: "
@@ -991,6 +1015,8 @@ def provider_protocol(provider_entry):
         }.get(shape)
     api = provider_entry.get("api") or ""
     detected = protocols.detect_protocol_from_url(api)
+    if detected == google_subscriptions.PROTOCOL and provider_entry.get(_LOKI_SYNTHETIC_KEY) is not _GOOGLE_AI_SENTINEL:
+        return None
     if detected in protocols.SUPPORTED_PROTOCOLS:
         return detected
     detected = protocols.detect_protocol_from_npm(provider_entry.get("npm"))
@@ -1393,7 +1419,9 @@ def provider_is_synthetic(provider_entry) -> bool:
     because downloaded JSON can put an unhashable value in this field.
     """
     marker = provider_entry.get(_LOKI_SYNTHETIC_KEY)
-    return marker is _OPENAI_SUBSCRIPTION_SENTINEL or marker is _ANTHROPIC_SUBSCRIPTION_SENTINEL
+    return any(marker is trusted for trusted in [
+        _OPENAI_SUBSCRIPTION_SENTINEL, _ANTHROPIC_SUBSCRIPTION_SENTINEL, _GOOGLE_AI_SENTINEL,
+    ])
 
 
 async def _confirm_catalog_endpoint(
