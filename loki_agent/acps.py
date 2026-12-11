@@ -47,6 +47,19 @@ def negotiate_protocol_version(params):
     return max(available)
 
 
+def prompt_key(params):
+    """Validate the v2 submission key before joining or inserting a prompt.
+
+    Null and absence disable deduplication. Never normalize a key or silently
+    drop an invalid one: either could execute a retry as a new submission.
+    """
+    key = params.get("idempotencyKey")
+    if key is not None and (not isinstance(key, str) or not 1 <= len(key) <= 255
+                            or any(0xD800 <= ord(char) <= 0xDFFF for char in key)):
+        raise TransportError("idempotencyKey must be a string of 1 to 255 characters", code=INVALID_PARAMS)
+    return key
+
+
 # ACP carries prompts/catalogs, unlike small credential RPC. The public budget
 # counts UTF-8 JSON bytes before LF; both subprocess backends use this same bound.
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024

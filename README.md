@@ -1494,6 +1494,12 @@ finished. Cancelling queued execution does not erase an already acknowledged
 user message. These are frontend protocol differences, not separate compaction
 or model backends.
 
+In v2, retry a `session/prompt` submission with the same `idempotencyKey` and
+a new RPC ID. Loki returns the inserted message ID without repeating the work.
+Use a new key to submit the same text intentionally. Keys for retained user
+messages survive restart; keys for live-only commands such as `/compact` are
+recognized only while the session stays active on that connection.
+
 ### Message and saved-log formats
 
 ACP messages are limited to **16 MiB of UTF-8 JSON before the newline** on both

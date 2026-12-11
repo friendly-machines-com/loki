@@ -432,6 +432,21 @@ class Front:
             task.add_done_callback(owner.tasks.discard)
         return task
 
+    def _reply_ids(self, message):
+        # Only the original admitted request owns the grouped replies. An
+        # invalid reuse of an in-flight RPC ID must not settle that request.
+        identifier = message["id"]
+        if self.protocol_version == 2 and message.get("method") == "session/prompt" and isinstance(identifier, int | str):
+            pending = self._v2_prompt_cancellations.get(identifier)
+            if pending is not None and pending["request"] is message:
+                return pending["ids"]
+        return [identifier]
+
+    def _retire_prompt(self, message):
+        if self.protocol_version == 2 and message.get("method") == "session/prompt":
+            for identifier in self._reply_ids(message):
+                self._v2_prompt_cancellations.pop(identifier, None)
+
     def _error(self, message, error):
         if not self._connected:
             return
@@ -443,7 +458,8 @@ class Front:
             data = getattr(error, "data", None)
             if data is not None:
                 detail["data"] = data
-            self.write(acps.error_response(message["id"], detail))
+            for identifier in self._reply_ids(message):
+                self.write(acps.error_response(identifier, detail))
 
     def _reserve_session(self, session_id: object):
         if not savefiles.valid_chat_id(session_id):
@@ -493,6 +509,7 @@ class Front:
         predecessor = None
         forwarded = None
         changing = False
+        prompt_key = None
         try:
             if not isinstance(params, dict):
                 raise acps.TransportError(
@@ -514,7 +531,7 @@ class Front:
                             pending["cancelled"] = True
                             channel = pending["owner"].channel
                             if channel is not None:
-                                channel.cancel_prompt(target)
+                                channel.cancel_prompt(pending["ids"][0])
                     return
                 if method == "session/load":
                     raise acps.TransportError("use session/resume with replayFrom", code=acps.METHOD_NOT_FOUND)
@@ -562,13 +579,26 @@ class Front:
                     # still waiting at the front rather than already inserted by
                     # the worker. Other sessions and later submissions survive.
                     for identifier, pending in self._v2_prompt_cancellations.items():
-                        if pending["owner"] is owner:
+                        if pending["owner"] is owner and identifier == pending["ids"][0]:
                             pending["cancelled"] = True
                             owner.channel.cancel_prompt(identifier)
                 predecessor = owner.forwarded
                 if method == "session/prompt":
-                    if self.protocol_version == 2 and request_id in self._v2_prompt_cancellations:
-                        raise acps.TransportError("request id is already pending", code=acps.INVALID_REQUEST)
+                    if self.protocol_version == 2:
+                        if request_id in self._v2_prompt_cancellations:
+                            raise acps.TransportError("request id is already pending", code=acps.INVALID_REQUEST)
+                        prompt_key = acps.prompt_key(params)
+                        # Only the front can see retries while insertion is still
+                        # waiting to reach the worker. Join the one forwarding
+                        # and withdrawal decision, but give each RPC its reply.
+                        # After a cancellation cutoff a new attempt stands alone.
+                        if prompt_key is not None:
+                            joined = next((p for p in self._v2_prompt_cancellations.values()
+                                           if p["owner"] is owner and p["key"] == prompt_key and not p["cancelled"]), None)
+                            if joined is not None:
+                                joined["ids"].append(request_id)
+                                self._v2_prompt_cancellations[request_id] = joined
+                                return
                     forwarded = asyncio.Event()
                     owner.forwarded = forwarded
                 changing = method == "session/set_config_option"
@@ -578,7 +608,8 @@ class Front:
                 self._operate(message, owner, predecessor, forwarded, changing),
                 name=f"acp-client-request-{request_id}", owner=owner)
             if self.protocol_version == 2 and method == "session/prompt":
-                self._v2_prompt_cancellations[request_id] = {"owner": owner, "cancelled": False}
+                self._v2_prompt_cancellations[request_id] = {
+                    "owner": owner, "cancelled": False, "request": message, "key": prompt_key, "ids": [request_id]}
             task.add_done_callback(
                 lambda task: self._cancelled_before_start(task, message, forwarded))
         except Exception as error:
@@ -592,10 +623,12 @@ class Front:
         if task.cancelled():
             if forwarded is not None:
                 forwarded.set()
-            self._v2_prompt_cancellations.pop(message.get("id"), None)
-            self._error(message, acps.TransportError(
-                "session operation was closed",
-                code=-32800 if self.protocol_version == 2 and message.get("method") == "session/prompt" else acps.INTERNAL_ERROR))
+            try:
+                self._error(message, acps.TransportError(
+                    "session operation was closed",
+                    code=-32800 if self.protocol_version == 2 and message.get("method") == "session/prompt" else acps.INTERNAL_ERROR))
+            finally:
+                self._retire_prompt(message)
 
     async def _operate(self, message, owner, predecessor, forwarded, changing):
         try:
@@ -617,8 +650,7 @@ class Front:
         except Exception as error:
             self._error(message, error)
         finally:
-            if self.protocol_version == 2 and message.get("method") == "session/prompt":
-                self._v2_prompt_cancellations.pop(message.get("id"), None)
+            self._retire_prompt(message)
             if forwarded is not None:
                 forwarded.set()
             if changing:
@@ -713,7 +745,7 @@ class Front:
                         if update.get("sessionUpdate") == "available_commands_update":
                             result["availableCommands"] = acp_events.commands_v2(update["availableCommands"])
                     updates = [update for update in updates if update.get("sessionUpdate") != "available_commands_update"]
-        outgoing = [acps.response(request_id, result=result)]
+        outgoing = [acps.response(identifier, result=result) for identifier in self._reply_ids(message)]
         if updates:
             # The client learns the session before commands and current plan.
             # These are fresh state, not conversation replay on resume.

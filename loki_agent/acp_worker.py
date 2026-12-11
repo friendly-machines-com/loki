@@ -67,6 +67,10 @@ class Worker:
         # Chosen only by the live front's prepare-open envelope, never a log.
         self.protocol_version = 1
         self._v2_pending = collections.deque()
+        # The queue loses entries on execution/cancellation and the transcript
+        # excludes live-only commands. Remember insertions for this worker's
+        # lifetime; only IDs saved on real user messages survive reconnection.
+        self._inserted_ids: set[str] = set()
         self._foreground_state = "idle"
         # The session reuses one event, cleared only when admitting a new
         # prompt. session/cancel and close set it; requests query is_set, and
@@ -128,7 +132,7 @@ class Worker:
                 update["error"]["data"] = error.data
         self.write(acps.notification("session/update", {"sessionId": self.session_id, "update": update}))
 
-    def _v2_insert(self, message, admitted):
+    def _v2_insert(self, message, admitted, *, keyed_id):
         """Logically insert a live ACP message, not a model prompt or receipt ACK.
 
         Preflight all envelopes before insertion. The caller-owned record marks
@@ -137,7 +141,7 @@ class Worker:
         commands remain live-only; ordinary user IDs are retained with their one
         canonical message when the shared interpreter consumes it.
         """
-        message_id = str(uuid.uuid4())
+        message_id = keyed_id or str(uuid.uuid4())
         content = copy.deepcopy(message["params"]["prompt"])
         reply = acps.response(message["id"], {"messageId": message_id})
         updates = [acps.notification("session/update", {"sessionId": self.session_id, "update": {
@@ -146,6 +150,8 @@ class Worker:
             for encoded in acps.encoded_messages(packet):
                 del encoded
         admitted.update(messageId=message_id, content=content)
+        if keyed_id is not None:
+            self._inserted_ids.add(keyed_id)
         self.write(reply)
         for packet in updates:
             self.write(packet)
@@ -206,11 +212,22 @@ class Worker:
         admitted = {}
         first = self._prompt_task is None or self._prompt_task.done()
         try:
-            compact = self._is_compact_control(message.get("params") or {})
+            params = message.get("params") or {}
+            compact = self._is_compact_control(params)
+            key = acps.prompt_key(params)
+            keyed_id = None
+            if key is not None:
+                # ACP v2 permits deriving the opaque ID from the key. Its
+                # session scope prevents cross-session correlation; the key
+                # itself never enters the log, provider input, or live echo.
+                keyed_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"loki:acp:{self.session_id}:{key}"))
+                if keyed_id in self._inserted_ids:
+                    self.write(acps.response(message["id"], {"messageId": keyed_id}))
+                    return
             if first:
                 self.cancel_event.clear()
                 self._state("running")
-            self._v2_insert(message, admitted)
+            self._v2_insert(message, admitted, keyed_id=keyed_id)
             if compact:
                 self.compaction_requests.request()
             else:
@@ -222,7 +239,7 @@ class Worker:
                 raise
             self.write(acps.error_response(message["id"], {
                 "code": -32800 if not self.session.active else error.code, "message": str(error)}))
-            if first:
+            if first and self._foreground_state != "idle":
                 self._state("idle", stop_reason="error", error=error)
 
     def _is_compact_control(self, params):
@@ -842,6 +859,14 @@ class Worker:
         # ACP load reconstructs the client's view; resume reconstructs only
         # the agent's context and must not emit historical session updates.
         self.session.context_snapshot()
+        if self.protocol_version == 2:
+            # Whether or not history was requested, retries must recognize
+            # retained messages even outside the latest inference window.
+            for event in self.session.transcript_items:
+                if event.get('type') == 'message' and event.get('role') == 'user':
+                    identifier = formats._protocol_fields(event, 'loki').get('acp_message_id')
+                    if isinstance(identifier, str):
+                        self._inserted_ids.add(identifier)
         if pending.open_method == "session/load":
             self._replay_transcript()
             # The front maps v2 replayFrom:start to load. Finish even an empty
@@ -956,9 +981,7 @@ class Worker:
             blocks = replays.classify_event(
                 event, show_reasoning=self.session.reasoning_traces == 'on')
             if self.protocol_version == 2 and event.get('type') == 'message' and event.get('role') == 'user':
-                native = event.get('protocol_data')
-                metadata = native.get('loki') if isinstance(native, dict) else None
-                metadata = metadata if isinstance(metadata, dict) else {}
+                metadata = formats._protocol_fields(event, 'loki')
                 message_id = metadata.get('acp_message_id', f'history-user-{index}')
                 if not isinstance(message_id, str) or not message_id or message_id in user_ids:
                     raise formats.TranscriptFormatError('saved ACP user message identity is invalid or duplicated')

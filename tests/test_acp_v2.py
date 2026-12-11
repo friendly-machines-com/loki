@@ -70,6 +70,45 @@ class NegotiationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FrontCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_keyed_waiters_share_insertion_failure_or_withdrawal_but_not_other_sessions(self):
+        messages = []
+        front = acp.Front(None, messages.append, CredentialStore({}))
+        self.addAsyncCleanup(front.shutdown)
+        front.initialize({"protocolVersion": 2, "info": {"name": "client", "version": "test"}})
+        owners = []
+        for name in ["one", "two"]:
+            owner = front._reserve_session(name)
+            owner.state = "active"
+            owner.channel = mock.Mock(_closed=False, process=mock.Mock(returncode=None), close=mock.AsyncMock(),
+                                      request=mock.AsyncMock(return_value={"messageId": name}))
+            owners.append(owner)
+        first, second = owners
+        gate = first.forwarded
+        gate.clear()
+
+        def submit(identifier, name="one"):
+            front.handle(acps.request(identifier, "session/prompt", {
+                "sessionId": name, "idempotencyKey": "one-submission", "prompt": [{"type": "text", "text": "/compact"}]}))
+
+        submit(1)
+        submit(2)
+        submit(3, "two")
+        front.handle(acps.notification("$/cancel_request", {"requestId": 2}))
+        submit(4)
+        submit(5)
+        gate.set()
+        await asyncio.gather(*list(front._tasks))
+        self.assertEqual(len(messages), 5)
+        replies = {message["id"]: message for message in messages}
+        for identifier in [1, 2]:
+            self.assertEqual(replies[identifier]["error"]["code"], -32800)
+        self.assertEqual(replies[3]["result"], {"messageId": "two"})
+        for identifier in [4, 5]:
+            self.assertEqual(replies[identifier]["result"], {"messageId": "one"})
+        first.channel.request.assert_awaited_once()
+        second.channel.request.assert_awaited_once()
+        self.assertFalse(front._v2_prompt_cancellations)
+
     async def test_withdrawal_and_session_cancel_reject_only_matching_uninserted_prompts(self):
         for method in ["$/cancel_request", "session/cancel"]:
             with self.subTest(method=method):
@@ -171,6 +210,50 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChannelInsertionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_v2_keys_are_validated_and_only_consumed_at_insertion(self):
+        session = Session()
+        self.addAsyncCleanup(session.close_state)
+        messages = []
+        worker = acp_worker.Worker(session, messages.append)
+        worker.protocol_version = 2
+        self.addAsyncCleanup(worker.close)
+
+        async def submit(identifier, key, text="/pwd"):
+            await worker.handle(acps.request(identifier, "session/prompt", {
+                "idempotencyKey": key, "prompt": [{"type": "text", "text": text}]}))
+            return next(m for m in messages if m.get("id") == identifier)
+
+        for index, key in enumerate(["", "x" * 256, True, 123, [], {}, "\ud800"]):
+            self.assertEqual((await submit(index, key))["error"]["code"], acps.INVALID_PARAMS)
+        self.assertEqual((await submit(7, "A", ""))["error"]["code"], acps.INVALID_PARAMS)
+        self.assertFalse(any("method" in packet for packet in messages))
+        first = await submit(8, "A")
+        retry = await submit(9, "A")
+        self.assertEqual(first["result"], retry["result"])
+        for index, key in enumerate(["a", "😃" * 255, None, None], 10):
+            await submit(index, key)
+        self.assertEqual(len({packet["result"]["messageId"] for packet in messages if "result" in packet}), 5)
+        await worker._prompt_task
+        self.assertEqual(sum(m.get("params", {}).get("update", {}).get("sessionUpdate") == "user_message_chunk"
+                             for m in messages), 5)
+
+    async def test_cancelled_execution_keeps_its_live_only_compact_insertion(self):
+        session = Session()
+        self.addAsyncCleanup(session.close_state)
+        messages = []
+        worker = acp_worker.Worker(session, messages.append)
+        worker.protocol_version = 2
+        self.addAsyncCleanup(worker.close)
+        params = {"idempotencyKey": "compact-once", "prompt": [{"type": "text", "text": "/compact"}]}
+        await worker.handle(acps.request(1, "session/prompt", params))
+        first = next(packet["result"] for packet in messages if packet.get("id") == 1)
+        await worker.dispatch("session/cancel", {})
+        await worker._prompt_task
+        self.assertEqual(messages[-1]["params"]["update"]["stopReason"], "cancelled")
+        messages.clear()
+        await worker.handle(acps.request(2, "session/prompt", params))
+        self.assertEqual(messages, [acps.response(2, first)])
+
     async def test_close_before_foreground_task_starts_publishes_idle_cancelled(self):
         session = Session()
         self.addAsyncCleanup(session.close_state)
@@ -349,16 +432,22 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
                 seen.append(json.loads(line))
 
         identifiers = []
+        submissions = {}
         for request_id, text, reason in [(3, "/compact", "end_turn"), (4, "work", "end_turn"),
                                          (5, "/compact", "error"), (6, "after failure", "end_turn")]:
-            reply, preceding = await self._request(front, request_id, "session/prompt", {
-                "sessionId": session_id, "prompt": [{"type": "text", "text": text}]})
+            submissions[request_id] = {"sessionId": session_id, "prompt": [{"type": "text", "text": text}],
+                                       "idempotencyKey": f"private-key-{request_id}"}
+            reply, preceding = await self._request(front, request_id, "session/prompt", submissions[request_id])
             self.assertEqual(list(reply), ["messageId"])
             identifiers.append(reply["messageId"])
             ended = await idle(preceding)
             self.assertEqual(ended["stopReason"], reason)
             if reason == "error":
                 self.assertIn("error", ended)
+            retry, extra = await self._request(front, 100 + request_id, "session/prompt", submissions[request_id])
+            self.assertEqual(retry, reply)
+            self.assertFalse(extra)
+        self.assertNotIn("private-key-", json.dumps(packets))
         self.assertEqual(len(set(identifiers)), 4)
         live_users = {packet.get("params", {}).get("update", {}).get("messageId") for packet in packets
                       if packet.get("params", {}).get("update", {}).get("sessionUpdate") == "user_message_chunk"}
@@ -373,7 +462,19 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay_updates.count({"sessionUpdate": "replay_complete"}), 1)
         self.assertEqual(replay_updates[-2:], [{"sessionUpdate": "replay_complete"},
                                                {"sessionUpdate": "state_update", "state": "idle"}])
+        self.assertNotIn("private-key-", json.dumps(replay))
         await self._finish(front, diagnostics, session_id)
+        # No replay is requested on this new connection. The archived work
+        # still identifies its retry, without an extra user echo or new turn.
+        resumed, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
+        await self._request(resumed, 1, "initialize", {
+            "protocolVersion": 2, "info": {"name": "wire-test", "version": "test"}})
+        _, sync = await self._request(resumed, 2, "session/resume", {"sessionId": session_id, "cwd": workspace})
+        self.assertEqual([message["params"]["update"]["sessionUpdate"] for message in sync], ["state_update"])
+        reply, extra = await self._request(resumed, 3, "session/prompt", submissions[4])
+        self.assertEqual(reply, {"messageId": identifiers[1]})
+        self.assertTrue(all(packet["params"]["update"]["sessionUpdate"] == "plan_update" for packet in extra))
+        await self._finish(resumed, diagnostics, session_id)
         # An unchanged v1 client never gets upgraded by the dual-version agent.
         v1, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
         initialized, _ = await self._request(v1, 1, "initialize", {"protocolVersion": 1})
