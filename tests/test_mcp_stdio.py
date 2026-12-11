@@ -370,7 +370,6 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(process.returncode)
 
     async def test_group_stop_pipe_accepts_descriptors_above_select_limit(self):
-        import fcntl
         import resource
 
         minimum = 1024
@@ -384,7 +383,7 @@ class NativeStdioTests(unittest.IsolatedAsyncioTestCase):
         # Leave the real launch and its stop protocol intact, assigning high
         # numbers at the existing duplication boundary for private handles.
         with mock.patch.object(host_ipc, "duplicate_for_child",
-                               side_effect=lambda fd: fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, minimum)):
+                               side_effect=lambda fd: host_ipc._dupfd_cloexec(fd, minimum)):
             owner, session = self.owner()
             self.assertEqual(await owner.connect("local", lambda: False), 1)
             await session.close_state()

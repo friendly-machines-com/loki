@@ -367,6 +367,65 @@ os.close(report)
                     self.assertEqual(process.returncode, 0, process.stderr)
                     self.assertEqual(process.stdout, b'borrowed object preserved')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux fcntl command ABI')
+    def test_missing_linux_binding_preserves_explicit_child_inheritance(self):
+        code = r'''
+import errno,fcntl,os,subprocess,sys
+from loki_agent import host_ipc
+
+fcntl.__dict__.pop('F_DUPFD_CLOEXEC', None)
+source, writer = os.pipe()
+original = os.fstat(source)
+os.close(0)
+copy = host_ipc.duplicate_for_child(source)
+assert copy >= 3 and copy != source
+assert not os.get_inheritable(copy)
+assert not hasattr(fcntl, 'F_DUPFD_CLOEXEC')
+assert os.path.samestat(original, os.fstat(copy))
+try:
+    os.fstat(0)
+except OSError as error:
+    assert error.errno == errno.EBADF
+else:
+    raise AssertionError('duplication filled a closed standard stream')
+
+probe = """
+import errno,os,sys
+fd, device, inode = map(int, sys.argv[1:4])
+try:
+    info = os.fstat(fd)
+except OSError as error:
+    assert error.errno == errno.EBADF
+    same = False
+else:
+    same = info.st_dev == device and info.st_ino == inode
+assert same == (sys.argv[4] == 'passed')
+"""
+command = [sys.executable, '-c', probe, str(copy), str(original.st_dev), str(original.st_ino)]
+subprocess.run([*command, 'absent'], close_fds=False, check=True)
+subprocess.run([*command, 'passed'], **host_ipc.spawn_kwargs([copy]), check=True)
+assert not os.get_inheritable(copy)
+os.close(copy)
+assert os.path.samestat(original, os.fstat(source))
+assert not os.get_inheritable(source)
+os.close(source)
+os.close(writer)
+'''
+        process = subprocess.run([sys.executable, '-c', code],
+                                 stdin=subprocess.DEVNULL, capture_output=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+
+    def test_missing_binding_does_not_use_linux_command_off_linux(self):
+        import fcntl
+
+        with mock.patch.dict(fcntl.__dict__), \
+                mock.patch.object(host_ipc, 'sys', mock.Mock(platform='darwin')), \
+                mock.patch.object(fcntl, 'fcntl') as operation:
+            fcntl.__dict__.pop('F_DUPFD_CLOEXEC', None)
+            with self.assertRaisesRegex(AttributeError, 'F_DUPFD_CLOEXEC'):
+                host_ipc.duplicate_for_child(0)
+        operation.assert_not_called()
+
     def test_owned_channel_references_avoid_closed_standard_streams(self):
         code = r'''
 import os,socket,sys
@@ -501,9 +560,10 @@ os.close(report)
         import fcntl
 
         with tempfile.TemporaryFile() as source:
-            with mock.patch.object(fcntl, 'fcntl', side_effect=OSError('copy refused')):
+            with mock.patch.object(fcntl, 'fcntl', side_effect=OSError('copy refused')) as operation:
                 with self.assertRaisesRegex(OSError, 'copy refused'):
                     host_ipc.duplicate_for_child(source.fileno())
+            operation.assert_called_once()
             os.fstat(source.fileno())
 
 

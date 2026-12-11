@@ -523,6 +523,18 @@ def watch_closed(end):
 
 
 if sys.platform != "win32":
+    def _dupfd_cloexec(fd: int, minimum: int) -> int:
+        import fcntl
+
+        if sys.platform == "linux":
+            # Debian 13's PyPy 7.3.19 lacks this binding; PyPy 8.0.0 added it
+            # <https://github.com/pypy/pypy/issues/5543>. Use the Linux UAPI
+            # command so close-on-exec is set atomically with allocation.
+            command = getattr(fcntl, "F_DUPFD_CLOEXEC", 1030)
+        else:
+            command = fcntl.F_DUPFD_CLOEXEC
+        return fcntl.fcntl(fd, command, minimum)
+
     def duplicate_for_child(fd: int) -> int:
         """Own a non-inheritable copy outside the child's standard streams.
 
@@ -530,9 +542,7 @@ if sys.platform != "win32":
         remains borrowed and unchanged, including when it occupies a closed
         standard-stream slot in the parent.
         """
-        import fcntl
-
-        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+        return _dupfd_cloexec(fd, 3)
 
     def owner_channel():
         """(parent end, child end) for the session-lifetime channel.
