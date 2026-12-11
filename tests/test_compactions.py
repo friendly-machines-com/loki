@@ -317,6 +317,33 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("additional_tools", [item.get("type") for item in self.sent[0]["input"]])
         self.assertEqual(self.sent[0]["input"][-1], {"type": "compaction_trigger"})
 
+    async def test_acp_load_replays_committed_compactions_in_place_without_checkpoint_content(self):
+        messages = []
+        worker = acp_worker.Worker(self.session, messages.append)
+        worker.can_report_compaction = True
+        for identifier in [1, 2]:
+            self.before = copy.deepcopy(self.session.transcript_items)
+            await worker.handle(acps.request(identifier, "session/prompt", self.params("/compact")))
+        live = [packet["params"]["update"] for packet in messages if "params" in packet]
+        completed = [update for update in live if update.get("status") == "completed"]
+        self.assertEqual(len({update["compactionId"] for update in completed}), 2)
+        self.assertNotIn("usage_update", [update["sessionUpdate"] for update in live])
+        self.assertNotIn(completed[0]["compactionId"], json.dumps(self.sent[1]))
+        self.session.transcript_items = savefiles.read_chat_log_snapshot(self.session.chat_log_path).events
+        for version, capable in [(1, False), (1, True), (2, True)]:
+            replay = []
+            reader = acp_worker.Worker(self.session, replay.append)
+            reader.protocol_version = version
+            reader.can_report_compaction = capable
+            reader._replay_transcript()
+            updates = [packet["params"]["update"] for packet in replay]
+            self.assertEqual([update for update in updates if update["sessionUpdate"] == "compaction_update"],
+                             completed if capable else [])
+            self.assertEqual(json.dumps(updates).count("[Context compacted]"), 0 if capable else 2)
+            self.assertEqual(json.dumps(updates).count("saved user"), 1)
+            self.assertNotIn("opaque-state", json.dumps(updates))
+            self.assertNotIn("usage_update", [update["sessionUpdate"] for update in updates])
+
     async def test_startup_noop_preserves_first_mode_prefix_without_any_publication(self):
         self.session.transcript_items = [formats.message_item("system", "saved initial instructions")]
         self.before_archive = self.session.transcript_items
@@ -1853,6 +1880,13 @@ print(json.dumps(result))
         self.assertEqual([update["status"] for update in lifecycle],
                          ["in_progress", "failed" if failure else "cancelled" if cancel else "completed"])
         self.assertEqual(lifecycle[0]["compactionId"], lifecycle[1]["compactionId"])
+        usage = [update for update in updates if update["sessionUpdate"] == "usage_update"]
+        if failure or cancel:
+            self.assertTrue(all(update["used"] is not None for update in usage))
+        else:
+            self.assertEqual(usage, [{"sessionUpdate": "usage_update", "used": 850, "size": 1000},
+                                     {"sessionUpdate": "usage_update", "used": None},
+                                     {"sessionUpdate": "usage_update", "used": 850, "size": 1000}])
         self.assertEqual(updates[-1]["state"], "idle")
         self.assertEqual(updates[-1]["stopReason"], "error" if failure else "cancelled" if cancel else "end_turn")
         self.assertEqual(len(self.sent), (2 if failure or cancel else 3) + compaction_retries)

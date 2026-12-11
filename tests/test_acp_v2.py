@@ -149,6 +149,27 @@ class EventIdentityTests(unittest.TestCase):
         self.assertNotIn("type", commands[0]["input"])
 
 
+class ReplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_v2_only_marks_successful_requested_replay_before_current_state(self):
+        session = Session()
+        self.addAsyncCleanup(session.close_state)
+        packets = []
+        worker = acp_worker.Worker(session, packets.append)
+        worker.protocol_version = 2
+        for method in ["session/new", "session/resume", "session/load"]:
+            packets.clear()
+            worker._pending_open = acp_worker.PendingSessionOpen(None, acp_worker._UNCHANGED, method)
+            worker.commit_open()
+            expected = ["replay_complete", "state_update"] if method == "session/load" else ["state_update"]
+            self.assertEqual([p["params"]["update"]["sessionUpdate"] for p in packets], expected)
+        packets.clear()
+        worker._pending_open = acp_worker.PendingSessionOpen(None, acp_worker._UNCHANGED, "session/load")
+        with mock.patch.object(worker, "_replay_transcript", side_effect=OSError("failed replay")):
+            with self.assertRaises(OSError):
+                worker.commit_open()
+        self.assertFalse(packets)
+
+
 class ChannelInsertionTests(unittest.IsolatedAsyncioTestCase):
     async def test_close_before_foreground_task_starts_publishes_idle_cancelled(self):
         session = Session()
@@ -275,8 +296,16 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
                                                       saved.todos, saved.state, toolsets=saved.toolsets))
 
         resumed, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
-        await self._request(resumed, 1, "initialize", {"protocolVersion": 1})
-        await self._request(resumed, 2, "session/load", {"cwd": workspace, "sessionId": session_id})
+        await self._request(resumed, 1, "initialize", {
+            "protocolVersion": 1, "clientCapabilities": {"session": {"compaction": {}}}})
+        _, history = await self._request(resumed, 2, "session/load", {"cwd": workspace, "sessionId": session_id})
+        updates = [packet["params"]["update"] for packet in history if packet.get("method") == "session/update"]
+        boundaries = [update for update in updates if update["sessionUpdate"] == "compaction_update"]
+        self.assertEqual(len(boundaries), 1)
+        self.assertEqual(boundaries[0]["status"], "completed")
+        self.assertTrue(boundaries[0]["compactionId"])
+        self.assertNotIn("replay_complete", [update["sessionUpdate"] for update in updates])
+        self.assertNotIn("synthetic-opaque-checkpoint", json.dumps(history))
         result, _ = await self._request(resumed, 3, "session/prompt", {
             "sessionId": session_id, "prompt": [{"type": "text", "text": "continue the chat"}]})
         self.assertEqual(result["stopReason"], "end_turn")
@@ -341,7 +370,9 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         retained = [update for update in replay_updates if update.get("sessionUpdate") == "user_message"]
         self.assertEqual({update["messageId"] for update in retained}, {identifiers[1], identifiers[3]})
         self.assertTrue(all(update["content"] == [] for update in retained))
-        self.assertEqual(replay_updates[-1], {"sessionUpdate": "state_update", "state": "idle"})
+        self.assertEqual(replay_updates.count({"sessionUpdate": "replay_complete"}), 1)
+        self.assertEqual(replay_updates[-2:], [{"sessionUpdate": "replay_complete"},
+                                               {"sessionUpdate": "state_update", "state": "idle"}])
         await self._finish(front, diagnostics, session_id)
         # An unchanged v1 client never gets upgraded by the dual-version agent.
         v1, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)

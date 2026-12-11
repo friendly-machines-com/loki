@@ -844,6 +844,11 @@ class Worker:
         self.session.context_snapshot()
         if pending.open_method == "session/load":
             self._replay_transcript()
+            # The front maps v2 replayFrom:start to load. Finish even an empty
+            # replay before emitting current usage/state, never on a failed replay.
+            if self.protocol_version == 2:
+                self.write(acps.notification("session/update", {
+                    "sessionId": self.session_id, "update": {"sessionUpdate": "replay_complete"}}))
             self._publish_context_usage()
         self._state(self._foreground_state, snapshot=True)
         return {
@@ -936,7 +941,18 @@ class Worker:
         # flat text projection loses is_error. Replay must use that existing
         # flag, just like live updates, not infer status from a formatted title.
         user_ids = set()
+        compaction_ids = set()
         for index, event in enumerate(self.session.transcript_items):
+            if event.get('type') == 'context_replace' and (self.protocol_version == 2 or self.can_report_compaction):
+                # Only committed boundaries are retained. Replay their final
+                # state in archive order, never their nested inference inputs.
+                identifier = compactions.replay_id(event, index)
+                if identifier in compaction_ids:
+                    raise formats.TranscriptFormatError('duplicate saved compaction identity')
+                compaction_ids.add(identifier)
+                self.write(acps.notification('session/update', acp_events.compaction_update(
+                    self.session_id, identifier, 'completed')))
+                continue
             blocks = replays.classify_event(
                 event, show_reasoning=self.session.reasoning_traces == 'on')
             if self.protocol_version == 2 and event.get('type') == 'message' and event.get('role') == 'user':

@@ -88,6 +88,7 @@ class Requests:
             nonlocal compaction_id
             compaction_id = str(uuid.uuid4())
             emit({"type": "compaction_started", "compaction_id": compaction_id})
+            return compaction_id
 
         try:
             text = await operation(started)
@@ -217,7 +218,7 @@ async def request_v2(context, active_events, tools, thinking, cancel_check, *, c
     return checkpoint_response
 
 
-def build_v2_window(active_events, checkpoint_response):
+def build_v2_window(active_events, checkpoint_response, *, compaction_id=None):
     """Retain local instruction/user messages, then the NEW checkpoint response.
 
     Provider output cannot universally choose Loki's retained window. This first
@@ -238,5 +239,25 @@ def build_v2_window(active_events, checkpoint_response):
         raise CompactionError("Context compaction returned an invalid response.")
     events = retained_messages(active_events)
     window = copy.deepcopy(events + [checkpoint_response])
+    # The live operation ID belongs to this replacement, not the provider's
+    # encrypted item. Keep it with our response metadata so ACP can replay
+    # the same entity after restart without changing the v5 record or wire input.
+    if compaction_id is not None:
+        window[-1].setdefault("protocol_data", {}).setdefault("loki", {})["compaction_id"] = compaction_id
     formats.validate_replacement(window)
     return window
+
+
+def replay_id(record, index):
+    # Older v5 windows lack an ID. The append-only archive index is stable
+    # across loads and disjoint from live UUIDs. Never echo arbitrary log data.
+    window = record["events"]
+    if window:
+        saved = formats._protocol_fields(window[-1], "loki").get("compaction_id")
+        if isinstance(saved, str) and len(saved) == 36:
+            try:
+                if str(uuid.UUID(saved)) == saved:
+                    return saved
+            except ValueError:
+                pass
+    return f"history-compaction-{index}"

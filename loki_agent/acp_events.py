@@ -71,8 +71,8 @@ def plan(session_id: str, todos: list) -> dict:
 def context_usage(session_id, snapshot):
     """ACP carries counts; presentation and integer rounding belong to clients.
 
-    Unknown is not zero. ACP usage_update has no unknown/reset representation,
-    so clients retain their last report until another usable observation.
+    Unknown is not zero. V1 requires both counts. V2 can explicitly clear
+    the old measurement on live compaction, separately from this snapshot.
     """
     if snapshot.usage is None or snapshot.capacity is None:
         return None
@@ -113,6 +113,13 @@ def tool_call_update(session_id: str, tool_call_id: str, content,
     return {"sessionId": session_id, "update": update}
 
 
+def compaction_update(session_id, compaction_id, status, *, error=None):
+    update = {"sessionUpdate": "compaction_update", "compactionId": compaction_id, "status": status}
+    if error is not None:
+        update["error"] = error
+    return {"sessionId": session_id, "update": update}
+
+
 def map_event(session_id: str, event: dict, state: dict, *, compaction=False, protocol_version=1) -> list:
     """Translate one Loki on_event into zero or more update params.
 
@@ -124,16 +131,17 @@ def map_event(session_id: str, event: dict, state: dict, *, compaction=False, pr
     if kind in ["compaction_started", "compaction_completed", "compaction_failed", "compaction_cancelled"]:
         # Only the settled execution owner emits these events, never busy
         # receipt. Untyped v1 text therefore cannot splice into live deltas.
-        # Lifecycle is live presentation: saved replacements retain their
-        # existing ordinary replay notice, not an invented ID/final outcome.
         if compaction and event.get("compaction_id") is not None:
-            update = {"sessionUpdate": "compaction_update",
-                      "compactionId": event["compaction_id"],
-                      "status": {"compaction_started": "in_progress", "compaction_completed": "completed",
-                                 "compaction_failed": "failed", "compaction_cancelled": "cancelled"}[kind]}
-            if kind == "compaction_failed":
-                update["error"] = event["text"]
-            return [{"sessionId": session_id, "update": update}]
+            status = {"compaction_started": "in_progress", "compaction_completed": "completed",
+                      "compaction_failed": "failed", "compaction_cancelled": "cancelled"}[kind]
+            updates = [compaction_update(session_id, event["compaction_id"], status,
+                                         error=event["text"] if kind == "compaction_failed" else None)]
+            # A committed replacement invalidates only the measured count, not
+            # capacity or cost. Omission would leave stale usage in a v2 editor.
+            # A no-op has no operation ID; historical replay has its own snapshot.
+            if protocol_version == 2 and kind == "compaction_completed":
+                updates.append({"sessionId": session_id, "update": {"sessionUpdate": "usage_update", "used": None}})
+            return updates
         return [agent_message_chunk(session_id, event.get("text", "Compacting context."))]
     if kind == "reasoning_start":
         if protocol_version == 2:

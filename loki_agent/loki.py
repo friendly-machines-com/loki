@@ -2958,8 +2958,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
             raise compactions.CompactionError("The conversation or selected model changed; context was not compacted.")
 
     recheck()
-    if on_start is not None:
-        on_start()
+    compaction_id = on_start() if on_start is not None else None
     if not save_chat_log(events=archive):
         raise compactions.CompactionError("The conversation could not be saved; context was not compacted.")
     await pipeline.prepare_compaction(
@@ -2972,7 +2971,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
     recheck()
     checkpoint = await compactions.request_v2(
         context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery)
-    window = compactions.build_v2_window(active, checkpoint)
+    window = compactions.build_v2_window(active, checkpoint, compaction_id=compaction_id)
     # Projection validates origin/profile compatibility before a candidate can
     # replace history. The provider owns framing; saved provenance cannot choose it.
     context.config.chat_provider.streaming_chat_payload(window, tools, context.config.model)
