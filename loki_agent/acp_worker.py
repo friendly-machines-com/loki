@@ -400,19 +400,27 @@ class Worker:
             else:
                 result = await self.dispatch(message.get("method"), params, thinking=thinking)
         except acps.TransportError as error:
+            reply = acps.error_response(request_id, {"code": error.code, "message": str(error)})
+        except Exception as error:
+            reply = acps.error_response(request_id, {"code": acps.INTERNAL_ERROR, "message": str(error)})
+        else:
+            reply = acps.response(request_id, result=result)
+
+        # A v1 client can send the next queued prompt as soon as it sees the
+        # reply. Settle controls received during the end hook before releasing
+        # it, without changing the already finished task's outcome. A control
+        # received AFTER cancellation instead belongs to the next interval.
+        owner = asyncio.current_task() is self._prompt_task
+        cancelled = owner and (reply.get("result") or {}).get("stopReason") == "cancelled"
+        if owner and not cancelled:
+            await self._compaction_tail()
+        try:
+            self.write(reply)
+        except acps.TransportError as error:
+            # Encoding failed before any frame byte; retain the v1 error path.
             self.write(acps.error_response(
                 request_id, {"code": error.code, "message": str(error)}))
-        except Exception as error:
-            self.write(acps.error_response(
-                request_id, {"code": acps.INTERNAL_ERROR, "message": str(error)}))
-        else:
-            try:
-                self.write(acps.response(request_id, result=result))
-            except acps.TransportError as error:
-                # Encoding failed before any frame byte; retain the v1 error path.
-                self.write(acps.error_response(
-                    request_id, {"code": error.code, "message": str(error)}))
-        if asyncio.current_task() is self._prompt_task:
+        if cancelled:
             await self._compaction_tail()
 
     async def dispatch(
@@ -1280,7 +1288,7 @@ class Worker:
             try:
                 turn_text = await self._run_turn(on_event, thinking) or ""
             except BaseException as error:
-                if not self.cancel_event.is_set() or any(event.get("type") == "compaction_failed" for event in events):
+                if not self.cancel_event.is_set() or any(compactions.fails_turn(event) for event in events):
                     turn_error = error
                     raise
                 if not any(
@@ -1342,7 +1350,7 @@ class Worker:
     def _turn_failure(events: list) -> str | None:
         for event in events:
             kind = event.get("type")
-            if kind == "compaction_failed":
+            if compactions.fails_turn(event):
                 return compactions.failure_text(event["error"])
             if kind == "api_error":
                 return model_requests.format_error(event["error"])

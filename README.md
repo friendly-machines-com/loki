@@ -540,6 +540,7 @@ its dependencies. This POSIX example adds Loki to the default list-valued
 
 ```elisp
 (require 'agent-shell)
+(setq agent-shell-prompt-queue-merge nil)
 
 (add-to-list
  'agent-shell-agent-configs
@@ -561,6 +562,14 @@ its dependencies. This POSIX example adds Loki to the default list-valued
 Replace the example command with the **absolute path** to your `loki-acp`.
 If you customize agent-shell's configuration through a function, return this
 configuration from that function rather than applying `add-to-list` to it.
+
+**Keep queue merging disabled.** By default, agent-shell joins prompts queued
+while busy into a single message separated by blank lines. If you queue
+`/compact` and then `Run tests`, Loki receives a command with invalid arguments
+and neither action runs. It cannot distinguish that message from one multiline
+prompt. With `agent-shell-prompt-queue-merge` set to `nil`, agent-shell sends
+one prompt at a time in order after each successful turn. After an error,
+use `M-x agent-shell-prompt-queue-resume` to continue a paused queue.
 
 Open a file in the project and run **`M-x agent-shell`**, then select Loki. Use
 **`C-u M-x agent-shell`** to force a new shell. Select a model using the editor's
@@ -693,6 +702,42 @@ Startup does not create or rewrite the file. Hooks and compaction permissions
 come from this user configuration, **not from a repository or a saved chat**.
 Restart Loki or your ACP agent after editing it.
 
+### Automatic compaction
+
+In the terminal and ACP, Loki automatically [compacts a saved conversation](#context-compaction)
+when the model reports using **80%** of its context window. These are the defaults:
+
+```ini
+[compaction]
+auto_threshold_percent = 80
+allow_opaque_checkpoints = false
+```
+
+Set `auto_threshold_percent` to a whole number from `1` to `100`, or to `0` to
+turn off automatic compaction. You can still use `/compact` at any time.
+Compaction can take minutes and uses additional model requests.
+
+Loki compares token counts, not the rounded display. For example, 79.9% may
+show as `80%` but does not trigger the default. A new chat can show
+`Context: unknown` even if the window size is known: the provider has not yet
+reported usage. Neither unknown usage nor an unknown window size triggers
+compaction. Opening a chat or switching models does not trigger it either.
+
+**If usage stays high:** After compaction, Loki waits for a new measurement.
+If it is still at or above the configured percentage, Loki waits until half
+the remaining space fills before compacting again. For example:
+
+- At 83%, Loki compacts. The next measurement is 82%, so the next trigger is 91%.
+- At 91%, Loki compacts. The next measurement is 86%, so the next trigger is 93%.
+- At 93%, Loki compacts. The next measurement is 42%, so the trigger returns to 80%.
+
+To avoid repeated interruptions, Loki makes at most **three automatic attempts**
+while usage stays high. It also pauses automatic attempts after a failed or
+cancelled attempt, or if no space remains at the first measurement after
+compaction. A fresh measurement below the configured threshold resets the
+limit and restores the original trigger. Unknown usage does not reset it.
+This state is local to the running conversation and selected connection.
+
 ### Opaque compaction checkpoints
 
 Loki saves conversations under `.loki/chats` in the workspace. People who
@@ -700,13 +745,9 @@ receive the project should be able to inspect what compaction retained. By
 default, `/compact` uses a readable text summary on all supported connections.
 The distinction is what gets saved, not where the summary is generated.
 
-To allow checkpoints that only the provider can interpret, add this to your
-user `settings.ini` (default: `false`):
-
-```ini
-[compaction]
-allow_opaque_checkpoints = true
-```
+To allow checkpoints that only the provider can interpret, set
+`allow_opaque_checkpoints = true` in the same `[compaction]` section.
+This permission is independent of the automatic threshold.
 
 This applies to both the terminal and ACP. It does **not** disable or remove
 provider reasoning data needed to continue a conversation, including encrypted
@@ -1030,15 +1071,18 @@ in the archive but is no longer part of the active context.
 
 ### When compaction runs
 
-- During a turn, compaction waits for the current model sampling and complete
-  tool batch to finish, then that turn continues using the new context.
-- Repeated requests while waiting/running share one operation.
+- [Automatic compaction](#automatic-compaction) uses a fresh, successful model
+  response. If it requests tools, Loki remembers the measurement and finishes
+  the whole batch, including any questions, before compacting and continuing.
+- If the response is the final answer, Loki displays it and finishes compaction
+  before releasing the next queued prompt. You can keep typing while you wait.
+- A manual request that reaches Loki while compaction is pending or running
+  shares the same operation. The automatic trigger never submits a user prompt.
 - In an idle chat, the command compacts without starting another coding task.
 - If there is nothing removable, such as startup instructions alone, it reports
   `Nothing to compact` without a hook, save or provider request.
-- There is no automatic threshold, overflow or model-change trigger. Compact
-  **before** the service rejects an oversized request; compaction itself needs
-  to send context and is not a guaranteed rescue after overflow.
+- A large prompt or tool result can exceed the remaining space before the next
+  measurement. An overflow error does not itself trigger automatic compaction.
 
 If the service rejects the summary request for size, Loki can summarize an
 older part instead. It tries progressively shorter sections starting at the
@@ -1072,8 +1116,10 @@ rejections of a text summary go directly to the shorter-prefix logic instead
 of retrying the same input. Local admission, policy, validation and save
 errors are not model-request retries. An unrecovered mid-turn failure ends the
 turn while preserving completed work and attempting its normal notification.
-Idle failures leave the frontend usable; idle/post-turn compaction does not
-invoke the turn-error hook.
+Idle compaction and automatic compaction after the final answer use bounded
+request retries without the turn-error hook. If that automatic attempt fails,
+Loki reports the failure separately. The completed answer still counts as a
+successful turn, so an editor can send the next queued prompt.
 
 A client that queues input while busy may not deliver `/compact` until the turn
 ends; server support alone cannot bypass the client's queue. Loki supports
@@ -1235,7 +1281,8 @@ command.1 = /home/me/bin/precompact-policy.py
 cwd = /home/me/project
 ```
 
-Input fields are `event` (`pre_compact`), `operation` (`client_summary` or `remote_v2`),
+Input fields are `event` (`pre_compact`), `trigger` (`automatic` or `manual`),
+`operation` (`client_summary` or `remote_v2`),
 `conversation_id`, `chat_log_path`, `chat_log_cwd`, `model`, and `provider`.
 `chat_log_cwd` is the lookup context for the log pathname, not necessarily the
 hook's configured `cwd`. The log can contain sensitive history.

@@ -659,7 +659,10 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
                         mock.patch.object(terminal_frontend, "input_session", return_value=inputs), \
                         mock.patch.object(terminal_frontend.terminals, "open_terminal_stdin"), \
                         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(await terminal_frontend.async_main(["-r", path], settings.Settings()), 0)
+                    # Observe the resumed request without automatically compacting
+                    # the fixture's next 85% response.
+                    config = settings.Settings(compaction=settings.CompactionSettings(auto_threshold_percent=0))
+                    self.assertEqual(await terminal_frontend.async_main(["-r", path], config), 0)
                 if lite:
                     confirm.assert_awaited_once()
                     self.assertEqual(len(self.sent), sent_before + 1)
@@ -971,6 +974,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
 
             async def policy(command, payload, cwd, timeout, **kwargs):
                 self.assertEqual(payload["event"], "pre_compact")
+                self.assertEqual(payload["trigger"], "manual")
                 self.assertEqual(payload["chat_log_path"], self.session.chat_log_path)
                 self.assertNotIn("access-sentinel", json.dumps(payload))
                 with open(payload["chat_log_path"], encoding="utf-8") as stream:
@@ -1339,13 +1343,13 @@ print(json.dumps(result))
     def params(self, text):
         return {"sessionId": "compact-session", "prompt": [{"type": "text", "text": text}]}
 
-    def tui_inventory(self):
+    def tui_inventory(self, **overrides):
         return loki.CredentialInventory({
             "LOKI_API_BASE": authentications.OPENAI_CHATGPT_RESPONSES_URL,
             "LOKI_PROVIDER": formats.OPENAI_RESPONSES, "LOKI_MODEL": self.session.model,
             "LOKI_CREDENTIAL_REF": authentications.CredentialRef.openai_subscription().encode(),
             "LOKI_OPENAI_REQUEST_PROFILE": json.dumps(self.session.runtime_config.chat_provider.openai_request_profile.to_dict()),
-            "LOKI_STREAM": "1"}, self.broker.available())
+            "LOKI_STREAM": "1", **overrides}, self.broker.available())
 
     async def test_compact_is_advertised_and_arguments_cannot_become_model_input(self):
         with mock.patch.object(acp_commands.skills, "available", return_value=[]):
@@ -1566,6 +1570,65 @@ print(json.dumps(result))
             self.assertEqual(await terminal_frontend.async_main([], settings.Settings()), 0)
         self.assertIn("\n[Compaction requested]\n", output.getvalue())
         self.assertIn("The turn ended before context compaction could run.", errors.getvalue())
+
+    async def _automatic_terminal_queue(self, *, failure):
+        from test_loki_tool_loop import ScriptedInputSession
+        inputs = ScriptedInputSession([])
+        inputs.user_messages = terminals.UserMessageQueue()
+        inputs.user_messages.put_nowait("first task")
+        self.idle_routing = False
+        self.mode = "missing" if failure else "valid"
+        self.pipeline.turn_end_hooks = [object()]
+        ready, release = asyncio.Event(), asyncio.Event()
+        self.pipeline.finish_turn = mock.AsyncMock(side_effect=lambda payload: self.assertTrue(release.is_set()))
+        output, errors = io.StringIO(), io.StringIO()
+
+        @contextlib.asynccontextmanager
+        async def hold(method, url, **kwargs):
+            if json.loads(kwargs["body"])["input"][-1].get("type") == "compaction_trigger":
+                self.before_archive = self.session.transcript_items
+                self.before = copy.deepcopy(self.before_archive)
+                ready.set()
+                await release.wait()
+            async with self.streaming(method, url, **kwargs) as response:
+                yield response
+
+        with mock.patch.object(loki, "CREDENTIALS", self.tui_inventory(LOKI_CONTEXT_WINDOW="1000")), \
+                mock.patch.object(terminal_frontend, "input_session", return_value=inputs), \
+                mock.patch.object(terminal_frontend.terminals, "open_terminal_stdin"), \
+                mock.patch.object(terminal_frontend, "new_chat_log_path", return_value=self.session.chat_log_path), \
+                mock.patch.object(terminal_frontend, "restore_output_area_after_input"), \
+                mock.patch.object(http_client, "async_http_stream", new=hold), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            owner = asyncio.create_task(terminal_frontend.async_main([], self.opt_in))
+            try:
+                await observe_fixture(ready.wait(), owner)
+                self.assertTrue(terminal_frontend._terminal_activity.compaction_running)
+                self.assertIn("[Auto-compacting context at 85%]", output.getvalue())
+                self.pipeline.finish_turn.assert_not_awaited()
+                for prompt in ["second task", "third task", "/quit"]:
+                    inputs.user_messages.put_nowait(prompt)
+                self.assertEqual(inputs.user_messages.message_count, 3)
+                self.assertEqual(len(self.sent), 1)
+                release.set()
+                self.assertEqual(await owner, 0)
+            finally:
+                release.set()
+                owner.cancel()
+                await asyncio.gather(owner, return_exceptions=True)
+        self.assertEqual(len(self.sent), 4)
+        self.assertEqual([self.sent[i]["input"][-1]["content"][0]["text"] for i in [0, 2, 3]],
+                         ["first task", "second task", "third task"])
+        self.assertEqual(errors.getvalue().count("Context compaction failed:"), int(failure))
+        self.assertEqual([call.args[0]["reason"] for call in self.pipeline.finish_turn.await_args_list], ["completed"] * 3)
+        self.assertEqual(self.pipeline.finish_turn.await_args_list[0].args[0]["text"], "ordinary answer")
+        self.assertEqual(inputs.user_messages.message_count, 0)
+
+    async def test_automatic_terminal_queue_resumes_after_success(self):
+        await self._automatic_terminal_queue(failure=False)
+
+    async def test_automatic_terminal_queue_resumes_after_maintenance_failure(self):
+        await self._automatic_terminal_queue(failure=True)
 
     async def test_terminal_subscription_uses_text_without_user_opt_in(self):
         await self._tui_running_control(use_text=True)
@@ -2023,6 +2086,8 @@ print(json.dumps(result))
         self.assertFalse(worker._compaction_replies)
 
     async def _finalization_control(self, failure):
+        # Only the manual control received inside the end hook should run.
+        self.session.compaction_settings = replace(self.opt_in.compaction, auto_threshold_percent=0)
         self.idle_routing = False
         self.mode = "missing" if failure else "valid"
         messages = []
@@ -2041,7 +2106,7 @@ print(json.dumps(result))
         @contextlib.asynccontextmanager
         async def inspect(method, url, **kwargs):
             if json.loads(kwargs["body"])["input"][-1].get("type") == "compaction_trigger":
-                self.assertIn(1, [message.get("id") for message in messages if "result" in message])
+                self.assertNotIn(1, [message.get("id") for message in messages if "result" in message])
                 self.before = copy.deepcopy(self.session.transcript_items)
             async with self.streaming(method, url, **kwargs) as response:
                 yield response
@@ -2068,10 +2133,11 @@ print(json.dumps(result))
         controls = [message for message in messages if message.get("id") in [2, 3]]
         self.assertEqual(len(controls), 2)
         self.assertTrue(all(("error" in message) == failure for message in controls))
+        self.assertEqual(messages[-1]["id"], 1, "end_turn releases the client's next queued prompt")
         self.assertIsNone(worker.compaction_requests.pending)
         self.assertFalse(worker._compaction_replies)
 
-    async def test_control_during_turn_end_is_a_single_idle_tail_after_original_reply(self):
+    async def test_control_during_turn_end_finishes_before_releasing_original_reply(self):
         await self._finalization_control(False)
 
     async def test_failed_idle_tail_does_not_retroactively_fail_the_completed_turn(self):
@@ -2165,7 +2231,7 @@ print(json.dumps(result))
     async def test_acp_v1_cancel_settles_all_controls_without_another_operation(self):
         await self._acp_control_journey(cancel=True)
 
-    async def _v2_control_journey(self, *, failure=False, cancel=False, compaction_retries=0):
+    async def _v2_control_journey(self, *, failure=False, cancel=False, compaction_retries=0, automatic=False):
         self.idle_routing = False
         self.ordinary_outputs = [self.tool_batch()]
         self.mode = "missing" if failure else "valid"
@@ -2198,6 +2264,12 @@ print(json.dumps(result))
             owner = worker._prompt_task
             try:
                 await observe_fixture(sampling_ready.wait(), owner)
+                if automatic:
+                    # No explicit intent until both tools have completed and
+                    # the 85% measurement has already started compaction.
+                    sampling_release.set()
+                    await observe_fixture(compact_ready.wait(), owner)
+                    self.assertEqual(self.session.transcript_items[-1]["call_id"], "step-two")
                 for identifier in [2, 3]:
                     await worker.handle(acps.request(identifier, "session/prompt", self.params("/compact")))
                 shared = worker.compaction_requests.pending
@@ -2243,6 +2315,49 @@ print(json.dumps(result))
         self.assertEqual({update["messageId"] for update in users}, {message["result"]["messageId"] for message in replies})
         self.assertTrue(all("messageId" in update for update in updates
                             if update["sessionUpdate"] in ["agent_message_chunk", "agent_thought_chunk"]))
+
+    async def test_automatic_batch_compaction_accepts_manual_joiners_and_finishes_once(self):
+        observed = self.enable_compaction_recovery()
+        await self._v2_control_journey(automatic=True)
+        self.assertEqual([entry["trigger"] for entry in observed], ["automatic"])
+        self.assertEqual(self.pipeline.finish_turn.call_args.args[0]["reason"], "completed")
+
+    async def test_automatic_batch_compaction_failure_stops_continuation(self):
+        await self._v2_control_journey(automatic=True, failure=True)
+        self.assertEqual(self.pipeline.finish_turn.call_args.args[0]["reason"], "error")
+        self.assertEqual(self.session.transcript_items[-1]["call_id"], "step-two")
+
+    async def test_cancelling_automatic_batch_compaction_settles_joiners(self):
+        await self._v2_control_journey(automatic=True, cancel=True)
+        self.assertEqual(self.pipeline.finish_turn.call_args.args[0]["reason"], "cancelled")
+
+    async def test_automatic_final_failure_does_not_invoke_turn_retry_or_lose_the_answer(self):
+        observed = self.enable_compaction_recovery()
+        self.idle_routing = False
+        self.mode = "missing"
+        self.pipeline.turn_end_hooks = [object()]
+        self.pipeline.finish_turn = mock.AsyncMock()
+        messages = []
+        worker = acp_worker.Worker(self.session, messages.append)
+        self.addAsyncCleanup(worker.close)
+
+        @contextlib.asynccontextmanager
+        async def inspect(method, url, **kwargs):
+            if json.loads(kwargs["body"])["input"][-1].get("type") == "compaction_trigger":
+                self.before = copy.deepcopy(self.session.transcript_items)
+            async with self.streaming(method, url, **kwargs) as response:
+                yield response
+
+        with mock.patch.object(http_client, "async_http_stream", new=inspect):
+            await worker.handle(acps.request(1, "session/prompt", self.params("work")))
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual([entry["event"] for entry in observed], ["pre_compact"])
+        self.assertEqual(observed[0]["trigger"], "automatic")
+        self.assertIn("Context compaction failed", json.dumps(messages))
+        self.assertEqual(messages[-1], acps.response(1, {"stopReason": "end_turn"}))
+        self.pipeline.finish_turn.assert_awaited_once()
+        self.assertEqual(self.pipeline.finish_turn.call_args.args[0]["text"], "ordinary answer")
+        self.assertEqual(self.pipeline.finish_turn.call_args.args[0]["reason"], "completed")
 
     async def test_v2_compaction_recovery_preserves_single_insertion_replies_and_lifecycle(self):
         observed = self.enable_compaction_recovery()

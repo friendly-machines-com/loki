@@ -350,6 +350,110 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(line, "front exited before idle")
             seen.append(json.loads(line))
 
+    async def _automatic_queue(self, version, *, failure):
+        workspace = self.enterContext(tempfile.TemporaryDirectory())
+        config = self.enterContext(tempfile.TemporaryDirectory())
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        write_user_settings(config, "[compaction]\nauto_threshold_percent = 73\n")
+        started, release = asyncio.Event(), asyncio.Event()
+        answer = "completed A " * 100
+
+        async def respond(request):
+            if len(requests) == 1:
+                return {"role": "assistant", "content": answer}
+            if len(requests) == 2:
+                started.set()
+                await release.wait()
+                return {"role": "assistant", "content": "incomplete" if failure else "<summary>finished A</summary>"}
+            return {"role": "assistant", "content": "next answer"}
+
+        endpoint, requests, _ = await self._provider(respond, usage={"prompt_tokens": 700, "completion_tokens": 30})
+        env = child_environment(HOME=workspace, PATH=os.environ.get("PATH", ""), TERM="dumb",
+                                XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, LOKI_CONTEXT_WINDOW="1000",
+                                LOKI_PROVIDER=formats.OPENAI_CHAT, LOKI_API_BASE=endpoint, LOKI_MODEL="workflow-model")
+        configure_container(env, workspace)
+        front, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
+        await self._request(front, 1, "initialize", {"protocolVersion": version, "info": {"name": "fifo", "version": "test"}})
+        opened, _ = await self._request(front, 2, "session/new", {"cwd": workspace})
+        session_id = opened["sessionId"]
+
+        def params(text):
+            return {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}
+
+        async def collect():
+            packets = []
+            idle_count = 0
+            while True:
+                line = await front.stdout.readline()
+                self.assertTrue(line, "front exited before finishing the queue")
+                packet = json.loads(line)
+                packets.append(packet)
+                self.assertNotIn("error", packet, packet)
+                if "id" in packet:
+                    if version == 1:
+                        # agent-shell with merging disabled releases B and C
+                        # immediately on each preceding successful response.
+                        self.assertTrue(release.is_set(), "v1 released its queue before compaction settled")
+                        self.assertEqual(packet["result"]["stopReason"], "end_turn")
+                        if packet["id"] == 5:
+                            return packets
+                        next_id = packet["id"] + 1
+                        front.stdin.write(acps.encode_message(acps.request(next_id, "session/prompt", params("B" if next_id == 4 else "C"))))
+                        await front.stdin.drain()
+                    elif packet["id"] == 5:
+                        queued.set()
+                update = packet.get("params", {}).get("update", {})
+                if update.get("state") == "idle" and "stopReason" in update:
+                    self.assertTrue(release.is_set(), "v2 reported idle during compaction")
+                    self.assertEqual(update["stopReason"], "end_turn", update)
+                    idle_count += 1
+                    if idle_count == 3:
+                        return packets
+
+        queued = asyncio.Event()
+        reader = asyncio.create_task(collect())
+        try:
+            front.stdin.write(acps.encode_message(acps.request(3, "session/prompt", params("A"))))
+            await front.stdin.drain()
+            await observe_fixture(started.wait(), reader)
+            if version == 2:
+                for identifier, text in [(4, "B"), (5, "C")]:
+                    front.stdin.write(acps.encode_message(acps.request(identifier, "session/prompt", params(text))))
+                await front.stdin.drain()
+                await observe_fixture(queued.wait(), reader)
+            self.assertEqual(len(requests), 2)
+            release.set()
+            packets = await reader
+        finally:
+            release.set()
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        await self._finish(front, diagnostics, session_id)
+        self.assertEqual(sorted(p["id"] for p in packets if "id" in p), [3, 4, 5])
+        self.assertEqual(len(requests), 4)
+        self.assertEqual([r["messages"][-1]["content"] for r in requests[2:]], ["B", "C"])
+        self.assertIn("Context is almost full", requests[1]["messages"][-1]["content"])
+        self.assertEqual(answer in json.dumps(requests[2]), failure)
+        updates = [p["params"]["update"] for p in packets if p.get("method") == "session/update"]
+        if version == 1:
+            text = "".join(u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk")
+            self.assertIn("[Auto-compacting context at 73%]", text)
+            self.assertIn("Context compaction failed" if failure else "finished A", text)
+        else:
+            self.assertEqual([u["status"] for u in updates if u["sessionUpdate"] == "compaction_update"],
+                             ["in_progress", "failed" if failure else "completed"])
+            self.assertEqual([u["content"]["text"] for u in updates if u["sessionUpdate"] == "user_message_chunk"], ["A", "B", "C"])
+
+    async def test_automatic_compaction_keeps_v1_client_queue_moving(self):
+        for failure in [False, True]:
+            with self.subTest(failure=failure):
+                await self._automatic_queue(1, failure=failure)
+
+    async def test_automatic_compaction_serializes_v2_queue(self):
+        for failure in [False, True]:
+            with self.subTest(failure=failure):
+                await self._automatic_queue(2, failure=failure)
+
     async def test_worker_uses_user_permission_not_saved_state_and_preserves_reasoning(self):
         workspace = self.enterContext(tempfile.TemporaryDirectory())
         config = self.enterContext(tempfile.TemporaryDirectory())

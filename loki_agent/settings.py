@@ -58,6 +58,8 @@ class CompactionSettings:
     # Project chats should retain inspectable context when there is a choice.
     # This permission concerns checkpoints, not model reasoning needed on resume.
     allow_opaque_checkpoints: bool = False
+    # Zero disables only the automatic trigger, not explicit /compact.
+    auto_threshold_percent: int = field(default=80, metadata={"minimum": 0, "maximum": 100})
 
 
 @dataclass(frozen=True)
@@ -83,7 +85,7 @@ class HookConfigurationError(SettingsError):
 _HOOK_PHASES = {
     "pre_tool_call": (None, "deny"),
     "pre_tool_gate": (None, "deny"),
-    # Manual compaction policy is a fail-closed allow/deny gate, not a context
+    # Compaction policy is a fail-closed allow/deny gate, not a context
     # producer. Only trusted user configuration can install it; runtime input
     # and saved/provider JSON never create hooks or relax its error default.
     "pre_compact": (None, "deny"),
@@ -111,6 +113,7 @@ def _definitions():
                 "section": section.name,
                 "key": option.name,
                 "default": getattr(defaults, option.name),
+                "metadata": option.metadata,
             }
 
 
@@ -161,6 +164,19 @@ def read_ini(file, *, directory_fd=None, name=None):
     return parser
 
 
+def _validate_preference(definition, value):
+    # Validate both decoded overrides and proposed updates before any write.
+    # A bool is an int in Python, but enabling a feature is not a percentage.
+    name = f"{definition['section']}.{definition['key']}"
+    if type(definition["default"]) is int:
+        minimum = definition["metadata"]["minimum"]
+        maximum = definition["metadata"]["maximum"]
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise SettingsError(f"{name} must be an integer from {minimum} to {maximum}")
+    elif type(value) is not bool:
+        raise SettingsError(f"{name} must be a boolean")
+
+
 def _overrides(parser, file):
     result = {}
     for definition in _definitions():
@@ -168,9 +184,9 @@ def _overrides(parser, file):
         if not parser.has_option(section, key):
             continue
         try:
-            # Each supported setting has a typed default. Add its codec here
-            # when introducing a setting whose type differs from this one.
-            value = parser.getboolean(section, key)
+            read = parser.getint if type(definition["default"]) is int else parser.getboolean
+            value = read(section, key)
+            _validate_preference(definition, value)
         except ValueError as error:
             raise SettingsError(
                 f"Invalid setting {section}.{key} in {file}: {error}") from error
@@ -348,8 +364,8 @@ async def update_user_settings(changes, *, file=None) -> Settings:
     for name, value in changes.items():
         if name not in definitions:
             raise SettingsError(f"Unknown setting: {name}")
-        if value is not None and type(value) is not type(definitions[name]["default"]):
-            raise SettingsError(f"{name} must be a boolean")
+        if value is not None:
+            _validate_preference(definitions[name], value)
     selected = user_path() if file is None else os.fspath(file)
     if not changes:
         return from_parser(read_ini(selected), file=selected)
@@ -399,7 +415,7 @@ async def update_user_settings(changes, *, file=None) -> Settings:
             else:
                 if not parser.has_section(section):
                     parser.add_section(section)
-                parser.set(section, key, "true" if value else "false")
+                parser.set(section, key, str(value).lower())
         result = from_parser(parser, file=selected)
         output = io.StringIO()
         parser.write(output)

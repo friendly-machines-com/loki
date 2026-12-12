@@ -19,6 +19,12 @@ class CompactionError(ValueError):
     """A refused operation or unusable candidate, not permission for a fallback."""
 
 
+def fails_turn(event):
+    # A maintenance failure still belongs to the compaction (and any manual
+    # waiters), but must not turn a finished answer into a failed prompt.
+    return event.get("type") == "compaction_failed" and not event.get("after_answer")
+
+
 class Requests:
     """Coalesce controls at intake without a second execution owner.
 
@@ -71,7 +77,7 @@ class Requests:
                 "The turn ended before context compaction could run.")}
         self._finish(self.pending, outcome, self.on_unstarted)
 
-    async def run(self, operation, on_event=None):
+    async def run(self, operation, on_event=None, *, automatic_at=None, after_answer=False):
         if self.pending is None:
             return None
         if self.running is not None:
@@ -85,7 +91,10 @@ class Requests:
         def started():
             nonlocal compaction_id
             compaction_id = str(uuid.uuid4())
-            emit({"type": "compaction_started", "compaction_id": compaction_id})
+            event = {"type": "compaction_started", "compaction_id": compaction_id}
+            if automatic_at is not None:
+                event["text"] = f"[Auto-compacting context at {automatic_at}%]"
+            emit(event)
             return compaction_id
 
         try:
@@ -111,6 +120,8 @@ class Requests:
                 if outcome is not None:
                     if compaction_id is not None:
                         outcome["compaction_id"] = compaction_id
+                    if automatic_at is not None and after_answer and outcome["type"] == "compaction_failed":
+                        outcome["after_answer"] = True
                     self._finish(future, outcome, emit)
             finally:
                 self.running = None

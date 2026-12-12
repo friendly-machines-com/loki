@@ -120,12 +120,56 @@ class ContextTracker:
         self._usage = None
         self._boundary = None
         self._historical = False
+        self._reset_automatic()
+
+    def _reset_automatic(self):
+        # One budget per uninterrupted spell above the configured threshold.
+        # It spans turns, not conversations, and is never loaded from a log.
+        # Three attempts allow two progressively smaller headroom retries
+        # without an endless sequence of expensive, ineffective summaries.
+        self._automatic_left = 3
+        self._minimum_used = 0
+
+    def automatic_due(self, snapshot, percent):
+        """Consume one fresh, successful foreground measurement, never a redraw.
+
+        The displayed percentage is rounded. Only the exact counts can decide
+        the threshold. Neither a missing measurement nor the compactor's bill
+        tells us how much space the installed window actually occupies.
+        """
+        if not percent or snapshot.stale or snapshot.usage is None or snapshot.capacity is None:
+            return False
+        used, capacity = snapshot.usage.used, snapshot.capacity.tokens
+        if used * 100 < capacity * percent:
+            self._reset_automatic()
+            return False
+        if not self._automatic_left:
+            return False
+        if self._minimum_used is None:
+            # First measurement after replacement: wait for half the remaining
+            # room to fill, rounding up to a whole token. No room means there
+            # is no strictly higher threshold to arm.
+            if used >= capacity:
+                self._automatic_left = 0
+            else:
+                self._minimum_used = (capacity + used + 1) // 2
+            return False
+        return used >= self._minimum_used
+
+    def compaction_finished(self, *, automatic, published):
+        # Any actual replacement needs a new baseline. A failed automatic
+        # attempt must not interrupt each subsequent prompt with the same error.
+        if published:
+            self._minimum_used = None
+        if automatic:
+            self._automatic_left = max(0, self._automatic_left - 1) if published else 0
 
     def snapshot(self, transcript, identity, capacity, *, live=False):
         reset = (self._transcript is not transcript
                  or self._identity != identity
                  or len(transcript) < self._processed)
         if reset:
+            self._reset_automatic()
             self._transcript = transcript
             self._identity = identity
             self._processed = 0
@@ -135,7 +179,7 @@ class ContextTracker:
         for index in range(self._processed, len(transcript)):
             event = transcript[index]
             if event.get("type") == "context_replace":
-                # Manual compaction replaced inference input: every earlier
+                # Compaction replaced inference input: every earlier
                 # observation now measures a different window, even on resume.
                 # The nested checkpoint's usage is compaction billing, NOT an
                 # observation of the installed context. Do not descend into it

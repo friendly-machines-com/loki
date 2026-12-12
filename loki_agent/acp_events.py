@@ -157,7 +157,12 @@ def map_event(session_id: str, event: dict, state: dict, *, compaction=False, pr
             if protocol_version == 2 and kind == "compaction_completed":
                 updates.append({"sessionId": session_id, "update": {"sessionUpdate": "usage_update", "used": None}})
             return updates
-        return [agent_message_chunk(session_id, event.get("text", "Compacting context."))]
+        text = event.get("text", "Compacting context.")
+        if kind == "compaction_started":
+            # V1 editors such as agent-shell concatenate message chunks. Keep
+            # the notice separate from the answer and the eventual outcome.
+            text = f"\n\n{text}\n"
+        return [agent_message_chunk(session_id, text)]
     if kind == "reasoning_start":
         if protocol_version == 2:
             state["thought_id"] = str(uuid.uuid4())

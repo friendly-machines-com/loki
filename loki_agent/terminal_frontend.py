@@ -748,6 +748,8 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
         terminal.reset_colors_and_flags()
     elif kind == "compaction_started":
         _terminal_activity.set_compaction_running(True)
+        if event.get("text"):
+            _emit_immediate_output(None, event["text"])
     elif kind in ["compaction_completed", "compaction_failed", "compaction_cancelled"]:
         started = event.get("compaction_id") is not None
         if started:

@@ -1691,38 +1691,54 @@ async def run_tool_loop_async(
         on_event = lambda event: None
     if on_response is None:
         on_response = lambda turn, event: None
-    # The foreground owner lends explicit intent, not a concurrent compactor.
+    # The foreground owner serializes both manual and automatic compaction.
     # Capture the same admitted inputs once; pending UI preferences cannot alter
     # a rollover or its continuation. Helpers/headless callers lend no intake.
     compaction_context = None
     compaction_tools = None
+    automatic_at = None
     if compaction_requests is not None:
         compaction_context = replace(_model_request_context(), config=copy.deepcopy(session.runtime_config))
         compaction_tools = (advertised_tools if advertised_tools is not None else
                             offered_tools(allowed, allow_ask=ask_user is not None))
 
-    async def service_compaction():
-        if compaction_requests is None or compaction_requests.pending is None:
+    async def service_compaction(*, after_answer=False):
+        nonlocal automatic_at
+        if compaction_requests is None or (compaction_requests.pending is None and automatic_at is None):
             return True
         if cancel_check():
             on_event({"type": "response_cancelled", "partial": False, "saved": True})
             return False
         if transcript_items and compactions.must_defer(compaction_context, transcript_items[-1]):
             return True
+        # A manual control received during the batch already owns this slot.
+        # Otherwise open one joinable group here, not a synthetic submission
+        # behind the queued prompts that need the space. Consume the observation
+        # once, before any await, including on failure or cancellation.
+        automatic = compaction_requests.pending is None
+        percent = automatic_at if automatic else None
+        automatic_at = None
+        if automatic:
+            compaction_requests.request()
+        # After the final answer the ordinary retry hook (possibly unlimited)
+        # must not keep an editor's queue waiting on automatic maintenance.
         outcome = await compaction_requests.run(
             lambda started: compact_context_async(
                 cancel_event=cancel_event, thinking=thinking, context=compaction_context,
-                tools=compaction_tools, codex_turn_state=codex_turn_state, on_start=started, recovery=recovery),
-            on_event)
+                tools=compaction_tools, codex_turn_state=codex_turn_state, on_start=started,
+                recovery=None if automatic and after_answer else recovery, automatic=automatic),
+            on_event, automatic_at=percent, after_answer=after_answer)
+        if automatic and (outcome["type"] != "compaction_completed" or "compaction_id" not in outcome):
+            session.context_usage.compaction_finished(automatic=True, published=False)
         if outcome["type"] == "compaction_cancelled":
             on_event({"type": "response_cancelled", "partial": False, "saved": True})
             return False
-        return outcome["type"] != "compaction_failed"
+        return not compactions.fails_turn(outcome)
 
     async def finish_settled(text):
-        # Tool-less follow-up and final responses do not pass through the batch
-        # loop-back. Service accepted intent here without inventing another sample.
-        return text if await service_compaction() else ""
+        # A final response does not pass through the batch loop-back. Finish
+        # maintenance before releasing the prompt, without another model turn.
+        return text if await service_compaction(after_answer=True) else ""
 
     if max_loops < 1:
         raise ValueError("max_loops must be at least 1")
@@ -1995,6 +2011,18 @@ async def run_tool_loop_async(
             # boundary, then let the provider continue from that history
             # without inventing a user message or tool result.
             continue
+
+        # Only a successful ordinary response can create automatic work. Never
+        # infer it from status redraws, restored history, an overflow error or
+        # a helper's usage. Remember the decision now: the first tool result
+        # will make this observation stale before the next safe boundary.
+        if (compaction_requests is not None and transcript_items is session.transcript_items
+                and session.chat_log_path and compaction_context.config is not None
+                and compaction_context.config.chat_provider.kind in protocols.SUPPORTED_PROTOCOLS
+                and (not tool_calls or loop_count < max_loops)):
+            snapshot = session.context_snapshot(live=True)
+            if session.context_usage.automatic_due(snapshot, compaction_context.compaction_settings.auto_threshold_percent):
+                automatic_at = snapshot.percentage
 
         if not turn.items:
             return await finish_settled("")
@@ -2453,9 +2481,9 @@ async def run_turn_end_hooks_async(events, text="", *, error=None):
     if not pipeline.turn_end_hooks or not current_session().active:
         return
     # Compaction failure is final notification input, never retry eligibility.
-    error_kinds = recoveries.MODEL_FAILURE_TYPES | {"transcript_error", "compaction_failed"}
+    error_kinds = recoveries.MODEL_FAILURE_TYPES | {"transcript_error"}
     failure = next((event for event in events
-                    if event.get("type") in error_kinds), None)
+                    if event.get("type") in error_kinds or compactions.fails_turn(event)), None)
     kinds = {event.get("type") for event in events}
     if error is not None or failure is not None:
         reason = "error"
@@ -2870,8 +2898,9 @@ def save_chat_log(*, events=None, on_published=None):
 
 
 async def compact_context_async(*, cancel_event, thinking=None, allowed=None, allow_ask=False,
-                                context=None, tools=None, codex_turn_state=None, on_start=None, recovery=None):
-    """Shared explicit operation; the existing turn/idle task retains execution.
+                                context=None, tools=None, codex_turn_state=None, on_start=None, recovery=None,
+                                automatic=False):
+    """Shared operation; the existing turn/idle task retains execution.
 
     Ordinary tool turns append responses before dispatch and ordinary clean saves
     may skip: neither can commit a checkpoint candidate safely. Capture identity,
@@ -2951,6 +2980,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
         raise compactions.CompactionError("The conversation could not be saved; context was not compacted.")
     await pipeline.prepare_compaction(
         {"event": "pre_compact", "operation": operation, "conversation_id": identity,
+         "trigger": "automatic" if automatic else "manual",
          # Preserve the log's opaque key AND its lookup context: a configured
          # hook cwd need not be Loki's fixed process cwd. Do not absolutize it.
          "chat_log_path": path, "chat_log_cwd": STARTUP_CWD,
@@ -2976,6 +3006,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
     def install():
         archive.append(record)
         session.context_snapshot(live=True)
+        session.context_usage.compaction_finished(automatic=automatic, published=True)
 
     if not save_chat_log(events=candidate, on_published=install):
         raise compactions.CompactionError("The compacted context could not be saved; previous context remains active.")

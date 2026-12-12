@@ -150,6 +150,68 @@ class SessionSnapshotTests(unittest.TestCase):
         self.session.transcript_items.append(response(self.session, **kwargs))
         return self.session.context_snapshot(live=True)
 
+    def test_automatic_compaction_needs_a_fresh_matching_measurement_and_exact_capacity(self):
+        due = self.session.context_usage.automatic_due
+        self.assertFalse(due(self.session.context_snapshot(), 80))
+        rounded = self.append_response(input_tokens=729)
+        self.assertEqual(rounded.text, "80%")
+        self.assertFalse(due(rounded, 80))
+        exact = self.append_response(input_tokens=730)
+        self.assertTrue(due(exact, 80))
+        self.assertFalse(due(exact, 0))
+        self.assertFalse(due(exact, 81))
+        self.assertFalse(due(replace(exact, capacity=None), 80))
+        self.assertFalse(due(self.append_response(input_tokens=900, status="incomplete"), 80))
+        self.assertFalse(due(self.append_response(usage=None), 80))
+        self.assertFalse(due(self.append_response(input_tokens=900, requested_model="another"), 80))
+        self.append_response(input_tokens=900)
+        self.session.replace_transcript(list(self.session.transcript_items), [], [], {}, "reloaded")
+        self.assertFalse(due(self.session.context_snapshot(), 80))
+
+    def test_adaptive_threshold_waits_for_half_the_free_tokens_then_resets(self):
+        tracker = self.session.context_usage
+
+        def due(used):
+            snapshot = self.append_response(input_tokens=used, output_tokens=0)
+            return tracker.automatic_due(snapshot, 80)
+
+        self.assertTrue(due(830))
+        tracker.compaction_finished(automatic=True, published=True)
+        self.assertFalse(tracker.automatic_due(self.append_response(usage=None), 80))
+        self.assertFalse(due(820))
+        self.assertFalse(due(909))
+        self.assertTrue(due(910))
+        tracker.compaction_finished(automatic=True, published=True)
+        self.assertFalse(due(861))
+        self.assertFalse(due(930))
+        self.assertTrue(due(931))
+        tracker.compaction_finished(automatic=True, published=True)
+        self.assertFalse(due(420))
+        self.assertTrue(due(800))
+
+    def test_automatic_limit_failure_and_full_window_wait_for_low_usage_or_new_connection(self):
+        tracker = self.session.context_usage
+
+        def due(used):
+            return tracker.automatic_due(self.append_response(input_tokens=used, output_tokens=0), 80)
+
+        for _ in range(3):
+            self.assertTrue(due(950))
+            tracker.compaction_finished(automatic=True, published=True)
+            self.assertFalse(due(900))
+        self.assertFalse(due(999))
+        self.assertFalse(due(790))
+        self.assertTrue(due(850))
+        tracker.compaction_finished(automatic=True, published=True)
+        self.assertFalse(due(1000))
+        self.assertFalse(due(1100))
+        self.assertFalse(due(799))
+        self.assertTrue(due(801))
+        tracker.compaction_finished(automatic=True, published=False)
+        self.assertFalse(due(901))
+        self.session.runtime_config = config(model="new")
+        self.assertTrue(due(901))
+
     def test_latest_exchange_not_sum_and_tool_results_are_unmeasured(self):
         self.assertEqual(self.append_response().text, "37%")
         self.session.transcript_items.append(formats.message_item(

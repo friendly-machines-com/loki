@@ -42,6 +42,25 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(settings.SettingsError, "compaction.allow_opaque_checkpoints"):
             await self.load(strict=True)
 
+    async def test_automatic_compaction_threshold_is_a_bounded_integer_not_a_boolean(self):
+        name = "compaction.auto_threshold_percent"
+        self.assertEqual((await self.load(strict=True)).compaction.auto_threshold_percent, 80)
+        await self.update({"compaction.allow_opaque_checkpoints": True})
+        for value in [0, 1, 73, 100, None]:
+            await self.update({name: value})
+            loaded = (await self.load(strict=True)).compaction
+            self.assertEqual(loaded.auto_threshold_percent, 80 if value is None else value)
+            self.assertTrue(loaded.allow_opaque_checkpoints)
+        original = self.file.read_bytes()
+        for value in [True, False, 80.5, "80", -1, 101]:
+            with self.subTest(value=value), self.assertRaises(settings.SettingsError):
+                await self.update({name: value})
+        self.assertEqual(self.file.read_bytes(), original)
+        for invalid in ["true", "off", "", "75%", "80.1", "101", "-1"]:
+            self.file.write_text(f"[compaction]\nauto_threshold_percent = {invalid}\n", encoding="utf-8")
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(settings.SettingsError, name):
+                await self.load(strict=True)
+
     async def test_default_location_uses_shared_config_directory_resolution(self):
         config_home = self.directory / "config"
         file = config_home / "loki" / "settings.ini"

@@ -1258,7 +1258,7 @@ class WorkerStartupCleanupTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _ACPFrontFixture:
-    async def _provider(self, respond, *, protocol=protocols.OPENAI_CHAT):
+    async def _provider(self, respond, *, protocol=protocols.OPENAI_CHAT, usage=None):
         """Script inference only; front, worker, delegation and tools stay real."""
         requests = []
         authorizations = []
@@ -1293,6 +1293,8 @@ class _ACPFrontFixture:
                     else:
                         reply = {'choices': [{'message': message, 'finish_reason':
                                               'tool_calls' if message.get('tool_calls') else 'stop'}]}
+                    if usage is not None and status == b'200 OK':
+                        reply['usage'] = usage
                 encoded = json.dumps(reply).encode()
                 writer.write(b'HTTP/1.1 ' + status + b'\r\nContent-Type: application/json\r\n'
                              b'Connection: close\r\nX-Workflow: observed\r\nContent-Length: '
