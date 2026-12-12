@@ -1615,29 +1615,6 @@ def offered_tools(allowed=None, *, allow_ask=False, registry=None):
     return skills.tools_for_model(tools, LOKI_CONFIG_DIR)
 
 
-def _turn_is_refusal(turn: formats.DecodedTurn) -> bool:
-    stop_reason = str(turn.metadata.get("stop_reason") or "").lower()
-    if stop_reason in ["refusal", "content_filter", "safety"]:
-        return True
-    for item in turn.items:
-        if item.get("type") != "message":
-            continue
-        if any(
-                isinstance(block, dict)
-                and block.get("type") == "refusal"
-                for block in item.get("content", [])):
-            return True
-    protocol_data = turn.metadata.get("protocol_data")
-    if isinstance(protocol_data, dict):
-        encoded = json.dumps(protocol_data, default=str).lower()
-        if any(marker in encoded for marker in [
-                '"reason": "content_filter"',
-                '"reason": "refusal"',
-                '"reason": "safety"']):
-            return True
-    return False
-
-
 async def run_tool_loop_async(
         transcript_items: list, allowed=None, max_loops=MAX_LOOP_LIMIT,
         chat_fn=None, on_event=None, cancel_check=None,
@@ -1730,6 +1707,8 @@ async def run_tool_loop_async(
         if cancel_check():
             on_event({"type": "response_cancelled", "partial": False, "saved": True})
             return False
+        if transcript_items and compactions.must_defer(compaction_context, transcript_items[-1]):
+            return True
         outcome = await compaction_requests.run(
             lambda started: compact_context_async(
                 cancel_event=cancel_event, thinking=thinking, context=compaction_context,
@@ -1966,7 +1945,7 @@ async def run_tool_loop_async(
         if assistant_text and not live_text_parts and not buffered_answer_displayed:
             on_event({"type": "assistant_message", "content": assistant_text})
 
-        if _turn_is_refusal(turn):
+        if formats.turn_is_refusal(turn):
             if tool_calls:
                 append_unexecuted_results(
                     tool_calls,
@@ -2922,12 +2901,12 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
     # An idle startup already contains instructions. Adding a checkpoint when
     # nothing can be omitted only breaks the first mode announcement's prefix.
     # A running caller reaches here only after its whole current batch settles.
-    if len(compactions.retained_messages(active)) == len(active):
-        return "Nothing to compact."
     original_config = session.runtime_config
     if context is None:
         context = replace(_model_request_context(), config=copy.deepcopy(original_config))
-    compactions.require_v2(context)
+    operation = compactions.operation(context, active)
+    if operation is None:
+        return "Nothing to compact."
     path = session.chat_log_path
     if not isinstance(path, str) or not path:
         raise compactions.CompactionError("Select a saved conversation before compacting context.")
@@ -2962,20 +2941,26 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
     if not save_chat_log(events=archive):
         raise compactions.CompactionError("The conversation could not be saved; context was not compacted.")
     await pipeline.prepare_compaction(
-        {"event": "pre_compact", "operation": "remote_v2", "conversation_id": identity,
+        {"event": "pre_compact", "operation": operation, "conversation_id": identity,
          # Preserve the log's opaque key AND its lookup context: a configured
          # hook cwd need not be Loki's fixed process cwd. Do not absolutize it.
          "chat_log_path": path, "chat_log_cwd": STARTUP_CWD,
          "model": context.config.model, "provider": context.config.chat_provider.provider_id},
         cancel_event=cancel_event, file_observations=session.file_observations)
     recheck()
-    checkpoint = await compactions.request_v2(
-        context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery)
-    window = compactions.build_v2_window(active, checkpoint, compaction_id=compaction_id)
-    # Projection validates origin/profile compatibility before a candidate can
-    # replace history. The provider owns framing; saved provenance cannot choose it.
-    context.config.chat_provider.streaming_chat_payload(window, tools, context.config.model)
+    if operation == "remote_v2":
+        checkpoint = await compactions.request_v2(
+            context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery)
+        window = compactions.build_v2_window(active, checkpoint, compaction_id=compaction_id)
+        # Validate checkpoint provenance against the selected wire profile.
+        context.config.chat_provider.streaming_chat_payload(window, tools, context.config.model)
+    else:
+        # The text producer checks both projections while measuring progress.
+        window = await compactions.request_summary(
+            context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery,
+            compaction_id=compaction_id, recheck=recheck)
     record = formats.context_replace_event(window)
+    summary = formats.CompactionSummary.from_window(record["events"])
     candidate = archive + [record]
     recheck()
 
@@ -2985,7 +2970,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
 
     if not save_chat_log(events=candidate, on_published=install):
         raise compactions.CompactionError("The compacted context could not be saved; previous context remains active.")
-    return "Context compacted. Earlier messages remain in the transcript."
+    return summary or "Context compacted. Earlier messages remain in the transcript."
 
 
 def mark_chat_log_dirty():

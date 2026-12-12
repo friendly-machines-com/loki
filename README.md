@@ -976,10 +976,29 @@ continue the conversation; it does not delete the saved transcript.
 /compact
 ```
 
-Actual remote compaction requires a saved conversation using the **native OpenAI
-ChatGPT subscription Responses connection**, including its selected Responses-Lite
-profile. It is not a general feature of every OpenAI-compatible API. Loki does
-not silently change your service, model or profile to compact.
+Compaction uses your saved conversation and selected model. It can cost tokens.
+Loki chooses the method **before** sending anything. It does not probe another
+endpoint, change models, or switch methods after a failed request.
+
+- **Text summary:** For ordinary chat connections, Loki sends the active context
+  to the same model with this final request:
+
+  ```text
+  Context is almost full. Summarize and reply with <summary> and insert the summary and </summary>.  Make sure to keep important things.
+  ```
+
+  Loki does not execute tools from the reply. It keeps the original system and
+  developer instructions, the new summary as assistant history, and your latest
+  request verbatim. It shows the generated request, how much history it sent,
+  and the retained summary after saving. The generated request is not a user
+  turn. It does not appear in prompt recall or subsequent model input.
+- **Native checkpoint:** The OpenAI ChatGPT subscription Responses connection
+  (including Responses-Lite) uses the service's encrypted checkpoint instead.
+  Loki retains all user messages and governing instructions. You cannot inspect
+  the checkpoint contents, and a different model or connection may be unable
+  to continue from it. The public Responses API uses the text method.
+
+### When compaction runs
 
 - During a turn, compaction waits for the current model sampling and complete
   tool batch to finish, then that turn continues using the new context.
@@ -991,11 +1010,18 @@ not silently change your service, model or profile to compact.
   **before** the service rejects an oversized request; compaction itself needs
   to send context and is not a guaranteed rescue after overflow.
 
-The current retention policy keeps saved system/developer instructions and user
-messages, followed by a new checkpoint. Older assistant/tool history remains in
-the archive but is not supplied verbatim to later inference. The checkpoint is
-lossy: something saved in an old tool result is not automatically remembered or
-retrieved later. Chats dominated by user messages can remain large.
+If the service rejects the summary request for size, Loki can summarize an
+older part instead. It tries progressively shorter sections starting at the
+beginning, keeping the unsent remainder unchanged. It never cuts between tool
+calls and their results. If no suitable section fits or the projected request
+would not shrink, the previous context stays active. Fewer bytes do not
+guarantee that the next request will fit the model's token limit.
+
+Both methods are lossy. Earlier tool output remains on disk but the model
+may no longer remember it. To inspect what remains active, look at the last
+`context_replace` entry's `events` in the saved chat and all subsequent events.
+For text compaction, the assistant summary's `protocol_data.loki` records the
+exact prompt, submitted prefix length, and total number of active events.
 
 Compaction reduces the prompt, **not disk or RAM use**: the full JSON archive is
 still saved and held in memory. Context usage becomes unknown after replacement
@@ -1006,12 +1032,14 @@ until an ordinary response reports another measurement.
 Cancel ongoing work with Ctrl+C in the terminal or the editor's cancellation
 control. A `/compact` request received after cancellation starts a separate
 attempt once the old one finishes. A rejected policy, failed request or
-cancellation before the save leaves the old context selected. Once the new
-checkpoint is saved, a cleanup error is a warning: the new context remains
-selected and the turn can continue.
+cancellation before the save leaves the old context selected. After publication,
+a cleanup error is a warning: the new context remains selected and the turn can
+continue.
 
-During an active turn, actual compaction-request failures use that turn's
-configured [retry hook](#retrying-model-requests). Local admission/policy/save
+During an active turn, compaction uses that turn's configured
+[retry hook](#retrying-model-requests) for request retries. Recognized size
+rejections of a text summary go directly to the shorter-prefix logic instead
+of retrying the same input. Local admission, policy, validation and save
 errors are not model-request retries. An unrecovered mid-turn failure ends the
 turn while preserving completed work and attempting its normal notification.
 Idle failures leave the frontend usable; idle/post-turn compaction does not
@@ -1177,7 +1205,7 @@ command.1 = /home/me/bin/precompact-policy.py
 cwd = /home/me/project
 ```
 
-Input fields are `event` (`pre_compact`), `operation` (`remote_v2`),
+Input fields are `event` (`pre_compact`), `operation` (`client_summary` or `remote_v2`),
 `conversation_id`, `chat_log_path`, `chat_log_cwd`, `model`, and `provider`.
 `chat_log_cwd` is the lookup context for the log pathname, not necessarily the
 hook's configured `cwd`. The log can contain sensitive history.

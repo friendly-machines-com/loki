@@ -95,6 +95,20 @@ class CompactionFormatTests(unittest.TestCase):
         self.assertIn("LOKI_STREAM=0", model_requests.format_error(error))
         self.assertEqual(error.code, "context_length_exceeded")
 
+    def test_oversized_acp_summary_clears_and_appends_once_for_replay(self):
+        summary = "a\n😀" * 500
+        packet = acps.notification("session/update", {"sessionId": "s", "update": {
+            "sessionUpdate": "compaction_update", "compactionId": "compact-1", "status": "completed",
+            "summary": [{"type": "text", "text": summary}]}})
+        with mock.patch.object(acps, "MAX_MESSAGE_BYTES", 512):
+            frames = list(acps.encoded_messages(packet))
+            self.assertTrue(all(len(frame) <= 513 for frame in frames))
+            updates = [acps.decode_message(frame)["params"]["update"] for frame in frames]
+        self.assertEqual(updates[0]["summary"], [])
+        self.assertTrue(all(update["compactionId"] == "compact-1" for update in updates))
+        self.assertTrue(all(update["sessionUpdate"] == "compaction_summary_chunk" for update in updates[1:]))
+        self.assertEqual("".join(update["content"]["text"] for update in updates[1:]), summary)
+
     def test_native_checkpoints_round_trip_fields_and_order(self):
         checkpoint = {"type": "compaction", "encrypted_content": "opaque", "optional": {"ordered": [2, 1]}}
         wire = {"object": "response", "status": "completed", "output": [
@@ -316,6 +330,206 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("opaque-state", json.dumps(self.sent[-1]))
         self.assertIn("additional_tools", [item.get("type") for item in self.sent[0]["input"]])
         self.assertEqual(self.sent[0]["input"][-1], {"type": "compaction_trigger"})
+
+    def select_chat(self, kind=formats.OPENAI_CHAT, *, stream=False):
+        self.session.runtime_config = connections.make_runtime_config(
+            "https://example.test/v1", kind, model="chat-model", stream=stream)
+        self.session.transcript_items = [
+            formats.instruction_item("original instructions"), formats.message_item("user", "first task"),
+            formats.model_response_event(kind, [formats.message_item("assistant", "long work " * 100)]),
+            formats.instruction_item("mode updated", authority="developer"),
+            formats.message_item("user", "current task")]
+
+    @staticmethod
+    def chat_reply(text):
+        return {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+
+    async def test_text_selection_storage_recompaction_and_model_switch(self):
+        raw = " \n<summary>keep this fact</summary>\n"
+        for kind, body in [
+                (formats.OPENAI_CHAT, self.chat_reply(raw)),
+                (formats.ANTHROPIC_MESSAGES, {"type": "message", "role": "assistant", "stop_reason": "end_turn",
+                                              "content": [{"type": "text", "text": raw}]}),
+                (formats.OPENAI_RESPONSES, {"object": "response", "status": "completed", "output": [
+                    {"type": "reasoning", "encrypted_content": "do not retain"},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": raw}]}]})]:
+            with self.subTest(kind=kind):
+                self.select_chat(kind)
+                original = copy.deepcopy(self.session.transcript_items)
+                provider = self.session.runtime_config.chat_provider
+                response = http_client.HttpResponse(provider.chat_url, 200, "OK", {}, json.dumps(body).encode())
+                with mock.patch.object(http_client, "async_http_request", return_value=response) as post, \
+                        mock.patch.object(self.pipeline, "prepare_compaction", new=mock.AsyncMock()) as gate:
+                    summary = await loki.compact_context_async(cancel_event=self.event)
+                    self.assertEqual(await loki.compact_context_async(cancel_event=self.event), "Nothing to compact.")
+                    gate.assert_awaited_once()
+                    self.assertEqual(gate.await_args.args[0]["operation"], "client_summary")
+                    post.assert_awaited_once()
+                    self.assertEqual(post.await_args.args[1], provider.chat_url)
+                    request = json.loads(post.await_args.kwargs["body"])
+                    self.assertNotIn("compaction_trigger", json.dumps(request))
+                    self.assertIn(compactions.SUMMARY_PROMPT, json.dumps(request))
+                    self.assertEqual(request["model"], "chat-model")
+                self.assertEqual(summary.text, "keep this fact")
+                saved = savefiles.read_chat_log_snapshot(self.session.chat_log_path).events
+                self.assertEqual(saved[:-1], original)
+                self.assertEqual(formats.user_prompt_history(saved), ["first task", "current task"])
+                active = formats.active_events(saved)
+                self.assertEqual(active[:2], [original[0], original[3]])
+                self.assertEqual(active[-1], original[-1])
+                self.assertEqual(formats.item_text(active[2]), raw)
+                self.assertEqual(active[2]["role"], "assistant")
+                self.assertEqual(formats.CompactionSummary.from_window(active), summary)
+                self.assertNotIn("do not retain", json.dumps(active))
+                self.assertFalse(formats.has_active_checkpoint(saved))
+                self.assertIsNone(self.session.context_snapshot(live=True).usage)
+                other = connections.make_runtime_config("https://different.test/v1", formats.OPENAI_CHAT, model="other")
+                loki.apply_runtime_config(other)
+                projected = json.dumps(other.chat_provider.chat_payload(saved, None, "other"))
+                self.assertNotIn(compactions.SUMMARY_PROMPT, projected)
+                self.assertNotIn("long work", projected)
+                self.assertIn("keep this fact", projected)
+                self.session.transcript_items.append(formats.message_item("user", "another task"))
+                turn = formats.DecodedTurn([formats.message_item("assistant", "<summary>new</summary>")])
+                with mock.patch.object(model_requests, "async_chat_completion", return_value=turn) as sample:
+                    await loki.compact_context_async(cancel_event=self.event)
+                self.assertNotIn("long work", json.dumps(sample.await_args.args[0]))
+                self.assertNotIn("keep this fact", json.dumps(formats.active_events(self.session.transcript_items)))
+                self.assertEqual(formats.user_prompt_history(self.session.transcript_items), ["first task", "current task", "another task"])
+
+    async def test_text_compaction_shrinks_one_long_turn_without_splitting_tools_or_consuming_retries(self):
+        self.select_chat()
+        active = self.session.transcript_items = [formats.instruction_item("saved"), formats.message_item("user", "work")]
+        for number in range(4):
+            calls = [formats.tool_call_item(f"{number}-{n}", "Read", {}) for n in range(2)]
+            active.append(formats.model_response_event(formats.OPENAI_CHAT, calls))
+            active.extend(formats.tool_result_for_call(call, "fact-" + call["call_id"] + " " * 500) for call in calls)
+        before = copy.deepcopy(active)
+        requests = []
+        keys = []
+
+        async def submit(method, url, **kwargs):
+            requests.append(json.loads(kwargs["body"]))
+            keys.append(kwargs["headers_in"]["Idempotency-Key"])
+            status, body = [
+                (413, {}), (400, {"error": {"code": "context_length_exceeded"}}),
+                (503, {"error": {"message": "try again"}}), (200, self.chat_reply("<summary>first results</summary>"))][len(requests) - 1]
+            return http_client.HttpResponse(url, status, "fixture", {}, json.dumps(body).encode())
+
+        policy = mock.AsyncMock(return_value=recoveries.RetryDecision(0))
+        with mock.patch.object(http_client, "async_http_request", new=submit), \
+                mock.patch.object(self.pipeline, "prepare_compaction", new=mock.AsyncMock()) as gate, contextlib.redirect_stderr(io.StringIO()):
+            summary = await loki.compact_context_async(cancel_event=self.event, recovery=recoveries.TurnRecovery(policy, self.event))
+        gate.assert_awaited_once()
+        policy.assert_awaited_once()
+        self.assertEqual(policy.await_args.args[0]["http_status"], 503)
+        self.assertEqual(len(set(keys)), 3)
+        self.assertEqual(keys[2], keys[3])
+        self.assertEqual([sum(m["role"] == "tool" for m in r["messages"]) for r in requests], [8, 6, 2, 2])
+        self.assertEqual(summary.submitted, 5)
+        selected = formats.active_events(active)
+        self.assertEqual(selected[2:], before[1:2] + before[5:])
+        self.assertEqual(active[:-1], before)
+        self.assertEqual(formats.pending_tool_calls(active), [])
+
+    async def test_streamed_size_rejection_does_not_replay_the_same_request(self):
+        self.select_chat(stream=True)
+        bodies = []
+        policy = mock.AsyncMock(return_value=recoveries.RetryDecision(None))
+
+        @contextlib.asynccontextmanager
+        async def stream(method, url, **kwargs):
+            bodies.append(json.loads(kwargs["body"]))
+
+            async def chunks():
+                if len(bodies) == 1:
+                    yield b'data: {"error":{"code":"context_length_exceeded","message":"too long"}}\n\n'
+                else:
+                    yield b'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"<summary>ok</summary>"},"finish_reason":"stop"}]}\n\n'
+                    yield b'data: [DONE]\n\n'
+            yield http_client.HttpStreamResponse(url, 200, "OK", {"content-type": "text/event-stream"}, chunks())
+
+        with mock.patch.object(http_client, "async_http_stream", new=stream):
+            summary = await loki.compact_context_async(cancel_event=self.event, recovery=recoveries.TurnRecovery(policy, self.event))
+        self.assertEqual(summary.text, "ok")
+        self.assertEqual(len(bodies), 2)
+        self.assertLess(len(bodies[1]["messages"]), len(bodies[0]["messages"]))
+        policy.assert_not_awaited()
+
+    async def test_messages_pause_is_resumed_before_servicing_summary(self):
+        self.select_chat(formats.ANTHROPIC_MESSAGES)
+        requests = compactions.Requests()
+        sequence = []
+
+        async def sample(events, **kwargs):
+            sequence.append("sample")
+            if len(sequence) == 1:
+                requests.request()
+                return formats.DecodedTurn([formats.message_item("assistant", "paused")], {
+                    "protocol": formats.ANTHROPIC_MESSAGES, "stop_reason": "pause_turn"})
+            self.assertEqual(events[-1]["stop_reason"], "pause_turn")
+            return formats.DecodedTurn([formats.message_item("assistant", "done")], {
+                "protocol": formats.ANTHROPIC_MESSAGES, "stop_reason": "end_turn"})
+
+        async def summarize(events, *args, **kwargs):
+            sequence.append("summary")
+            self.assertEqual(events[-2]["stop_reason"], "end_turn")
+            return formats.DecodedTurn([formats.message_item("assistant", "<summary>finished</summary>")])
+
+        with mock.patch.object(model_requests, "async_chat_completion", side_effect=summarize):
+            answer = await loki.run_tool_loop_async(self.session.transcript_items, chat_fn=sample,
+                                                    cancel_event=self.event, compaction_requests=requests)
+        self.assertEqual(sequence, ["sample", "sample", "summary"])
+        self.assertEqual(answer, "done")
+        self.assertEqual(self.session.transcript_items[-1]["type"], "context_replace")
+
+    async def test_unusable_summaries_do_not_publish_or_execute(self):
+        self.select_chat()
+        original = copy.deepcopy(self.session.transcript_items)
+        valid = "<summary>text</summary>"
+        answer = formats.message_item("assistant", valid)
+        turns = [formats.DecodedTurn([formats.message_item("assistant", value)]) for value in [
+            "plain", "<summary> </summary>", valid + valid, "before" + valid, valid + "after", "<summary>unclosed",
+            "<summary>" + "huge" * 500 + "</summary>"]]
+        turns.extend([formats.DecodedTurn([answer, formats.tool_call_item("never", "Write", {})]),
+                      formats.DecodedTurn([formats.message_item("system", valid)]),
+                      formats.DecodedTurn([answer], {"end_turn": False}),
+                      formats.DecodedTurn([answer], {"stop_reason": "content_filter"}),
+                      formats.DecodedTurn([answer], {"stop_reason": "pause_turn"}),
+                      formats.DecodedTurn([answer], {"stop_reason": "length"}, complete=False)])
+        for turn in turns:
+            with self.subTest(response=turn.metadata), mock.patch.object(model_requests, "async_chat_completion", return_value=turn) as sample, \
+                    mock.patch.object(loki, "execute_tool_call_async") as execute:
+                with self.assertRaises((formats.TranscriptFormatError, compactions.CompactionError)):
+                    await loki.compact_context_async(cancel_event=self.event)
+                sample.assert_awaited_once()
+                execute.assert_not_awaited()
+                self.assertEqual(self.session.transcript_items, original)
+                self.assertEqual(savefiles.read_chat_log_snapshot(self.session.chat_log_path).events, original)
+
+    async def test_text_size_failure_stops_on_cancel_staleness_or_no_smaller_prefix(self):
+        for mode in ["cancel", "stale", "indivisible", "unknown"]:
+            self.select_chat()
+            self.event.clear()
+            if mode == "indivisible":
+                self.session.transcript_items = self.session.transcript_items[:3]
+            original = copy.deepcopy(self.session.transcript_items)
+
+            async def fail(*args, **kwargs):
+                if mode == "cancel":
+                    self.event.set()
+                if mode == "stale":
+                    self.session.runtime_config.model = "changed"
+                raise model_requests.ApiError("fixture", 400, "bad", "{}" if mode == "unknown" else '{"error":{"code":"context_length_exceeded"}}')
+
+            expected = {"cancel": recoveries.Cancelled, "stale": compactions.CompactionError,
+                        "indivisible": compactions.CompactionError, "unknown": model_requests.ApiError}
+            with self.subTest(mode=mode), mock.patch.object(model_requests, "async_chat_completion", side_effect=fail) as sample:
+                with self.assertRaises(expected[mode]):
+                    await loki.compact_context_async(cancel_event=self.event)
+                sample.assert_awaited_once()
+                self.assertEqual(self.session.transcript_items, original)
+                self.assertEqual(savefiles.read_chat_log_snapshot(self.session.chat_log_path).events, original)
 
     async def test_acp_load_replays_committed_compactions_in_place_without_checkpoint_content(self):
         messages = []
@@ -1915,6 +2129,53 @@ print(json.dumps(result))
         with mock.patch.object(self, "streaming", new=repaired), contextlib.redirect_stderr(io.StringIO()):
             await self._v2_control_journey(compaction_retries=1)
         self.assertEqual([entry["event"] for entry in observed], ["pre_compact", "turn_error"])
+
+    async def test_summary_is_visible_on_terminal_and_v1_only_after_success(self):
+        self.select_chat()
+        messages = []
+        worker = acp_worker.Worker(self.session, messages.append)
+        private = "retained fact\x1b[2J"
+        turn = formats.DecodedTurn([formats.message_item("assistant", f"<summary>{private}</summary>")])
+        with mock.patch.object(model_requests, "async_chat_completion", return_value=turn):
+            await worker.handle(acps.request(1, "session/prompt", self.params("/compact")))
+        packets = [packet["params"]["update"] for packet in messages if "params" in packet]
+        self.assertTrue(all(packet["sessionUpdate"] == "agent_message_chunk" for packet in packets))
+        text = packets[-1]["content"]["text"]
+        self.assertIn(compactions.SUMMARY_PROMPT, text)
+        self.assertIn(private, text)
+        record = self.session.transcript_items[-1]
+        self.assertEqual(replays.classify_event(record)[0][1], text)
+        self.assertIn(text, [part for _, parts in savefiles.ResumeTranscriptRenderer().presentation([record]) for _, part in parts])
+        summary = formats.CompactionSummary.from_window(record["events"])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            terminal_frontend._terminal_agent_event({"type": "compaction_completed", "compaction_id": summary.compaction_id,
+                                                     "summary": summary, "text": text})
+        self.assertIn(compactions.SUMMARY_PROMPT, output.getvalue())
+        self.assertIn("retained fact", output.getvalue())
+        self.assertNotIn("\x1b[2J", output.getvalue())
+        self.assertEqual(output.getvalue().count("[Context compacted]"), 1)
+
+    async def test_summary_save_conflict_emits_no_candidate_and_keeps_original_window(self):
+        self.select_chat()
+        before = copy.deepcopy(self.session.transcript_items)
+        messages = []
+        worker = acp_worker.Worker(self.session, messages.append)
+        worker.protocol_version = 2
+        self.addAsyncCleanup(worker.close)
+
+        async def competing_save(*args, **kwargs):
+            with open(self.session.chat_log_path, "w", encoding="utf-8") as stream:
+                stream.write(savefiles.serialize_chat_log([formats.message_item("user", "newer version")], [], {}))
+            return formats.DecodedTurn([formats.message_item("assistant", "<summary>unpublished</summary>")])
+
+        with mock.patch.object(model_requests, "async_chat_completion", side_effect=competing_save):
+            await worker.handle(acps.request(1, "session/prompt", self.params("/compact")))
+            await worker._prompt_task
+        self.assertEqual(self.session.transcript_items, before)
+        self.assertNotIn("unpublished", json.dumps(messages))
+        self.assertNotIn(compactions.SUMMARY_PROMPT, json.dumps(messages))
+        self.assertIn("newer version", json.dumps(savefiles.read_chat_log_snapshot(self.session.chat_log_path).events))
+        self.assertEqual(messages[-1]["params"]["update"]["stopReason"], "error")
 
     async def test_v2_midturn_compaction_acks_immediately_and_coalesces_one_operation(self):
         await self._v2_control_journey()

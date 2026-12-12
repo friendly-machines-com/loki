@@ -100,11 +100,11 @@ def classify_event(event: dict, *, show_reasoning=False):
     if event_type == "tool_result":
         return classify_tool_result(event)
     if event_type == "context_replace":
-        # ACP replays archived history exactly once. The selected window is
-        # inference bookkeeping, not another transcript to recurse through;
-        # the unknown-event fallback would duplicate text and dump checkpoint
-        # data. Ordinary status text needs no new ACP compaction capability.
-        return [("agent", "[Context compacted]", ("session_event", "context_replace"))]
+        # V1 without typed compactions sees the same labeled command output
+        # as live delivery. Never recurse into retained messages/checkpoints.
+        summary = formats.CompactionSummary.from_window(event["events"])
+        text = summary.display_text if summary else "[Context compacted]"
+        return [("agent", text, ("session_event", "context_replace"))]
     # Unknown event types become visible text rather than being dropped.
     from pprint import pformat
     return [("agent",

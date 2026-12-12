@@ -756,6 +756,8 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
             _terminal_activity.set_compaction_running(False)
         if kind == "compaction_completed" and started:
             _emit_immediate_output(None, "[Context compacted]")
+            if event.get("summary") is not None:
+                _emit_immediate_output(None, event["summary"].display_text)
         else:
             failed = kind == "compaction_failed"
             text = compactions.failure_text(event["error"]) if failed else event["text"]

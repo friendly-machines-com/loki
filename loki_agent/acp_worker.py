@@ -971,12 +971,14 @@ class Worker:
             if event.get('type') == 'context_replace' and (self.protocol_version == 2 or self.can_report_compaction):
                 # Only committed boundaries are retained. Replay their final
                 # state in archive order, never their nested inference inputs.
-                identifier = compactions.replay_id(event, index)
+                summary = formats.CompactionSummary.from_window(event['events'])
+                identifier = compactions.replay_id(event, index, summary)
                 if identifier in compaction_ids:
                     raise formats.TranscriptFormatError('duplicate saved compaction identity')
                 compaction_ids.add(identifier)
-                self.write(acps.notification('session/update', acp_events.compaction_update(
-                    self.session_id, identifier, 'completed')))
+                for packet in acp_events.compaction_updates(
+                        self.session_id, identifier, 'completed', protocol_version=self.protocol_version, summary=summary):
+                    self.write(acps.notification('session/update', packet))
                 continue
             blocks = replays.classify_event(
                 event, show_reasoning=self.session.reasoning_traces == 'on')

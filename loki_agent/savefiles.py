@@ -789,7 +789,11 @@ class ResumeTranscriptRenderer:
             # Replay walks the archive, not inference selection. Recursing into
             # a snapshot would duplicate retained messages and the existing
             # unknown-event fallback would disclose its encrypted checkpoint.
-            return [("notice", [("literal", "[Context compacted]")])]
+            blocks = [("notice", [("literal", "[Context compacted]")])]
+            summary = formats.CompactionSummary.from_window(item["events"])
+            if summary is not None:
+                blocks.append(("notice", [("text", summary.display_text)]))
+            return blocks
         return [("other", [
             ("literal", "[Session event: "),
             ("atom", str(item_type or "unknown")),

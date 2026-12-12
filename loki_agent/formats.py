@@ -147,6 +147,69 @@ def message_item(role, content=None, **fields):
     return item
 
 
+@dataclass(frozen=True)
+class CompactionSummary:
+    """One portable assistant history message, not a new task or instruction.
+
+    Keep the response itself in canonical content. Only Loki sees the request
+    and extent metadata. The archive and preceding v5 selection reconstruct the
+    exact submitted prefix without copying it again. Live and replay displays
+    read the same text; saved metadata never chooses the next request prompt.
+    """
+
+    reply: str
+    prompt: str
+    submitted: int
+    total: int
+    compaction_id: str | None
+
+    def __post_init__(self):
+        reply = self.reply.strip()
+        if (not reply.startswith("<summary>") or not reply.endswith("</summary>")
+                or reply.count("<summary>") != 1 or reply.count("</summary>") != 1):
+            raise TranscriptFormatError("Expected exactly one <summary>...</summary> response.")
+        if not self.text.strip():
+            raise TranscriptFormatError("The model returned an empty summary.")
+        try:
+            self.reply.encode("utf-8")
+            self.prompt.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise TranscriptFormatError("Invalid Unicode in context summary.") from error
+
+    @property
+    def text(self):
+        return self.reply.strip()[len("<summary>"):-len("</summary>")]
+
+    @property
+    def request_text(self):
+        return f"Loki compaction request (first {self.submitted} of {self.total} active events):\n{self.prompt}"
+
+    @property
+    def display_text(self):
+        return f"{self.request_text}\nCompaction summary:\n{self.text}"
+
+    def to_message(self):
+        return message_item("assistant", self.reply, protocol_data={"loki": {
+            "compaction_id": self.compaction_id, "compaction_prompt": self.prompt,
+            "compaction_prefix": self.submitted, "compaction_total": self.total}})
+
+    @classmethod
+    def from_window(cls, window):
+        for event in window:
+            if event.get("type") != "message" or event.get("role") != "assistant":
+                continue
+            fields = _protocol_fields(event, "loki")
+            if "compaction_prompt" not in fields:
+                continue
+            prompt = fields["compaction_prompt"]
+            submitted = fields.get("compaction_prefix")
+            total = fields.get("compaction_total")
+            if not (isinstance(prompt, str) and type(submitted) is int and type(total) is int and 0 < submitted <= total):
+                raise TranscriptFormatError("Invalid saved compaction request.")
+            return cls(item_text(event), prompt, submitted, total, fields.get("compaction_id"))
+        return None
+
+
 def instruction_item(content, authority="system", **fields):
     return message_item(authority or "system", content, **fields)
 
@@ -310,6 +373,29 @@ class DecodedTurn:
             end_turn=self.metadata.get("end_turn"),
             protocol_data=self.metadata.get("protocol_data"),
         )
+
+
+def turn_is_refusal(turn: DecodedTurn) -> bool:
+    stop_reason = str(turn.metadata.get("stop_reason") or "").lower()
+    if stop_reason in ["refusal", "content_filter", "safety"]:
+        return True
+    for item in turn.items:
+        if item.get("type") != "message":
+            continue
+        if any(
+                isinstance(block, dict)
+                and block.get("type") == "refusal"
+                for block in item.get("content", [])):
+            return True
+    protocol_data = turn.metadata.get("protocol_data")
+    if isinstance(protocol_data, dict):
+        encoded = json.dumps(protocol_data, default=str).lower()
+        if any(marker in encoded for marker in [
+                '"reason": "content_filter"',
+                '"reason": "refusal"',
+                '"reason": "safety"']):
+            return True
+    return False
 
 
 def blocks_text(blocks):

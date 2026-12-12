@@ -1,16 +1,14 @@
-"""Native checkpoint requests and explicit retained-window policy, not Session I/O.
+"""Produce a replacement window, never execute a tool or change a Session.
 
-Terminal and ACP explicit requests borrow their existing idle/turn execution
-owner. An ordinary tool-loop response would execute calls and create task history;
-a V2 request must only produce a validated candidate. Borrow an explicit RequestContext and
-its existing credential leases, exact-URL authorization, cancellation and
-prepared-request replay. Active turns lend their same recovery policy; idle
-operations retain bounded transport retries. There is no second client/retry controller,
-ambient credential lookup, summary fallback, endpoint or profile switch here.
+ACP and terminal commands borrow their existing idle/turn execution owner.
+The selected connection determines the contract before policy or inference.
+Both producers borrow its request authority, cancellation and recovery; a
+failed checkpoint is never permission to send another kind of request.
 """
 
 import asyncio
 import copy
+import json
 import uuid
 
 from . import authentications, formats, model_requests, protocols, recoveries
@@ -91,8 +89,11 @@ class Requests:
             return compaction_id
 
         try:
-            text = await operation(started)
-            outcome = {"type": "compaction_completed", "text": text}
+            result = await operation(started)
+            if isinstance(result, formats.CompactionSummary):
+                outcome = {"type": "compaction_completed", "text": result.display_text, "summary": result}
+            else:
+                outcome = {"type": "compaction_completed", "text": result}
         except recoveries.Cancelled:
             outcome = {"type": "compaction_cancelled", "text": "Context compaction cancelled."}
         except (CompactionError, formats.TranscriptFormatError, protocols.ProtocolError,
@@ -128,9 +129,71 @@ def retained_messages(active_events):
 
 
 def failure_text(error):
-    # Both frontends label the same failure. This request always streams, so
-    # select the shared diagnostic without the inapplicable opt-out advice.
+    # Native requests always stream; switching transport cannot rescue an
+    # oversized prompt either. Keep the actual provider diagnostic on both UIs.
     return "Context compaction failed: " + model_requests.format_error(error, include_streaming_hint=False)
+
+
+SUMMARY_PROMPT = ("Context is almost full. Summarize and reply with <summary> and insert the summary "
+                  "and </summary>.  Make sure to keep important things.")
+
+
+def _latest_user(events):
+    return next((i for i in range(len(events) - 1, -1, -1)
+                 if events[i].get("type") == "message" and events[i].get("role") == "user"), None)
+
+
+def _new_material(event, index, latest):
+    if event.get("type") != "message":
+        return True
+    if event.get("role") == "assistant":
+        # Fold the previous summary into new work, but do not pay to paraphrase
+        # it again when it is the only history besides the protected request.
+        return "compaction_prompt" not in formats._protocol_fields(event, "loki")
+    return event.get("role") == "user" and index != latest
+
+
+def _uses_chat(context):
+    config = context.config
+    return (config is not None and config.chat_provider.provider_id != "openai-subscription"
+            and config.chat_provider.kind in protocols.SUPPORTED_PROTOCOLS)
+
+
+def _must_continue(event):
+    return (event.get("type") == "model_response"
+            and (event.get("stop_reason") == "pause_turn" or event.get("end_turn") is False)
+            and not formats.response_tool_calls(event))
+
+
+def must_defer(context, event):
+    # The native trigger is not a user message. A summary prompt is, so it
+    # cannot be inserted between a provider pause and its continuation.
+    return _uses_chat(context) and _must_continue(event)
+
+
+def operation(context, active):
+    """Choose before billing, independently of any request failure.
+
+    Only the subscription has a qualified native contract. A broken native
+    profile/login is not a different kind of connection. Other real adapters
+    can already ask the selected model for text. No-op checks precede admission
+    so an instruction-only startup needs neither a model nor a saved log.
+    """
+    if _uses_chat(context):
+        latest = _latest_user(active)
+        if not any(_new_material(event, i, latest) for i, event in enumerate(active)):
+            return None
+        if not context.config.model:
+            raise CompactionError("Select a model before compacting context.")
+        if latest is None:
+            raise CompactionError("There is no user request to retain.")
+        if _must_continue(active[-1]):
+            raise CompactionError("The provider must finish its paused operation before compaction.")
+        return "client_summary"
+    if len(retained_messages(active)) == len(active):
+        return None
+    require_v2(context)
+    return "remote_v2"
 
 
 def require_v2(context):
@@ -175,11 +238,8 @@ async def request_v2(context, active_events, tools, thinking, cancel_check, *, c
         raise recoveries.Cancelled()
     config = context.config
     provider = config.chat_provider
-    payload = provider.streaming_chat_payload(
-        active_events, tools, config.model, prompt_cache_key=context.conversation_id,
-        reasoning_effort=thinking.effort, thinking_mode=thinking.mode,
-        thinking_budget=thinking.budget, reasoning_retention=thinking.retention,
-        reasoning_traces=thinking.traces)
+    payload = model_requests.sampling_payload(
+        active_events, tools, context=context, thinking=thinking, reasoning_effort=thinking.effort, stream=True)
     payload["input"].append({"type": "compaction_trigger"})
     checkpoint_response = None
 
@@ -248,12 +308,135 @@ def build_v2_window(active_events, checkpoint_response, *, compaction_id=None):
     return window
 
 
-def replay_id(record, index):
+def _prefixes(active, latest):
+    """Try the whole window once, then strictly smaller settled prefixes.
+
+    Prefer leaving the current turn intact. In a long single turn we can still
+    cut between completed batches. A response and ALL its results, or a paused
+    provider operation and its continuation, must stay on the same side.
+    Build the cuts only on overflow. Halving bounds the number of failed sizing
+    attempts; there is never more than one successful, lossy summarization.
+    """
+    yield len(active)
+    cuts = []
+    pending = 0
+    continuing = False
+    for i, event in enumerate(active[:-1]):
+        kind = event["type"]
+        if kind == "model_response":
+            pending += len(formats.response_tool_calls(event))
+            continuing = _must_continue(event)
+        elif kind == "tool_result":
+            pending -= 1
+        if pending or continuing or not _new_material(event, i, latest):
+            continue
+        if kind == "message" and event["role"] == "user" and active[i + 1]["type"] == "model_response":
+            continue
+        cuts.append(i + 1)
+    count = sum(end <= latest for end in cuts) or len(cuts)
+    while count:
+        yield cuts[count - 1]
+        count //= 2
+
+
+def _summary_reply(turn):
+    # A transport success and even DecodedTurn.complete do not rule out a
+    # refusal, required continuation, or tool call. Neither reasoning nor
+    # provider instructions may supply the text we promote to history.
+    if formats.turn_is_refusal(turn):
+        raise CompactionError("The model refused to summarize the conversation.")
+    reason = turn.metadata.get("stop_reason")
+    if (not turn.complete or turn.metadata.get("status", "completed") != "completed"
+            or turn.metadata.get("end_turn") is False or reason not in [None, "stop", "end_turn", "stop_sequence"]):
+        failure = model_requests.failure_event(turn)
+        if failure and failure.get("error") is not None:
+            raise failure["error"]
+        raise CompactionError(f"The model did not finish the summary ({reason or turn.metadata.get('status') or 'incomplete'}).")
+    parts = []
+    for item in turn.items:
+        if item.get("type") in ["openai_reasoning", "anthropic_thinking", "anthropic_redacted_thinking", formats.GOOGLE_THOUGHT]:
+            continue
+        if (item.get("type") != "message" or item.get("role") != "assistant"
+                or formats._protocol_fields(item, formats.OPENAI_RESPONSES).get("status", "completed") != "completed"
+                or any(block.get("type") not in ["text", "output_text"] for block in item.get("content", []))):
+            raise CompactionError("Expected a text summary without tool calls or other output.")
+        parts.append(formats.item_text(item))
+    return "\n".join(parts)
+
+
+def _summary_window(active, latest, summary):
+    # Only replace material actually submitted. A cut before the latest user
+    # already leaves that user in the suffix. Otherwise place historical
+    # assistant text BEFORE the request, never as a trailing assistant prefill.
+    window = []
+    for i, event in enumerate(active[:summary.submitted]):
+        if i == latest:
+            window.append(summary.to_message())
+            window.append(event)
+        elif event["type"] == "message" and event["role"] in ["system", "developer"]:
+            window.append(event)
+    if latest >= summary.submitted:
+        window.append(summary.to_message())
+    window.extend(active[summary.submitted:])
+    return formats.validate_replacement(window)
+
+
+async def request_summary(context, active, tools, thinking, cancel_check, *, codex_turn_state,
+                          recovery, compaction_id, recheck):
+    """Borrow ordinary inference, not the tool loop or a new logical turn.
+
+    A smaller *projected* body demonstrates progress, not token fit. Comparing
+    log sizes would include archived content and local execution metadata that
+    never reached the provider. Check the original projection first so a cut
+    cannot bypass an incompatible checkpoint or unsupported content.
+    """
+    provider = context.config.chat_provider
+    latest = _latest_user(active)
+
+    def size(events):
+        payload = model_requests.sampling_payload(events, tools, context=context, thinking=thinking,
+                                                  reasoning_effort=thinking.effort, stream=context.config.stream)
+        return len(json.dumps(payload))
+
+    original_size = size(active)
+    prompt = formats.message_item("user", SUMMARY_PROMPT)
+    rejection = ""
+    for end in _prefixes(active, latest):
+        recheck()
+        prefix = active[:end]
+        # Some adapters need declarations to replay historical tool calls.
+        # They are data only here: never dispatch or save a requested call.
+        declarations = tools if any(e["type"] == "tool_result" for e in prefix) else None
+        try:
+            turn = await model_requests.async_chat_completion(
+                prefix + [prompt], declarations, context=context, thinking=thinking,
+                reasoning_effort=thinking.effort, cancel_check=cancel_check, codex_turn_state=codex_turn_state,
+                recovery=recovery, for_summary=True)
+            recheck()
+            if provider.kind == formats.ANTHROPIC_MESSAGES and turn.metadata.get("stop_reason") == "model_context_window_exceeded":
+                rejection = "model_context_window_exceeded"
+                continue
+            reply = _summary_reply(turn)
+        except (model_requests.ApiError, protocols.ProtocolError) as error:
+            recheck()
+            if not model_requests.input_too_large(error, provider):
+                raise
+            rejection = model_requests.format_error(error, include_streaming_hint=False)
+            continue
+        summary = formats.CompactionSummary(reply, SUMMARY_PROMPT, end, len(active), compaction_id)
+        window = _summary_window(active, latest, summary)
+        if size(window) >= original_size:
+            raise CompactionError("The summary would not reduce the active context.")
+        return window
+    raise CompactionError(f"No smaller section fits without splitting a message or tool batch. {rejection}")
+
+
+def replay_id(record, index, summary):
     # Older v5 windows lack an ID. The append-only archive index is stable
     # across loads and disjoint from live UUIDs. Never echo arbitrary log data.
     window = record["events"]
     if window:
-        saved = formats._protocol_fields(window[-1], "loki").get("compaction_id")
+        saved = summary.compaction_id if summary else formats._protocol_fields(window[-1], "loki").get("compaction_id")
         if isinstance(saved, str) and len(saved) == 36:
             try:
                 if str(uuid.UUID(saved)) == saved:

@@ -520,13 +520,32 @@ def _chat_response_observer(config, request_url, *, context):
         config.model, provider.provider_id, provider.provider_name)
 
 
+def input_too_large(error, provider):
+    """Only a definite size rejection permits a smaller summary request.
+
+    Chat and Responses HTTP/SSE errors already carry the shared native
+    classification. Messages also has a specific first-party length diagnostic;
+    neither a generic 400 nor arbitrary provider prose identifies overflow.
+    A provider prohibition on retry (notably Ultra) still takes precedence.
+    """
+    if getattr(error, "retry_forbidden", False):
+        return False
+    if getattr(error, "category", None) == "context_window" or getattr(error, "status", None) == 413:
+        return True
+    return (provider.kind == protocols.ANTHROPIC_MESSAGES
+            and provider.chat_url in [authentications.ANTHROPIC_MESSAGES_URL, authentications.ANTHROPIC_BETA_MESSAGES_URL]
+            and (getattr(error, "status", None) == 400 or isinstance(error, protocols.StreamProtocolError))
+            and getattr(error, "provider_error_type", None) == "invalid_request_error"
+            and getattr(error, "error_message", "").lower().startswith("prompt is too long"))
+
+
 async def async_provider_request(
         method: str, request_url: str, payload=None,
         request_headers: dict | None = None, report_errors: bool = False,
         show_timing: bool = False, cancel_check=None,
         codex_turn_state=None,
         opencode_session_id=None, *, context: RequestContext,
-        recovery: recoveries.TurnRecovery | None = None) -> protocols.ProviderResponse:
+        recovery: recoveries.TurnRecovery | None = None, resize_on_overflow=False) -> protocols.ProviderResponse:
     """Execute a prepared provider request without transferring its identity.
 
     recovery is borrowed only for inference POSTs from the terminal/ACP turn.
@@ -665,6 +684,8 @@ async def async_provider_request(
         if response.status >= 400:
             error = ApiError(request_url, response.status, response.reason, response_text,
                              headers=response.headers)
+            if resize_on_overflow and input_too_large(error, config.chat_provider):
+                raise error
             if recovery is not None and await recovery.retry(failure_event(error)):
                 continue
             raise error
@@ -932,7 +953,7 @@ async def async_chat_stream_request(
         opencode_session_id=None, on_reasoning_delta=None,
         *, context: RequestContext,
         recovery: recoveries.TurnRecovery | None = None,
-        validate_response=None, discard_deltas=False) -> protocols.ProviderResponse:
+        validate_response=None, discard_deltas=False, resize_on_overflow=False) -> protocols.ProviderResponse:
     # Compaction owns an unpublished candidate, unlike ordinary model output.
     # Its validator runs INSIDE this existing prepared replay boundary: successful
     # SSE transport alone cannot establish a usable checkpoint. It may discard
@@ -1039,6 +1060,8 @@ async def async_chat_stream_request(
                 exc.retry_forbidden = True
             if getattr(exc, "retry_forbidden", False):
                 raise
+            if resize_on_overflow and input_too_large(exc, config.chat_provider):
+                raise
             if recovery is not None:
                 failure = failure_event(exc)
                 if output_started or failure is None:
@@ -1081,13 +1104,24 @@ async def async_chat_stream_request(
     return response
 
 
+def sampling_payload(items, tools, *, context, thinking, reasoning_effort, stream):
+    """Use the same projection to sample and to compare compaction candidates."""
+    provider = context.config.chat_provider
+    build = provider.streaming_chat_payload if stream else provider.chat_payload
+    return build(items, tools, context.config.model, prompt_cache_key=context.conversation_id,
+                 reasoning_effort=reasoning_effort, thinking_mode=thinking.mode,
+                 thinking_budget=thinking.budget, reasoning_retention=thinking.retention,
+                 reasoning_traces=thinking.traces)
+
+
 async def async_chat_completion(transcript_items: list, tools, report_errors: bool = False,
                                 show_timing: bool = False,
                                 on_text_delta=None, on_reasoning_delta=None,
                                 cancel_check=None, codex_turn_state=None,
                                 reasoning_effort=None, *, context: RequestContext,
                                 thinking: TurnThinkingSettings,
-                                recovery: recoveries.TurnRecovery | None = None) -> formats.DecodedTurn:
+                                recovery: recoveries.TurnRecovery | None = None,
+                                for_summary=False) -> formats.DecodedTurn:
     """Project one sampling operation and borrow its user's recovery policy.
 
     Pass the same TurnRecovery to the selected request executor, never into a
@@ -1190,35 +1224,31 @@ async def async_chat_completion(transcript_items: list, tools, report_errors: bo
     )
     # The quota method has only an SSE contract. The connection's stream flag
     # still controls callbacks/display, not a second Google request format.
-    if context.config.stream or context.config.chat_provider.kind == google_subscriptions.PROTOCOL:
-        payload = context.config.chat_provider.streaming_chat_payload(
-            transcript_items,
-            tools,
-            context.config.model,
-            prompt_cache_key=context.conversation_id,
-            reasoning_effort=reasoning_effort,
-            thinking_mode=thinking.mode,
-            thinking_budget=thinking.budget,
-            reasoning_retention=thinking.retention,
-            reasoning_traces=thinking.traces,
-        )
-        request_kwargs = {
-            "context": context,
-            "request_headers":
-                context.config.chat_provider.headers,
-            "on_text_delta": on_text_delta if context.config.stream else None,
-            "cancel_check": cancel_check,
-            "report_errors": report_errors,
-            "show_timing": False,
-        }
+    stream = context.config.stream or context.config.chat_provider.kind == google_subscriptions.PROTOCOL
+    payload = sampling_payload(transcript_items, tools, context=context, thinking=thinking,
+                               reasoning_effort=reasoning_effort, stream=stream)
+    request_kwargs = {
+        "context": context, "request_headers": context.config.chat_provider.headers,
+        "report_errors": report_errors, "show_timing": False if stream else show_timing,
+    }
+    if codex_turn_state is not None:
+        request_kwargs["codex_turn_state"] = codex_turn_state
+    if opencode_session_id is not None:
+        request_kwargs["opencode_session_id"] = opencode_session_id
+    if recovery is not None:
+        request_kwargs["recovery"] = recovery
+    if for_summary:
+        # Only the summary owner can change a rejected body. Asking the
+        # ordinary retry hook first could replay it indefinitely, or latch a
+        # decline for the continuing turn. Other failures keep the same policy.
+        request_kwargs["resize_on_overflow"] = True
+    if stream:
+        request_kwargs["on_text_delta"] = on_text_delta if context.config.stream else None
+        request_kwargs["cancel_check"] = cancel_check
+        if for_summary:
+            request_kwargs["discard_deltas"] = True
         if context.config.stream and on_reasoning_delta is not None:
             request_kwargs["on_reasoning_delta"] = on_reasoning_delta
-        if codex_turn_state is not None:
-            request_kwargs["codex_turn_state"] = codex_turn_state
-        if opencode_session_id is not None:
-            request_kwargs["opencode_session_id"] = opencode_session_id
-        if recovery is not None:
-            request_kwargs["recovery"] = recovery
         response = await async_chat_stream_request(
             context.config.chat_provider.chat_url,
             payload,
@@ -1229,33 +1259,9 @@ async def async_chat_completion(transcript_items: list, tools, report_errors: bo
         notice_codes = response.notice_codes
         reasoning_source = response.reasoning_field or reasoning_source
     else:
-        payload = context.config.chat_provider.chat_payload(
-            transcript_items,
-            tools,
-            context.config.model,
-            prompt_cache_key=context.conversation_id,
-            reasoning_effort=reasoning_effort,
-            thinking_mode=thinking.mode,
-            thinking_budget=thinking.budget,
-            reasoning_retention=thinking.retention,
-            reasoning_traces=thinking.traces,
-        )
         try:
-            request_kwargs = {
-                "context": context,
-                "request_headers":
-                    context.config.chat_provider.headers,
-                "report_errors": report_errors,
-                "show_timing": show_timing,
-            }
             if cancel_check is not None:
                 request_kwargs["cancel_check"] = cancel_check
-            if codex_turn_state is not None:
-                request_kwargs["codex_turn_state"] = codex_turn_state
-            if opencode_session_id is not None:
-                request_kwargs["opencode_session_id"] = opencode_session_id
-            if recovery is not None:
-                request_kwargs["recovery"] = recovery
             response = await async_provider_request(
                 "POST",
                 context.config.chat_provider.chat_url,

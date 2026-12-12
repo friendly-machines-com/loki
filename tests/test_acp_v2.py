@@ -338,6 +338,111 @@ class ChannelInsertionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_midturn_text_compaction_overflow_and_fresh_resume(self):
+        workspace = self.enterContext(tempfile.TemporaryDirectory())
+        config = self.enterContext(tempfile.TemporaryDirectory())
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        sampling, release, inserted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        prompt = ("Context is almost full. Summarize and reply with <summary> and insert the summary "
+                  "and </summary>.  Make sure to keep important things.")
+        summary = "Previously verified: the export is complete."
+        old = "archived-only evidence " * 100
+
+        async def respond(request):
+            if len(requests) == 1:
+                return {"role": "assistant", "content": old}
+            if len(requests) == 2:
+                sampling.set()
+                await release.wait()
+                return {"role": "assistant", "tool_calls": [{"id": "recent-call", "type": "function",
+                        "function": {"name": "TodoRead", "arguments": "{}"}}]}
+            if len(requests) == 3:
+                return {"error": {"code": "context_length_exceeded", "message": "input too large"}}
+            if len(requests) == 4:
+                return {"role": "assistant", "content": f"<summary>{summary}</summary>"}
+            return {"role": "assistant", "content": "ordinary answer"}
+
+        endpoint, requests, _ = await self._provider(respond)
+        env = child_environment(HOME=workspace, PATH=os.environ.get("PATH", ""), TERM="dumb",
+                                XDG_CONFIG_HOME=config, XDG_STATE_HOME=state,
+                                LOKI_PROVIDER=formats.OPENAI_CHAT, LOKI_API_BASE=endpoint, LOKI_MODEL="workflow-model")
+        configure_container(env, workspace)
+        initialize = {"protocolVersion": 2, "info": {"name": "wire-test", "version": "test"}}
+        front, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
+        await self._request(front, 1, "initialize", initialize)
+        opened, _ = await self._request(front, 2, "session/new", {"cwd": workspace})
+        session_id = opened["sessionId"]
+
+        async def turn(process, identifier, text):
+            process.stdin.write(acps.encode_message(acps.request(identifier, "session/prompt", {
+                "sessionId": session_id, "prompt": [{"type": "text", "text": text}]})))
+            await process.stdin.drain()
+            updates = []
+            replies = {}
+            while True:
+                packet = json.loads(await process.stdout.readline())
+                if "id" in packet:
+                    replies[packet["id"]] = packet["result"]["messageId"]
+                    if packet["id"] == 5:
+                        inserted.set()
+                    continue
+                update = packet["params"]["update"]
+                updates.append(update)
+                if update.get("state") == "idle" and "stopReason" in update:
+                    self.assertEqual(update["stopReason"], "end_turn", update)
+                    return updates, replies
+
+        await turn(front, 3, "check the export")
+        work = asyncio.create_task(turn(front, 4, "continue work"))
+        try:
+            await observe_fixture(sampling.wait(), work)
+            front.stdin.write(acps.encode_message(acps.request(5, "session/prompt", {
+                "sessionId": session_id, "prompt": [{"type": "text", "text": "/compact"}]})))
+            await front.stdin.drain()
+            await observe_fixture(inserted.wait(), work)
+        finally:
+            release.set()
+        live, replies = await work
+        self.assertEqual(len(requests), 5)
+        self.assertEqual([u["state"] for u in live if "state" in u], ["running", "idle"])
+        self.assertEqual([u["content"]["text"] for u in live if u["sessionUpdate"] == "user_message_chunk"],
+                         ["continue work", "/compact"])
+        self.assertNotEqual(replies[4], replies[5])
+        self.assertEqual(sum(u["sessionUpdate"] == "tool_call_update" and u.get("status") == "completed" for u in live), 1)
+        progress = [u for u in live if u["sessionUpdate"] == "compaction_update"]
+        self.assertEqual([u["status"] for u in progress], ["in_progress", "completed"])
+        self.assertEqual(progress[0]["compactionId"], progress[1]["compactionId"])
+        self.assertEqual(progress[1]["summary"], [{"type": "text", "text": summary}])
+        self.assertEqual(json.dumps(live).count(prompt), 1)
+        for request in requests[2:4]:
+            self.assertEqual(request["messages"][-1], {"role": "user", "content": prompt})
+            self.assertIn(old, json.dumps(request))
+        self.assertEqual(requests[2]["messages"][-2]["tool_call_id"], "recent-call")
+        self.assertNotIn("recent-call", json.dumps(requests[3]))
+        self.assertNotIn("continue work", json.dumps(requests[3]))
+        await self._finish(front, diagnostics, session_id)
+
+        resumed, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
+        await self._request(resumed, 1, "initialize", initialize)
+        _, history = await self._request(resumed, 2, "session/resume", {
+            "sessionId": session_id, "cwd": workspace, "replayFrom": {"type": "start"}})
+        replay = [packet["params"]["update"] for packet in history]
+        self.assertEqual([u for u in replay if u["sessionUpdate"] == "compaction_update"], [progress[1]])
+        self.assertEqual(json.dumps(replay).count(prompt), 1)
+        self.assertEqual(json.dumps(replay).count(summary), 1)
+        self.assertEqual(replay[-2]["sessionUpdate"], "replay_complete")
+        self.assertEqual(len(requests), 5)
+        await turn(resumed, 3, "next task")
+        await self._finish(resumed, diagnostics, session_id)
+        self.assertEqual(len(requests), 6)
+        for request in requests[4:]:
+            body = json.dumps(request["messages"])
+            self.assertEqual(body.count(summary), 1)
+            self.assertNotIn(prompt, body)
+            self.assertNotIn("archived-only", body)
+            self.assertEqual(body.count("continue work"), 1)
+            self.assertEqual(sum(m.get("tool_call_id") == "recent-call" for m in request["messages"]), 1)
+
     async def test_fresh_acp_process_sends_the_selected_checkpoint_not_the_archive(self):
         workspace = self.enterContext(tempfile.TemporaryDirectory())
         config = self.enterContext(tempfile.TemporaryDirectory())

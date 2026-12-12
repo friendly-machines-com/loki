@@ -113,11 +113,26 @@ def tool_call_update(session_id: str, tool_call_id: str, content,
     return {"sessionId": session_id, "update": update}
 
 
-def compaction_update(session_id, compaction_id, status, *, error=None):
+def compaction_updates(session_id, compaction_id, status, *, protocol_version, summary=None, error=None):
+    """Use the same committed content live and on replay.
+
+    ACP's summary is retained text, not the helper prompt or a status line.
+    Show the generated request separately as labeled command output. V2 uses
+    a whole message with a stable ID so replay replaces rather than appends.
+    """
     update = {"sessionUpdate": "compaction_update", "compactionId": compaction_id, "status": status}
     if error is not None:
         update["error"] = error
-    return {"sessionId": session_id, "update": update}
+    packets = [{"sessionId": session_id, "update": update}]
+    if status == "completed" and summary is not None:
+        update["summary"] = [{"type": "text", "text": summary.text}]
+        if protocol_version == 2:
+            packets.append({"sessionId": session_id, "update": {
+                "sessionUpdate": "agent_message", "messageId": f"compaction-request-{compaction_id}",
+                "content": [{"type": "text", "text": summary.request_text}]}})
+        else:
+            packets.append(agent_message_chunk(session_id, summary.request_text))
+    return packets
 
 
 def map_event(session_id: str, event: dict, state: dict, *, compaction=False, protocol_version=1) -> list:
@@ -134,8 +149,8 @@ def map_event(session_id: str, event: dict, state: dict, *, compaction=False, pr
         if compaction and event.get("compaction_id") is not None:
             status = {"compaction_started": "in_progress", "compaction_completed": "completed",
                       "compaction_failed": "failed", "compaction_cancelled": "cancelled"}[kind]
-            updates = [compaction_update(session_id, event["compaction_id"], status,
-                                         error=event["text"] if kind == "compaction_failed" else None)]
+            updates = compaction_updates(session_id, event["compaction_id"], status, protocol_version=protocol_version,
+                                         summary=event.get("summary"), error=event["text"] if kind == "compaction_failed" else None)
             # A committed replacement invalidates only the measured count, not
             # capacity or cost. Omission would leave stale usage in a v2 editor.
             # A no-op has no operation ID; historical replay has its own snapshot.

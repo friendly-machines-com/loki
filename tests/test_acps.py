@@ -1273,6 +1273,7 @@ class _ACPFrontFixture:
                     if separator:
                         fields[name.lower()] = value.strip()
                 body = await reader.readexactly(int(fields.get(b'content-length', b'0')))
+                status = b'200 OK'
                 if header.startswith(b'GET '):
                     reply = {'data': [{'id': 'workflow-model'}]}
                 else:
@@ -1280,7 +1281,10 @@ class _ACPFrontFixture:
                     requests.append(request)
                     authorizations.append(fields.get(b'authorization', b'').decode())
                     message = await respond(request)
-                    if protocol == protocols.ANTHROPIC_MESSAGES:
+                    if isinstance(message, dict) and 'error' in message:
+                        status = b'400 Bad Request'
+                        reply = message
+                    elif protocol == protocols.ANTHROPIC_MESSAGES:
                         reply = {'type': 'message', 'role': 'assistant', 'model': request['model'],
                                  'content': message, 'stop_reason':
                                  'tool_use' if any(block['type'] == 'tool_use' for block in message) else 'end_turn'}
@@ -1290,7 +1294,7 @@ class _ACPFrontFixture:
                         reply = {'choices': [{'message': message, 'finish_reason':
                                               'tool_calls' if message.get('tool_calls') else 'stop'}]}
                 encoded = json.dumps(reply).encode()
-                writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n'
+                writer.write(b'HTTP/1.1 ' + status + b'\r\nContent-Type: application/json\r\n'
                              b'Connection: close\r\nX-Workflow: observed\r\nContent-Length: '
                              + str(len(encoded)).encode() + b'\r\n\r\n' + encoded)
                 await writer.drain()

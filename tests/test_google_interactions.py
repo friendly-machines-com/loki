@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from loki_agent import authentications as auth
-from loki_agent import connections, formats, google_interactions, http_client, model_requests
+from loki_agent import compactions, connections, formats, google_interactions, http_client, model_requests
 from loki_agent import google_subscriptions as ultra
 from loki_agent import models, protocols, recoveries, savefiles, usages
 from loki_agent.credentials import CredentialInventory
@@ -84,6 +84,30 @@ class GoogleInteractionsTests(unittest.IsolatedAsyncioTestCase):
                 content, tools, context=context, thinking=model_requests.TurnThinkingSettings(), **kwargs,
             )
         return turn, observed
+
+    async def test_summary_uses_quota_stream_without_replaying_ambiguous_failures(self):
+        active = [formats.instruction_item("Keep it concise"), formats.message_item("user", "task"),
+                  formats.model_response_event(ultra.PROTOCOL, [formats.message_item("assistant", "long answer " * 100)])]
+        self.assertEqual(compactions.operation(self.context, active), "client_summary")
+        transport, observed = self.transport(frames([
+            start(0, "model_output"), delta(0, "text", text="<summary>result</summary>"), stop(0), done("completed")]))
+
+        async def compact():
+            return await compactions.request_summary(
+                self.context, active, None, model_requests.TurnThinkingSettings(), lambda: False,
+                codex_turn_state=None, recovery=None, compaction_id="test", recheck=lambda: None)
+
+        with mock.patch.object(http_client, "async_http_stream", transport):
+            selected = await compact()
+        self.assertEqual(formats.CompactionSummary.from_window(selected).text, "result")
+        self.assertEqual(observed.call_args.args[1], ultra.QUOTA_URL)
+        self.assertIn(compactions.SUMMARY_PROMPT, observed.call_args.kwargs["body"].decode())
+        self.assertNotIn("Idempotency-Key", observed.call_args.kwargs["headers_in"])
+        active.append(formats.message_item("user", "new task"))
+        rejected, attempts = self.transport(b'{}', status=413)
+        with mock.patch.object(http_client, "async_http_stream", rejected), self.assertRaises(model_requests.GoogleAIQuotaError):
+            await compact()
+        attempts.assert_called_once()
 
     async def test_parallel_same_name_calls_and_signature_survive_fresh_resume(self):
         events = [formats.instruction_item("Keep it concise"), formats.message_item("user", "Read both files")]

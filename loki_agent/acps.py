@@ -142,7 +142,7 @@ def encoded_messages(message: dict):
     content = (
         update.get('content')
         if isinstance(update, dict) and update.get('sessionUpdate') in [
-            'user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk']
+            'user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'compaction_summary_chunk']
         else None
     )
     text = (
@@ -150,7 +150,21 @@ def encoded_messages(message: dict):
         if isinstance(content, dict) and content.get('type') == 'text' else None
     )
     if message.get('method') != 'session/update' or 'id' in message or not isinstance(text, str):
-        yield encode_message(message)
+        try:
+            yield encode_message(message)
+        except MessageTooLarge:
+            # A committed recap may be larger than one ACP frame. ACP defines
+            # an append form for precisely this content. Clear it first (also
+            # required for v2 replay), then append under the same entity ID.
+            summary = update.get('summary') if isinstance(update, dict) else None
+            if (message.get('method') != 'session/update' or 'id' in message
+                    or not isinstance(summary, list) or len(summary) != 1
+                    or update.get('sessionUpdate') != 'compaction_update'
+                    or not isinstance(summary[0], dict) or summary[0].get('type') != 'text'):
+                raise
+            yield encode_message({**message, 'params': {**params, 'update': {**update, 'summary': []}}})
+            chunk = {'sessionUpdate': 'compaction_summary_chunk', 'compactionId': update['compactionId'], 'content': summary[0]}
+            yield from encoded_messages({**message, 'params': {**params, 'update': chunk}})
         return
     packet, params, update, content = dict(message), dict(params), dict(update), dict(content)
     packet['params'], params['update'], update['content'] = params, update, content
