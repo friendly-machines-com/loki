@@ -12,6 +12,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -142,9 +143,9 @@ class FrontInputFailureTests(unittest.IsolatedAsyncioTestCase):
                     mock.patch.object(acps, 'quarantine_stdout'), \
                     mock.patch.object(acps, 'make_writer', return_value=mock.Mock(side_effect=failure)), \
                     mock.patch.object(credential_storages, 'JsonCredentialStorage', return_value=storage), \
-                    mock.patch.object(acp_main.os, 'dup', side_effect=dup):
+                    mock.patch.object(acps.os, 'dup', side_effect=dup):
                 with self.assertRaises(BrokenPipeError) as caught:
-                    await acp_main.amain(CredentialStore({}))
+                    await acp_main.amain(CredentialStore({}), acps.protocol_output())
             self.assertIs(caught.exception, failure)
             source.aclose.assert_awaited_once_with()
             self.assertTrue(source.closed)
@@ -213,10 +214,8 @@ class FramingTests(unittest.IsolatedAsyncioTestCase):
         reader._reader._receive = receive
         storage = mock.Mock(load_openai_subscription=mock.Mock(return_value=None))
         with mock.patch.object(acps, 'AsyncFdLineReader', return_value=reader), \
-                mock.patch.object(acps, 'quarantine_stdout'), \
-                mock.patch.object(acps, 'make_writer', return_value=write), \
                 mock.patch.object(credential_storages, 'JsonCredentialStorage', return_value=storage):
-            status = await acp_main.amain(CredentialStore({}))
+            status = await acp_main.amain(CredentialStore({}), write)
         storage.close.assert_called_once_with()
         return status, json.loads(output.getvalue())
 
@@ -1137,6 +1136,75 @@ class QuarantineTests(unittest.TestCase):
                          {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
 
 
+@unittest.skipIf(sys.platform == 'win32', 'POSIX termination signals')
+class ACPShutdownTests(unittest.TestCase):
+    @contextmanager
+    def _front(self, identifier=1):
+        with tempfile.TemporaryDirectory() as home, subprocess.Popen(
+                ['./loki-acp'], env={'HOME': home, 'PATH': os.environ.get('PATH', '')},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as front:
+            try:
+                front.stdin.write(acps.encode_message(acps.request(identifier, 'initialize', {'protocolVersion': 1})))
+                front.stdin.flush()
+                reply = json.loads(front.stdout.readline())
+                self.assertIn('result', reply)
+                self.assertEqual(reply['id'], identifier)
+                yield front
+                # Never close stdin or drain a blocked stdout to cause exit.
+                self.assertEqual(front.wait(), 0)
+                self.assertNotIn(b'Traceback', front.stderr.read())
+            finally:
+                front.communicate()
+
+    def test_front_exits_with_client_input_still_open(self):
+        for sig in [signal.SIGTERM, signal.SIGHUP]:
+            with self.subTest(signal=sig), self._front() as front:
+                front.send_signal(sig)
+
+    def test_front_stops_mid_reply_with_stalled_or_closed_client_output(self):
+        # An echoed ID makes a legitimate response much larger than the pipe.
+        # Drain the first reply completely, then read one byte of the next.
+        identifier = 'x' * (1024 * 1024)
+        for closed in [False, True]:
+            with self.subTest(closed=closed), self._front(identifier) as front:
+                front.stdin.write(acps.encode_message(acps.request(identifier, 'unknown', {})))
+                front.stdin.flush()
+                self.assertEqual(front.stdout.read(1), b'{')
+                if closed:
+                    front.stdout.close()
+                else:
+                    front.send_signal(signal.SIGTERM)
+
+    def test_another_signal_during_cleanup_does_not_cancel_it_again(self):
+        # Never change the test runner's signal dispositions. The final signal
+        # goes through the same loop wakeup path and releases held cleanup.
+        code = '''
+import asyncio, os, signal, sys
+from loki_agent import acps
+
+async def serve(write):
+    release = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, release.set)
+    first, second = [int(value) for value in sys.argv[1:]]
+    try:
+        os.kill(os.getpid(), first)
+        await asyncio.Future()
+    finally:
+        os.kill(os.getpid(), second)
+        os.kill(os.getpid(), first)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        await release.wait()
+        write({'finished': asyncio.current_task().cancelling()})
+
+raise SystemExit(acps.run(serve, write=acps.protocol_output()))
+'''
+        for first, second in [[signal.SIGTERM, signal.SIGHUP], [signal.SIGHUP, signal.SIGTERM]]:
+            with self.subTest(first=first):
+                child = subprocess.run([sys.executable, '-c', code, str(int(first)), str(int(second))], capture_output=True)
+                self.assertEqual(child.returncode, 0, child.stderr)
+                self.assertEqual(json.loads(child.stdout), {'finished': 1})
+
+
 class EntrypointTests(unittest.TestCase):
     def test_subagent_gate_failure_refuses_dispatch_and_root_capture(self):
         from loki_agent import runtime_isolation, windows_api
@@ -1194,6 +1262,49 @@ class EntrypointTests(unittest.TestCase):
 
 
 class WorkerStartupCleanupTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX termination signals')
+    async def test_worker_stops_during_inference_with_both_owner_and_input_open(self):
+        from loki_agent import credential_storages
+
+        for sig in [signal.SIGTERM, signal.SIGHUP]:
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as secrets:
+                with tempfile.NamedTemporaryFile(dir=home) as gate:
+                    environment = {'HOME': home, 'PATH': os.environ.get('PATH', ''), 'LOKI_PROVIDER': 'dummy',
+                                   'LOKI_API_BASE': 'http://dummy.invalid/v1', 'LOKI_MODEL': 'dummy-model', 'LOKI_STREAM': '1',
+                                   'LOKI_DUMMY_REPLY': 'first last', 'LOKI_DUMMY_STREAM_CHUNKS': json.dumps(['first', ' last']),
+                                   'LOKI_DUMMY_STREAM_GATE': gate.name}
+                async with AsyncExitStack() as cleanup:
+                    storage = credential_storages.JsonCredentialStorage(secrets)
+                    cleanup.callback(storage.close)
+                    front = acp.Front(None, None, CredentialStore(environment), storage)
+                    delegation = await front.credential_supervisor.delegate()
+                    cleanup.push_async_callback(delegation.close)
+                    launcher = mock.Mock(executable=sys.executable, argv=['./loki-acp'], frozen=False)
+                    with mock.patch.object(acp.runtime_isolation, 'sys', launcher):
+                        process = await acp.runtime_isolation.start_worker(
+                            home, front.environment, delegation, credential_directory=storage.directory_handle)
+                    delegation.child_spawned()
+                    streaming = asyncio.Event()
+
+                    def forward(packet):
+                        if packet['params']['update'].get('sessionUpdate') == 'agent_message_chunk':
+                            streaming.set()
+
+                    channel = acp.WorkerChannel('signal', process, forward, delegation)
+                    cleanup.push_async_callback(channel.close)
+                    prompt = asyncio.create_task(channel.request('session/prompt', {
+                        'sessionId': 'signal', 'prompt': [{'type': 'text', 'text': 'work'}]}))
+                    try:
+                        await observe_fixture(streaming.wait(), prompt, channel._reader_task)
+                        process.send_signal(sig)
+                        self.assertEqual(await process.wait(), 0)
+                        self.assertEqual(await prompt, {'stopReason': 'cancelled'})
+                        await channel._reader_task
+                        self.assertTrue(delegation.credential_server.closed)
+                    finally:
+                        prompt.cancel()
+                        await asyncio.gather(prompt, return_exceptions=True)
+
     async def test_protocol_write_failure_retires_the_input_reader(self):
         from loki_agent import acp_worker_main, loki, settings
 

@@ -6,8 +6,6 @@ is ACP's log channel.
 
 from __future__ import annotations
 
-import asyncio
-import os
 import sys
 
 from . import runtime_isolation
@@ -23,31 +21,15 @@ from .process_protections import (
 )
 
 
-async def amain(credentials: CredentialStore, *, allow_abstract_unix: bool = False) -> int:
+async def amain(credentials: CredentialStore, write, *, allow_abstract_unix: bool = False) -> int:
     from . import acps
     from .acp import Front, PromptReplyLost
     from .credential_storages import JsonCredentialStorage
 
-    saved_stdout = os.dup(1)
-    try:
-        acps.quarantine_stdout()
-        write = acps.make_writer(saved_stdout)
-    finally:
-        # make_writer owns its own copy, not this temporary quarantine loan.
-        os.close(saved_stdout)
     reader = acps.AsyncFdLineReader(0)
 
-    async def read():
-        async for raw_line in reader:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                message = acps.decode_message(raw_line)
-            except acps.TransportError as error:
-                write(acps.error_response(None, {'code': error.code, 'message': str(error)}))
-                continue
-            yield message
+    def read():
+        return acps.read_messages(reader, write)
 
     storage = JsonCredentialStorage()
     try:
@@ -107,9 +89,10 @@ def main() -> int:
         return 2
     if not configure_logging():
         return 2
+    from . import acps
     from .credential_storages import CredentialStorageError
     try:
-        return asyncio.run(amain(credentials, allow_abstract_unix=allow_abstract_unix))
+        return acps.run(amain, credentials, write=acps.protocol_output(), allow_abstract_unix=allow_abstract_unix)
     except CredentialStorageError as error:
         print(f"Credential storage error: {error}", file=sys.stderr)
         return 2

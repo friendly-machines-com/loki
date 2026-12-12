@@ -540,6 +540,12 @@ To submit one again, send it as a new message. For `!` commands, check for
 side effects first. Local controls such as `/compact` and `/image` stay live
 only. Loki attaches staged images when it starts the model turn.
 
+On POSIX, `SIGTERM` or `SIGHUP` asks `loki-acp` to cancel all active turns.
+Each worker also handles these signals directly. It tries to save its chat
+without waiting for the model to finish. Shutdown is best effort: `SIGKILL`
+or a power loss can interrupt cleanup. The last saved chat may not include
+a partial reply.
+
 Run the editor and Loki in the same intended, isolated environment as the
 terminal walkthrough. A later `export` in another shell does not update an
 already-running editor. Supply API-key environment variables before starting

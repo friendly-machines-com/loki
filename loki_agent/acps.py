@@ -11,11 +11,63 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
+import stat
 import sys
 
 from . import handle_reader
 from .lifetimes import finish_cleanup
 from .streams import BufferedReader
+
+
+def run(serve, *args, write: Writer, **kwargs) -> int:
+    """Run one ACP process, not an embedded Front or Worker.
+
+    TERM and HUP can reach either process first, with stdin still open.
+    asyncio owns the native signal wakeup. The callback below runs only on
+    the event loop, never in the native handler or inside a synchronous save.
+    Cancel the outer operation: Front.run retires every session, while the
+    worker's CredentialRuntime revokes authority before cancelling service.
+    Neither path needs a second closer or a signal forwarded by its peer.
+    """
+    async def main():
+        owner = asyncio.current_task()
+        stopping = False
+
+        def stop():
+            nonlocal stopping
+            if stopping:
+                return
+            if not owner.cancelling():
+                stopping = owner.cancel()
+            write.stop_waiting()
+
+        try:
+            if sys.platform != 'win32':
+                loop = asyncio.get_running_loop()
+                await write.connect_pipe(loop, stop)
+                # This private loop retains both registrations through cleanup
+                # and removes them on close. Later notifications do not cancel
+                # a join or start another save. No direct signal-handler fallback.
+                for sig in [signal.SIGTERM, signal.SIGHUP]:
+                    try:
+                        loop.add_signal_handler(sig, stop)
+                    except (RuntimeError, OSError, ValueError):
+                        continue
+            result = await serve(*args, write=write, **kwargs)
+            # On an ordinary exit deliver the last reply. Revoked workers and
+            # connections with a lost reply (status 1) have no such obligation.
+            if result != 1 and not stopping:
+                await write.ready.wait()
+            return result
+        except asyncio.CancelledError:
+            if not stopping:
+                raise
+            return 0
+        finally:
+            write.close()
+
+    return asyncio.run(main())
 
 
 class TransportError(Exception):
@@ -299,20 +351,95 @@ class AsyncFdLineReader:
         return line
 
 
-def make_writer(fd: int):
-    """Write checked JSON frames; only append-defined text can span messages.
+async def read_messages(reader, write):
+    """Apply output backpressure before dispatching more input in either process."""
+    async for raw_line in reader:
+        if isinstance(write, Writer):
+            await write.ready.wait()
+        if not raw_line.strip():
+            continue
+        try:
+            message = decode_message(raw_line)
+        except TransportError as error:
+            write(error_response(None, {'code': error.code, 'message': str(error)}))
+            continue
+        yield message
 
-    A frame is fully size-checked before its first byte, so callers can report
-    an oversized structured result without leaving a partial JSON line behind.
+
+class Writer(asyncio.BaseProtocol):
+    """Keep the ACP loop runnable even when its peer stops reading a pipe.
+
+    A blocking flush can restart after TERM and never return to the loop.
+    Hand only the process's dedicated POSIX output pipe to asyncio; changing
+    a shared terminal's flags would change stdin too. Keep synchronous frame
+    validation and ordering for all producers, including tool callbacks.
     """
-    stream = os.fdopen(os.dup(fd), "w", encoding="utf-8", buffering=1)
+    def __init__(self, stream):
+        self._stream = stream
+        self._transport = None
+        self._stop = None
+        self.ready = asyncio.Event()
+        self.ready.set()
 
-    def write(message: dict) -> None:
+    async def connect_pipe(self, loop, stop):
+        if stat.S_ISFIFO(os.fstat(self._stream.fileno()).st_mode):
+            self._stop = stop
+            self._transport, _ = await loop.connect_write_pipe(lambda: self, self._stream)
+            # Even one partially written frame must delay the next read.
+            self._transport.set_write_buffer_limits(high=0)
+
+    def pause_writing(self):
+        if self._stop is not None:
+            self.ready.clear()
+
+    def resume_writing(self):
+        self.ready.set()
+
+    def connection_lost(self, exc):
+        if self._stop is not None:
+            self._stop()
+
+    def stop_waiting(self):
+        # Release worker readers before Front.shutdown joins pending replies.
+        # Cleanup can still send a cancellation reply if the pipe has room.
+        self._stop = None
+        self.ready.set()
+
+    def close(self):
+        self.stop_waiting()
+        if self._transport is None:
+            self._stream.close()
+        elif not self._transport.is_closing():
+            # The transport owns the stream. Never flush to a stalled peer
+            # on signal, broken connection or loss of the worker's owner.
+            self._transport.abort()
+
+    def __call__(self, message: dict) -> asyncio.Event | None:
+        """Check each frame before sending its first byte. Return the drain
+        event only when the front should pause forwarding worker updates.
+        """
         for encoded in encoded_messages(message):
-            stream.write(encoded.decode('utf-8'))
-            stream.flush()
+            if self._transport is None:
+                self._stream.write(encoded.decode('utf-8'))
+                self._stream.flush()
+            elif not self._transport.is_closing():
+                self._transport.write(encoded)
+        if not self.ready.is_set():
+            return self.ready
 
-    return write
+
+def make_writer(fd: int):
+    return Writer(os.fdopen(os.dup(fd), "w", encoding="utf-8", buffering=1))
+
+
+def protocol_output(null_fd=None):
+    saved_stdout = os.dup(1)
+    try:
+        quarantine_stdout(null_fd)
+        return make_writer(saved_stdout)
+    finally:
+        # The writer owns its own copy, not this temporary quarantine loan.
+        os.close(saved_stdout)
 
 
 def response(request_id, result=None, error=None) -> dict:

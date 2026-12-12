@@ -1,12 +1,11 @@
 """Worker entry point: single-session Loki speaking ACP on stdio.
 
-Spawned by loki_agent.acp.Front.  stdin/stdout are a socketpair with the
+Spawned by loki_agent.acp.Front.  stdin/stdout are pipes to the
 front process; stderr is inherited (ACP log channel).
 """
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import ExitStack
 import getopt
 import os
@@ -76,15 +75,7 @@ async def _serve_connected_runtime(runtime, write, *, allow_abstract_unix=False)
 
         reader = acps.AsyncFdLineReader(0)
         try:
-            async for raw_line in reader:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    message = acps.decode_message(raw_line)
-                except acps.TransportError as error:
-                    write(acps.error_response(None, {'code': error.code, 'message': str(error)}))
-                    continue
+            async for message in acps.read_messages(reader, write):
                 # Keep reading while a prompt task runs so cancellation does
                 # not queue behind the operation it is meant to interrupt.
                 if (message.get("method") is None
@@ -157,18 +148,6 @@ def _runtime_descriptors(args):
     )
 
 
-def _protocol_output(null_fd):
-    from . import acps
-
-    saved_stdout = os.dup(1)
-    try:
-        acps.quarantine_stdout(null_fd)
-        return acps.make_writer(saved_stdout)
-    finally:
-        # make_writer owns a separate duplicate, including on POSIX.
-        os.close(saved_stdout)
-
-
 def main() -> int:
     from .diagnostics import configure_logging
 
@@ -189,7 +168,8 @@ def main() -> int:
             protect_credential_process()
             if not configure_logging(contained=True):
                 return 2
-            write = _protocol_output(null_fd)
+            from . import acps
+            write = acps.protocol_output(null_fd)
     except (ValueError, getopt.GetoptError, OSError) as error:
         print(f"Configuration error: {error}", file=sys.stderr)
         return 2
@@ -198,7 +178,7 @@ def main() -> int:
         return 2
     # On Windows only fd 1's non-inheritable NUL reference remains now.
     # Quarantine precedes connection, so its failure owns no live runtime.
-    return asyncio.run(amain(owner_fd, capability_fd, write, allow_abstract_unix=allow_abstract_unix))
+    return acps.run(amain, owner_fd, capability_fd, write=write, allow_abstract_unix=allow_abstract_unix)
 
 
 if __name__ == "__main__":

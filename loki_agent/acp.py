@@ -257,8 +257,11 @@ class WorkerChannel:
                                     "front cannot accept worker requests"),
                             })
                         continue
-                    # Only notifications belong on the outward channel.
-                    self.forward(message)
+                    # Only notifications belong on the outward channel. Don't
+                    # drain a streaming worker into a stalled editor's buffer.
+                    ready = self.forward(message)
+                    if isinstance(ready, asyncio.Event):
+                        await ready.wait()
                     continue
                 if request_id is not None:
                     future = self._pending.get(str(request_id))
@@ -402,7 +405,7 @@ class Front:
         # Worker notifications also come through here while shutdown joins
         # the remaining sessions. Nothing may restart a failed connection.
         if self._connected:
-            self._write(message)
+            return self._write(message)
 
     async def run(self):
         # A session operation cannot join shutdown (which joins it), and a
