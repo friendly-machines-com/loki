@@ -1041,18 +1041,19 @@ Compaction uses your saved conversation and selected model. It can cost tokens.
 Loki chooses the method **before** sending anything. It does not probe another
 endpoint, change models, or switch methods after a failed request.
 
-- **Text summary (default):** Loki sends the active context to the selected
-  model with this final request:
+- **Text summary (default):** Loki appends a [summary request](loki_agent/compactions.py)
+  to the active conversation. It keeps the same system instructions and tool
+  definitions, even if no tools were used. This lets providers reuse a cached
+  prefix instead of processing the entire conversation again. Loki tells the
+  model not to call tools and rejects any tool calls without executing them.
 
-  ```text
-  Context is almost full. Summarize and reply with <summary> and insert the summary and </summary>.  Make sure to keep important things.
-  ```
-
-  Loki does not execute tools from the reply. It keeps the original system and
-  developer instructions, the new summary as assistant history, and your latest
-  request verbatim. It shows the generated request, how much history it sent,
-  and the retained summary after saving. The generated request is not a user
-  turn. It does not appear in prompt recall or subsequent model input.
+  Loki asks for one `<summary>...</summary>` block covering your requests and
+  corrections, design decisions, relevant code, failed attempts, test results,
+  and unfinished work. It keeps the original system and developer instructions,
+  the summary as assistant history, and your latest request verbatim. After
+  saving, Loki shows the exact summary request, how much history it sent, and
+  the retained summary. The generated request is not a user turn. It does not
+  appear in prompt recall or subsequent model input.
 - **Encrypted checkpoint (opt-in):** If you [allow opaque checkpoints](#opaque-compaction-checkpoints),
   the OpenAI ChatGPT subscription Responses connection (including Responses-Lite)
   uses the service's encrypted checkpoint. Loki retains all user messages and

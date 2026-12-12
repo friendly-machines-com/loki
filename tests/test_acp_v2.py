@@ -10,7 +10,7 @@ from unittest import mock
 
 import test_acps as fixtures
 from loki_entrypoints import child_environment, configure_container
-from loki_agent import acp, acp_events, acp_worker, acps, formats, savefiles
+from loki_agent import acp, acp_events, acp_worker, acps, compactions, formats, savefiles
 from loki_agent.credentials import CredentialStore
 from loki_agent.sessions import Session
 from process_lifecycle_fixtures import observe_fixture
@@ -432,7 +432,9 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(p["id"] for p in packets if "id" in p), [3, 4, 5])
         self.assertEqual(len(requests), 4)
         self.assertEqual([r["messages"][-1]["content"] for r in requests[2:]], ["B", "C"])
-        self.assertIn("Context is almost full", requests[1]["messages"][-1]["content"])
+        self.assertEqual(requests[1]["tools"], requests[0]["tools"])
+        self.assertEqual(requests[1]["messages"][:-2], requests[0]["messages"])
+        self.assertEqual(requests[1]["messages"][-1], {"role": "user", "content": compactions.SUMMARY_PROMPT})
         self.assertEqual(answer in json.dumps(requests[2]), failure)
         updates = [p["params"]["update"] for p in packets if p.get("method") == "session/update"]
         if version == 1:
@@ -531,8 +533,7 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         config = self.enterContext(tempfile.TemporaryDirectory())
         state = self.enterContext(tempfile.TemporaryDirectory())
         sampling, release, inserted = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        prompt = ("Context is almost full. Summarize and reply with <summary> and insert the summary "
-                  "and </summary>.  Make sure to keep important things.")
+        prompt = compactions.SUMMARY_PROMPT
         summary = "Previously verified: the export is complete."
         old = "archived-only evidence " * 100
 
@@ -601,8 +602,10 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([u["status"] for u in progress], ["in_progress", "completed"])
         self.assertEqual(progress[0]["compactionId"], progress[1]["compactionId"])
         self.assertEqual(progress[1]["summary"], [{"type": "text", "text": summary}])
-        self.assertEqual(json.dumps(live).count(prompt), 1)
+        # The shorter retry drops the entire tool batch, not the definitions
+        # that preceded the conversation in the provider's cache.
         for request in requests[2:4]:
+            self.assertEqual(request["tools"], requests[1]["tools"])
             self.assertEqual(request["messages"][-1], {"role": "user", "content": prompt})
             self.assertIn(old, json.dumps(request))
         self.assertEqual(requests[2]["messages"][-2]["tool_call_id"], "recent-call")
@@ -616,7 +619,9 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
             "sessionId": session_id, "cwd": workspace, "replayFrom": {"type": "start"}})
         replay = [packet["params"]["update"] for packet in history]
         self.assertEqual([u for u in replay if u["sessionUpdate"] == "compaction_update"], [progress[1]])
-        self.assertEqual(json.dumps(replay).count(prompt), 1)
+        for updates in [live, replay]:
+            self.assertEqual(sum(block["text"].count(prompt) for u in updates if u["sessionUpdate"] == "agent_message"
+                                 for block in u["content"] if block["type"] == "text"), 1)
         self.assertEqual(json.dumps(replay).count(summary), 1)
         self.assertEqual(replay[-2]["sessionUpdate"], "replay_complete")
         self.assertEqual(len(requests), 5)
@@ -626,7 +631,7 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         for request in requests[4:]:
             body = json.dumps(request["messages"])
             self.assertEqual(body.count(summary), 1)
-            self.assertNotIn(prompt, body)
+            self.assertNotIn(json.dumps(prompt), body)
             self.assertNotIn("archived-only", body)
             self.assertEqual(body.count("continue work"), 1)
             self.assertEqual(sum(m.get("tool_call_id") == "recent-call" for m in request["messages"]), 1)

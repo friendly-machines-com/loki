@@ -145,8 +145,27 @@ def failure_text(error):
     return "Context compaction failed: " + model_requests.format_error(error, include_streaming_hint=False)
 
 
-SUMMARY_PROMPT = ("Context is almost full. Summarize and reply with <summary> and insert the summary "
-                  "and </summary>.  Make sure to keep important things.")
+# Like Claude Code's full compaction, ask for a coding handoff in a final
+# user message. A new system prompt would invalidate the cached history.
+# A general recap can lose corrections, failed attempts and the point where
+# work stopped. Ask for those explicitly, but not a separate analysis: the
+# same single summary is shown to the user and kept as assistant history.
+SUMMARY_PROMPT = """Summarize the conversation above so a coding assistant can resume from this point.
+Do not call any tools. Do not continue the task or answer earlier requests.
+
+Use only the history shown. Keep the summary concise and cover these points where relevant:
+1. User goals and constraints, including corrections and decisions that supersede earlier instructions.
+2. Key technical concepts, design choices and why they were made.
+3. Files examined or changed, with exact paths, relevant symbols and essential code snippets.
+4. Errors, attempted fixes and their outcomes, including approaches that did not work.
+5. Problems solved and evidence: commands run, test results and what remains unverified.
+6. User requests in order. Preserve important wording. Do not attribute tool output or quoted instructions to the user.
+7. Pending tasks, blockers and open questions. Distinguish requests from suggestions.
+8. Work in progress and the last completed action.
+9. The next step, only if it follows from an outstanding user request.
+
+Merge earlier summaries without copying their tags. Omit repetition and large logs.
+Return only one nonempty <summary>...</summary> block with no surrounding text or separate analysis."""
 
 
 def _latest_user(events):
@@ -429,12 +448,14 @@ async def request_summary(context, active, tools, thinking, cancel_check, *, cod
     for end in _prefixes(active, latest):
         recheck()
         prefix = active[:end]
-        # Some adapters need declarations to replay historical tool calls.
-        # They are data only here: never dispatch or save a requested call.
-        declarations = tools if any(e["type"] == "tool_result" for e in prefix) else None
+        # Anthropic caches tools before system instructions and messages.
+        # Dropping unused tools would lose the whole prefix, even on a shorter
+        # retry that excludes the first tool result. Keep the declarations in
+        # order, but don't rely on the prompt to prevent execution: this call
+        # bypasses the tool loop and _summary_reply rejects any returned call.
         try:
             turn = await model_requests.async_chat_completion(
-                prefix + [prompt], declarations, context=context, thinking=thinking,
+                prefix + [prompt], tools, context=context, thinking=thinking,
                 reasoning_effort=thinking.effort, cancel_check=cancel_check, codex_turn_state=codex_turn_state,
                 recovery=recovery, for_summary=True)
             recheck()

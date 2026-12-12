@@ -361,19 +361,26 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
                 self.select_chat(kind)
                 original = copy.deepcopy(self.session.transcript_items)
                 provider = self.session.runtime_config.chat_provider
+                tools = loki.offered_tools({"Read", "Write"})
+                ordinary = provider.chat_payload(original, tools, self.session.model)
                 response = http_client.HttpResponse(provider.chat_url, 200, "OK", {}, json.dumps(body).encode())
                 with mock.patch.object(http_client, "async_http_request", return_value=response) as post, \
                         mock.patch.object(self.pipeline, "prepare_compaction", new=mock.AsyncMock()) as gate:
-                    summary = await loki.compact_context_async(cancel_event=self.event)
+                    summary = await loki.compact_context_async(cancel_event=self.event, tools=tools)
                     self.assertEqual(await loki.compact_context_async(cancel_event=self.event), "Nothing to compact.")
                     gate.assert_awaited_once()
                     self.assertEqual(gate.await_args.args[0]["operation"], "client_summary")
                     post.assert_awaited_once()
                     self.assertEqual(post.await_args.args[1], provider.chat_url)
                     request = json.loads(post.await_args.kwargs["body"])
-                    self.assertNotIn("compaction_trigger", json.dumps(request))
-                    self.assertIn(compactions.SUMMARY_PROMPT, json.dumps(request))
-                    self.assertEqual(request["model"], "chat-model")
+                    # Removing the summary request must recover the ordinary
+                    # payload, including the tools that were never used.
+                    last = request["input" if kind == formats.OPENAI_RESPONSES else "messages"].pop()
+                    self.assertEqual(last["role"], "user")
+                    text = last["content"] if kind == formats.OPENAI_CHAT else formats.item_text(last)
+                    self.assertEqual(text, compactions.SUMMARY_PROMPT)
+                    self.assertEqual(summary.prompt, text)
+                    self.assertEqual(request, ordinary)
                 self.assertEqual(summary.text, "keep this fact")
                 saved = savefiles.read_chat_log_snapshot(self.session.chat_log_path).events
                 self.assertEqual(saved[:-1], original)
@@ -390,7 +397,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
                 other = connections.make_runtime_config("https://different.test/v1", formats.OPENAI_CHAT, model="other")
                 loki.apply_runtime_config(other)
                 projected = json.dumps(other.chat_provider.chat_payload(saved, None, "other"))
-                self.assertNotIn(compactions.SUMMARY_PROMPT, projected)
+                self.assertNotIn(json.dumps(compactions.SUMMARY_PROMPT), projected)
                 self.assertNotIn("long work", projected)
                 self.assertIn("keep this fact", projected)
                 self.session.transcript_items.append(formats.message_item("user", "another task"))
@@ -494,7 +501,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         answer = formats.message_item("assistant", valid)
         turns = [formats.DecodedTurn([formats.message_item("assistant", value)]) for value in [
             "plain", "<summary> </summary>", valid + valid, "before" + valid, valid + "after", "<summary>unclosed",
-            "<summary>" + "huge" * 500 + "</summary>"]]
+            "<analysis>notes</analysis>\n" + valid, "<summary>" + "huge" * 500 + "</summary>"]]
         turns.extend([formats.DecodedTurn([answer, formats.tool_call_item("never", "Write", {})]),
                       formats.DecodedTurn([formats.message_item("system", valid)]),
                       formats.DecodedTurn([answer], {"end_turn": False}),
@@ -721,7 +728,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(gate.await_args.args[0]["operation"], "client_summary")
                 self.assertEqual(result.text, "done")
                 self.assertTrue(self.sent[-1]["stream"])
-                self.assertIn(compactions.SUMMARY_PROMPT, json.dumps(self.sent[-1]["input"][-1]))
+                self.assertEqual(formats.item_text(self.sent[-1]["input"][-1]), compactions.SUMMARY_PROMPT)
                 self.assertNotIn("compaction_trigger", json.dumps(self.sent[-1]))
                 self.assertFalse(self.session.runtime_config.stream)
                 saved = savefiles.read_chat_log_snapshot(self.session.chat_log_path)
@@ -746,8 +753,8 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         await worker.handle(acps.request(1, "session/prompt", self.params("continue work")))
         await worker._prompt_task
         self.assertEqual(len(self.sent), 3)
-        self.assertNotIn(compactions.SUMMARY_PROMPT, json.dumps(self.sent[1]))
-        self.assertIn(compactions.SUMMARY_PROMPT, json.dumps(self.sent[2]))
+        self.assertNotIn(compactions.SUMMARY_PROMPT, [formats.item_text(item) for item in self.sent[1]["input"]])
+        self.assertEqual(formats.item_text(self.sent[2]["input"][-1]), compactions.SUMMARY_PROMPT)
         updates = [packet["params"]["update"] for packet in messages if "params" in packet]
         self.assertEqual([update["state"] for update in updates if "state" in update], ["running", "idle"])
         self.assertEqual(updates[-1]["stopReason"], "end_turn")
@@ -1659,7 +1666,7 @@ print(json.dumps(result))
         @contextlib.asynccontextmanager
         async def inspect(method, url, **kwargs):
             last = json.loads(kwargs["body"])["input"][-1]
-            compact = compactions.SUMMARY_PROMPT in json.dumps(last) if use_text else last.get("type") == "compaction_trigger"
+            compact = formats.item_text(last) == compactions.SUMMARY_PROMPT if use_text else last.get("type") == "compaction_trigger"
             self.assertEqual(terminal_frontend._terminal_activity.compaction_running, compact)
             if compact:
                 self.assertEqual(self.session.transcript_items[-1]["type"], "tool_result")
@@ -2420,7 +2427,7 @@ print(json.dumps(result))
             await worker._prompt_task
         self.assertEqual(self.session.transcript_items, before)
         self.assertNotIn("unpublished", json.dumps(messages))
-        self.assertNotIn(compactions.SUMMARY_PROMPT, json.dumps(messages))
+        self.assertNotIn("agent_message", [packet["params"]["update"]["sessionUpdate"] for packet in messages if "params" in packet])
         self.assertIn("newer version", json.dumps(savefiles.read_chat_log_snapshot(self.session.chat_log_path).events))
         self.assertEqual(messages[-1]["params"]["update"]["stopReason"], "error")
 
