@@ -59,6 +59,12 @@ class TurnFailure(Exception):
     """A turn or explicit-operation failure requiring an ACP v1 request error."""
 
 
+def _is_user_message(event):
+    # Insertion and replay count the same archive entries, including image-only
+    # messages but not copies retained inside a compaction window.
+    return event.get('type') == 'message' and event.get('role') == 'user'
+
+
 class Worker:
     def __init__(self, session: Session, write, session_id: str = "worker"):
         self.session = session
@@ -67,9 +73,9 @@ class Worker:
         # Chosen only by the live front's prepare-open envelope, never a log.
         self.protocol_version = 1
         self._v2_pending = collections.deque()
-        # The queue loses entries on execution/cancellation and the transcript
-        # excludes live-only commands. Remember insertions for this worker's
-        # lifetime; only IDs saved on real user messages survive reconnection.
+        # Only live submissions grant execution. Restore retry identities from
+        # both consumed and unconsumed history, never this deque. Local-only
+        # commands retain their identities just for this worker's lifetime.
         self._inserted_ids: set[str] = set()
         self._foreground_state = "idle"
         # The session reuses one event, cleared only when admitting a new
@@ -132,14 +138,18 @@ class Worker:
                 update["error"]["data"] = error.data
         self.write(acps.notification("session/update", {"sessionId": self.session_id, "update": update}))
 
-    def _v2_insert(self, message, admitted, *, keyed_id):
-        """Logically insert a live ACP message, not a model prompt or receipt ACK.
+    def _v2_insert(self, message, *, keyed_id, retain):
+        """Publish the insertion, not a request to execute on restart.
 
-        Preflight all envelopes before insertion. The caller-owned record marks
-        the actual insertion boundary even if a subsequent writer fails, so an
-        already-inserted request can never get a second/error response. Local
-        commands remain live-only; ordinary user IDs are retained with their one
-        canonical message when the shared interpreter consumes it.
+        A queued message can outlive the worker before _prompt even starts.
+        Save its display blocks and ID outside inference/compaction, never
+        request parameters, the retry key or permission to run a command.
+        The user ordinal counts both kinds of retained messages: even if an
+        earlier submission is still waiting, consuming it will not change a
+        later one's place. Cancelled messages retain that place for replay.
+
+        Preflight before publication. After publication even a broken writer
+        must not produce a second/error reply for this insertion.
         """
         message_id = keyed_id or str(uuid.uuid4())
         content = copy.deepcopy(message["params"]["prompt"])
@@ -149,12 +159,21 @@ class Worker:
         for packet in [reply, *updates]:
             for encoded in acps.encoded_messages(packet):
                 del encoded
-        admitted.update(messageId=message_id, content=content)
+        admitted = {'messageId': message_id, 'content': content}
+        if retain and self.session.chat_log_path is not None:
+            state = self.session.session_state
+            unconsumed = state.get('acp_unconsumed', [])
+            position = len(unconsumed) + sum(_is_user_message(event) for event in self.session.transcript_items)
+            record = {**admitted, 'position': position}
+            try:
+                saved = loki.save_chat_log(session_state={**state, 'acp_unconsumed': unconsumed + [record]})
+            except (OSError, ValueError) as error:
+                raise acps.TransportError(f"Could not save your message: {error}") from error
+            if not saved:
+                raise acps.TransportError("Could not save your message.")
         if keyed_id is not None:
             self._inserted_ids.add(keyed_id)
-        self.write(reply)
-        for packet in updates:
-            self.write(packet)
+        return admitted, reply, updates
 
     def _cancel_v2_pending(self):
         # These messages were inserted and ACKed, not held before insertion.
@@ -209,11 +228,9 @@ class Worker:
                     self._state("idle", stop_reason="cancelled" if closing or self.cancel_event.is_set() else "error")
 
     def _handle_v2_prompt(self, message):
-        admitted = {}
-        first = self._prompt_task is None or self._prompt_task.done()
         try:
             params = message.get("params") or {}
-            compact = self._is_compact_control(params)
+            kind = self._prompt_kind(params)
             key = acps.prompt_key(params)
             keyed_id = None
             if key is not None:
@@ -224,31 +241,40 @@ class Worker:
                 if keyed_id in self._inserted_ids:
                     self.write(acps.response(message["id"], {"messageId": keyed_id}))
                     return
-            if first:
-                self.cancel_event.clear()
-                self._state("running")
-            self._v2_insert(message, admitted, keyed_id=keyed_id)
-            if compact:
-                self.compaction_requests.request()
-            else:
-                self._v2_pending.append(SubmittedPrompt(message["params"], admitted))
-            if first:
-                self._prompt_task = asyncio.create_task(self._run_v2_prompts(), name="acp-worker-v2-foreground")
+            admitted, reply, updates = self._v2_insert(message, keyed_id=keyed_id, retain=kind == 'turn')
         except acps.TransportError as error:
-            if "messageId" in admitted:
-                raise
             self.write(acps.error_response(message["id"], {
                 "code": -32800 if not self.session.active else error.code, "message": str(error)}))
-            if first and self._foreground_state != "idle":
-                self._state("idle", stop_reason="error", error=error)
+            return
 
-    def _is_compact_control(self, params):
+        # Nothing past insertion may turn this request into an RPC error.
+        first = self._prompt_task is None or self._prompt_task.done()
+        if first:
+            self.cancel_event.clear()
+            self._state("running")
+        self.write(reply)
+        for packet in updates:
+            self.write(packet)
+        if kind == 'compact':
+            self.compaction_requests.request()
+        else:
+            self._v2_pending.append(SubmittedPrompt(message["params"], admitted))
+        if first:
+            self._prompt_task = asyncio.create_task(self._run_v2_prompts(), name="acp-worker-v2-foreground")
+
+    def _prompt_kind(self, params):
         if not self.session.active:
             raise acps.TransportError("This conversation has closed", code=acps.INVALID_PARAMS)
         if self._pending_open is not None:
             raise acps.TransportError("session open is awaiting approval", code=acps.INVALID_PARAMS)
         command = acp_commands.parse(self._prompt_text(params))
-        return command is not None and command[0] == "compact" and not command[1]
+        # Unlike slash-local commands, ! produces a model turn. Its insertion
+        # must survive interruption even during the shell command itself.
+        if command is None or command[0] == '!':
+            return 'turn'
+        if command[0] == 'compact' and not command[1]:
+            return 'compact'
+        return 'local'
 
     @staticmethod
     def _compaction_result(outcome):
@@ -330,7 +356,7 @@ class Worker:
         if method == "session/prompt":
             try:
                 params = message.get("params") or {}
-                compact = self._is_compact_control(params)
+                compact = self._prompt_kind(params) == 'compact'
                 if compact and self._prompt_task is not None and not self._prompt_task.done():
                     future = self.compaction_requests.request()
                     self._compaction_replies.setdefault(future, []).append(request_id)
@@ -848,6 +874,37 @@ class Worker:
             result["authorizationDestinations"] = runtime_config.credential_destinations()
         return result
 
+    def _restore_insertions(self):
+        # Even resume without replay must recognize every retained key,
+        # including messages outside the latest compaction window. Check
+        # untrusted display records before any open-time rewrite or update.
+        records = self.session.session_state.get('acp_unconsumed', [])
+        if not isinstance(records, list):
+            raise formats.TranscriptFormatError('invalid saved ACP messages')
+        ids = set()
+
+        def remember(identifier):
+            if not isinstance(identifier, str) or not identifier or identifier in ids:
+                raise formats.TranscriptFormatError('saved ACP user message identity is invalid or duplicated')
+            ids.add(identifier)
+
+        users = 0
+        for index, event in enumerate(self.session.transcript_items):
+            if _is_user_message(event):
+                users += 1
+                remember(formats._protocol_fields(event, 'loki').get('acp_message_id', f'history-user-{index}'))
+        previous = -1
+        for record in records:
+            if not isinstance(record, dict):
+                raise formats.TranscriptFormatError('invalid saved ACP message')
+            position = record.get('position')
+            if type(position) is not int or not previous < position < users + len(records):
+                raise formats.TranscriptFormatError('invalid saved ACP message order')
+            remember(record.get('messageId'))
+            self._prompt_text({'prompt': record.get('content')})
+            previous = position
+        self._inserted_ids.update(ids)
+
     def commit_open(self) -> dict:
         pending = self._pending_open
         if pending is None:
@@ -855,6 +912,8 @@ class Worker:
                 "session open was not prepared",
                 code=acps.INVALID_PARAMS,
             )
+        if self.protocol_version == 2 or 'acp_unconsumed' in self.session.session_state:
+            self._restore_insertions()
         self._pending_open = None
         self.session.runtime_config = pending.runtime_config
         if pending.connection_update is not _UNCHANGED:
@@ -867,14 +926,6 @@ class Worker:
         # ACP load reconstructs the client's view; resume reconstructs only
         # the agent's context and must not emit historical session updates.
         self.session.context_snapshot()
-        if self.protocol_version == 2:
-            # Whether or not history was requested, retries must recognize
-            # retained messages even outside the latest inference window.
-            for event in self.session.transcript_items:
-                if event.get('type') == 'message' and event.get('role') == 'user':
-                    identifier = formats._protocol_fields(event, 'loki').get('acp_message_id')
-                    if isinstance(identifier, str):
-                        self._inserted_ids.add(identifier)
         if pending.open_method == "session/load":
             self._replay_transcript()
             # The front maps v2 replayFrom:start to load. Finish even an empty
@@ -967,15 +1018,39 @@ class Worker:
         loki.save_chat_log()
         return {"configOptions": self.config_options()}
 
+    def _replay_history(self):
+        # Merge for display only. Keep real archive indices for stable replay
+        # IDs, and show unconsumed submissions before the next user message
+        # (or at the end), never in the middle of a tool exchange.
+        archive = self.session.transcript_items
+        records = iter(self.session.session_state.get('acp_unconsumed', []))
+        record = next(records, None)
+        position = 0
+        for index in range(len(archive) + 1):
+            event = archive[index] if index < len(archive) else None
+            if event is None or _is_user_message(event):
+                while record is not None and record['position'] == position:
+                    content = record['content']
+                    # V1 has no original block/ID replay. Show a readable
+                    # copy there; v2 replays the exact submitted blocks.
+                    text = self._prompt_text({'prompt': content})
+                    display = formats.message_item('user', '[Not sent to the model] ' + text)
+                    display['protocol_data'] = {'loki': {'acp_message_id': record['messageId'], 'acp_content': content}}
+                    yield index, display
+                    position += 1
+                    record = next(records, None)
+                position += 1
+            if event is not None:
+                yield index, event
+
     def _replay_transcript(self) -> None:
         replay_call = 0
         previous_kind = None
         # Keep each canonical event available while rendering its blocks: the
         # flat text projection loses is_error. Replay must use that existing
         # flag, just like live updates, not infer status from a formatted title.
-        user_ids = set()
         compaction_ids = set()
-        for index, event in enumerate(self.session.transcript_items):
+        for index, event in self._replay_history():
             if event.get('type') == 'context_replace' and (self.protocol_version == 2 or self.can_report_compaction):
                 # Only committed boundaries are retained. Replay their final
                 # state in archive order, never their nested inference inputs.
@@ -990,12 +1065,9 @@ class Worker:
                 continue
             blocks = replays.classify_event(
                 event, show_reasoning=self.session.reasoning_traces == 'on')
-            if self.protocol_version == 2 and event.get('type') == 'message' and event.get('role') == 'user':
+            if self.protocol_version == 2 and _is_user_message(event):
                 metadata = formats._protocol_fields(event, 'loki')
                 message_id = metadata.get('acp_message_id', f'history-user-{index}')
-                if not isinstance(message_id, str) or not message_id or message_id in user_ids:
-                    raise formats.TranscriptFormatError('saved ACP user message identity is invalid or duplicated')
-                user_ids.add(message_id)
                 content = metadata.get('acp_content')
                 if content is None:
                     content = ([formats.text_block(block[1]) for block in blocks if block[0] == 'user']
@@ -1196,7 +1268,7 @@ class Worker:
             thinking: model_requests.TurnThinkingSettings | None = None) -> dict:
         task = asyncio.current_task()
         scheduled = self._prompt_task is task
-        compact = self._is_compact_control(params)
+        compact = self._prompt_kind(params) == 'compact'
         if compact and not scheduled and self._prompt_task is not None and not self._prompt_task.done():
             future = self.compaction_requests.request()
             return self._compaction_result(await asyncio.shield(future))
@@ -1282,9 +1354,20 @@ class Worker:
             # In-memory callers have no log. ACP session open selects one.
             archive.append(user_event)
         else:
+            state = None
+            if acp_message is not None:
+                # Consume the exact saved insertion in the SAME replacement.
+                # Use current state: a ! command may have awaited other input
+                # or settings changes. Never remove by queue position: earlier
+                # cancelled messages can still belong to display history.
+                state = dict(self.session.session_state)
+                remaining = [entry for entry in state.pop('acp_unconsumed')
+                             if entry['messageId'] != acp_message['messageId']]
+                if remaining:
+                    state['acp_unconsumed'] = remaining
             try:
                 saved = loki.save_chat_log(
-                    events=archive + [user_event], on_published=lambda: archive.append(user_event))
+                    events=archive + [user_event], session_state=state, on_published=lambda: archive.append(user_event))
             except (OSError, ValueError) as error:
                 raise TurnFailure(f"Could not save your message: {error}") from error
             if not saved:

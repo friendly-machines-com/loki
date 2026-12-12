@@ -4132,23 +4132,26 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replies[-1]['result'], {})
 
     @asynccontextmanager
-    async def _channel(self, root, messages, completion):
+    async def _channel(self, root, messages, completion, *, jobs=False):
         from loki_agent import formats, loki, response_headers
         from loki_agent.sessions import Session
-        state_root = os.path.join(root, 'state')
-        session = Session(
-            response_headers=response_headers.Store(os.path.join(state_root, 'response-headers.json')),
-            shell_cwd=root, chat_log_path=os.path.join(root, "chat.json"),
-            transcript_items=[formats.instruction_item("system")])
         tasks_before = asyncio.all_tasks()
         async with AsyncExitStack() as stack:
+            # Each worker starts with its own unused log name. Only an
+            # explicit load of the first worker's file can recover its input.
+            state_root = stack.enter_context(tempfile.TemporaryDirectory(dir=root))
+            with tempfile.NamedTemporaryFile(dir=state_root) as headers, tempfile.NamedTemporaryFile(dir=root) as chat:
+                session = Session(
+                    response_headers=response_headers.Store(headers.name), shell_cwd=root,
+                    chat_log_path=chat.name, transcript_items=[formats.instruction_item("system")])
             stack.push_async_callback(session.close_state)
             stack.enter_context(mock.patch.object(loki, "_DEFAULT_SESSION", session))
             stack.enter_context(mock.patch.object(loki, "CREDENTIALS", CredentialStore({})))
             if completion is not None:
                 stack.enter_context(mock.patch.object(loki, "current_model", return_value="model"))
                 stack.enter_context(mock.patch.object(loki, "async_chat_completion", new=completion))
-            stack.enter_context(mock.patch.object(loki, "LOKI_JOB_STATE_DIR", os.path.join(state_root, "jobs")))
+            if jobs:
+                stack.enter_context(mock.patch.object(loki, "LOKI_JOB_STATE_DIR", os.path.join(state_root, "jobs")))
             process = _LocalWorkerProcess(session, "prompt-owner", lambda message: None)
             channel = acp.WorkerChannel("prompt-owner", process, messages.append)
             try:
@@ -4240,8 +4243,8 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     async with self._channel(root, [], completion) as channel:
                         worker = channel.process.worker
                         worker.protocol_version = version
-                        path = worker.session.chat_log_path
                         if previous is None:
+                            path = worker.session.chat_log_path
                             previous = list(worker.session.transcript_items)
                         else:
                             loki.load_chat_log(path)
@@ -4274,6 +4277,206 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 saved = savefiles.read_chat_log_snapshot(channel.process.worker.session.chat_log_path)
                 self.assertEqual(formats.user_prompt_history(saved.events), ['accepted'])
 
+    async def test_v2_insertion_save_failure_allows_retry_and_never_echoes_rejected_input(self):
+        from loki_agent import files, formats, savefiles
+
+        completion = mock.AsyncMock(return_value=formats.DecodedTurn(
+            [formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT}))
+        messages = []
+        params = {**self._params('work'), 'idempotencyKey': 'same-key'}
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, messages, completion) as channel:
+                worker = channel.process.worker
+                worker.protocol_version = 2
+                with mock.patch.object(files, 'atomic_write_text', side_effect=OSError('disk full')):
+                    with self.assertRaisesRegex(acps.TransportError, 'disk full'):
+                        await channel.request('session/prompt', params)
+                completion.assert_not_awaited()
+                self.assertFalse(messages)
+                self.assertNotIn('acp_unconsumed', worker.session.session_state)
+                reply = await channel.request('session/prompt', params)
+                await worker._prompt_task
+                completion.assert_awaited_once()
+                saved = savefiles.read_chat_log_snapshot(worker.session.chat_log_path)
+                self.assertEqual(formats.user_prompt_history(saved.events), ['work'])
+                self.assertNotIn('acp_unconsumed', saved.state)
+            echoed = [u for u in _tool_updates(messages, 'prompt-owner') if u['sessionUpdate'] == 'user_message_chunk']
+            self.assertEqual([u['messageId'] for u in echoed], [reply['messageId']])
+
+    async def test_v2_queued_input_is_saved_at_reply_and_moves_into_history_only_once(self):
+        from loki_agent import formats, savefiles
+
+        entered, release = asyncio.Event(), asyncio.Event()
+        model_inputs = []
+        at_reply = []
+        at_inference = []
+
+        async def completion(items, **kwargs):
+            model_inputs.append(formats.user_prompt_history(items))
+            at_inference.append(savefiles.read_chat_log_snapshot(path))
+            if len(model_inputs) == 1:
+                entered.set()
+                await release.wait()
+            return formats.DecodedTurn([formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT})
+
+        def observe_reply(message):
+            if 'messageId' in message.get('result', {}):
+                at_reply.append(savefiles.read_chat_log_snapshot(path))
+            write(message)
+
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, [], completion) as channel:
+                worker = channel.process.worker
+                path = worker.session.chat_log_path
+                worker.protocol_version = 2
+                write = worker._write
+                with mock.patch.object(worker, '_write', observe_reply):
+                    first = await channel.request('session/prompt', self._params('first'))
+                    await observe_fixture(entered.wait(), worker._prompt_task)
+                    try:
+                        second = await channel.request('session/prompt', self._params('second'))
+                        self.assertEqual(formats.user_prompt_history(worker.session.transcript_items), ['first'])
+                        self.assertEqual(model_inputs, [['first']])
+                        for snapshot, reply, prior in zip(at_reply, [first, second], [[], ['first']], strict=True):
+                            self.assertEqual(formats.user_prompt_history(snapshot.events), prior)
+                            self.assertEqual([m['messageId'] for m in snapshot.state['acp_unconsumed']], [reply['messageId']])
+                    finally:
+                        release.set()
+                        await worker._prompt_task
+                self.assertEqual(model_inputs, [['first'], ['first', 'second']])
+                for snapshot, prompts in zip(at_inference, model_inputs, strict=True):
+                    self.assertEqual(formats.user_prompt_history(snapshot.events), prompts)
+                    self.assertNotIn('acp_unconsumed', snapshot.state)
+                saved = savefiles.read_chat_log_snapshot(path)
+                self.assertEqual(saved.events[-1]['type'], 'model_response')
+                self.assertNotIn('acp_unconsumed', saved.state)
+                self.assertEqual(formats.user_prompt_history(saved.events), ['first', 'second'])
+                self.assertEqual([formats._protocol_fields(e, 'loki')['acp_message_id']
+                                  for e in saved.events if e.get('role') == 'user'], [first['messageId'], second['messageId']])
+
+    async def test_v2_unconsumed_messages_replay_in_order_but_never_run_or_reach_inference(self):
+        from loki_agent import acp_worker, formats, loki, savefiles
+
+        for cancel in [False, True]:
+            with self.subTest(cancel=cancel), tempfile.TemporaryDirectory() as root, \
+                    mock.patch.object(loki, 'run_bang_async') as bang:
+                entered, release = asyncio.Event(), asyncio.Event()
+                model_inputs = []
+                resource = {'type': 'resource_link', 'name': 'attachment', 'uri': 'file:///example'}
+                submissions = [{**self._params(text), 'idempotencyKey': 'private-key-' + str(index)}
+                               for index, text in enumerate(['first', 'second', '!never-run', 'last'])]
+                submissions[1]['prompt'].append(resource)
+                replies = []
+
+                async def completion(items, **kwargs):
+                    model_inputs.append(formats.user_prompt_history(items))
+                    if len(model_inputs) == 1:
+                        entered.set()
+                        await release.wait()
+                    return formats.DecodedTurn([formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT})
+
+                async with self._channel(root, [], completion) as channel:
+                    worker = channel.process.worker
+                    worker.protocol_version = 2
+                    path = worker.session.chat_log_path
+                    worker._set_choices([worker._disconnected_choice()], 'loki-disconnected')
+                    replies.append(await channel.request('session/prompt', submissions[0]))
+                    await observe_fixture(entered.wait(), worker._prompt_task)
+                    try:
+                        for params in submissions[1:3]:
+                            replies.append(await channel.request('session/prompt', params))
+                        await channel.request('session/set_config_option', {'configId': 'reasoning_traces', 'value': 'on'})
+                        self.assertEqual(await channel.request('session/prompt', submissions[1]), replies[1])
+                        if cancel:
+                            await channel.request('session/cancel', {})
+                            release.set()
+                            await worker._prompt_task
+                        else:
+                            await worker.close()
+                    finally:
+                        release.set()
+                    self.assertEqual(model_inputs, [['first']])
+                    bang.assert_not_awaited()
+                saved = savefiles.read_chat_log_snapshot(path)
+                self.assertEqual(formats.user_prompt_history(saved.events), ['first'])
+                self.assertEqual([m['content'] for m in saved.state['acp_unconsumed']], [p['prompt'] for p in submissions[1:3]])
+                self.assertNotIn('private-key-', json.dumps(saved.state))
+
+                for replay in [False, True]:
+                    messages = []
+                    async with self._channel(root, messages, completion) as channel:
+                        worker = channel.process.worker
+                        worker.protocol_version = 2
+                        loki.load_chat_log(path)
+                        worker._pending_open = acp_worker.PendingSessionOpen(
+                            None, acp_worker._UNCHANGED, 'session/load' if replay else 'session/resume')
+                        worker.commit_open()
+                        for index, reply in enumerate(replies):
+                            self.assertEqual(await channel.request('session/prompt', submissions[index]), reply)
+                        if not replay:
+                            replies.append(await channel.request('session/prompt', submissions[-1]))
+                            await worker._prompt_task
+                    updates = [u for u in _tool_updates(messages, 'prompt-owner') if u['sessionUpdate'] == 'user_message_chunk']
+                    expected = submissions if replay else submissions[-1:]
+                    self.assertEqual([u['content'] for u in updates], [block for p in expected for block in p['prompt']])
+                    if replay:
+                        self.assertEqual([u['messageId'] for u in updates],
+                                         [reply['messageId'] for p, reply in zip(submissions, replies, strict=True) for _ in p['prompt']])
+                    self.assertEqual(model_inputs, [['first'], ['first', 'last']])
+                    bang.assert_not_awaited()
+
+    async def test_v2_failed_bang_promotion_keeps_the_insertion_inert_on_v1_load(self):
+        from loki_agent import acp_worker, files, formats, loki, savefiles
+
+        completion = mock.AsyncMock(side_effect=AssertionError('unexpected inference'))
+        messages = []
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(loki, 'run_bang_async', return_value='output') as bang:
+            async with self._channel(root, messages, completion) as channel:
+                worker = channel.process.worker
+                worker.protocol_version = 2
+                path = worker.session.chat_log_path
+                # The foreground task cannot run until handle returns to the
+                # loop. Fail its write, not publication of the insertion.
+                await worker.handle(acps.request(1, 'session/prompt', self._params('!example')))
+                with mock.patch.object(files, 'atomic_write_text', side_effect=OSError('disk full')):
+                    await worker._prompt_task
+                bang.assert_awaited_once()
+                completion.assert_not_awaited()
+                saved = savefiles.read_chat_log_snapshot(path)
+                self.assertEqual(formats.user_prompt_history(saved.events), [])
+                self.assertEqual(saved.state['acp_unconsumed'], worker.session.session_state['acp_unconsumed'])
+            updates = [m['params']['update'] for m in messages if m.get('method') == 'session/update']
+            self.assertEqual([u['stopReason'] for u in updates if 'stopReason' in u], ['error'])
+            messages = []
+            async with self._channel(root, messages, completion) as channel:
+                worker = channel.process.worker
+                loki.load_chat_log(path)
+                worker._pending_open = acp_worker.PendingSessionOpen(None, acp_worker._UNCHANGED, 'session/load')
+                worker.commit_open()
+            self.assertEqual([u['content']['text'] for u in _tool_updates(messages, 'prompt-owner')],
+                             ['[Not sent to the model] !example'])
+            bang.assert_awaited_once()
+            completion.assert_not_awaited()
+
+    async def test_untrusted_insertions_rejected_before_replay_or_open_time_save(self):
+        from loki_agent import acp_worker, formats, loki
+
+        entry = {'position': 0, 'messageId': 'one', 'content': self._params('!never-run')['prompt']}
+        with tempfile.TemporaryDirectory() as root:
+            messages = []
+            async with self._channel(root, messages, None) as channel:
+                worker = channel.process.worker
+                worker.protocol_version = 2
+                for records in [None, [None], [dict(entry, position=True)], [dict(entry, position=1)],
+                                [entry, dict(entry, position=1)], [dict(entry, content=[{'type': 'unknown'}])]]:
+                    worker.session.session_state['acp_unconsumed'] = records
+                    worker._pending_open = acp_worker.PendingSessionOpen(None, None, 'session/load')
+                    with self.subTest(records=records), mock.patch.object(loki, 'save_chat_log') as save:
+                        with self.assertRaises((formats.TranscriptFormatError, acps.TransportError)):
+                            worker.commit_open()
+                        save.assert_not_called()
+            self.assertFalse(messages)
+
     async def test_prompt_save_conflict_after_v2_insertion_reports_failure_without_inference(self):
         from loki_agent import files, formats, savefiles
 
@@ -4285,10 +4488,15 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 worker.protocol_version = 2
                 path = worker.session.chat_log_path
                 other = [formats.message_item('user', 'other writer')]
-                files.atomic_write_text(path, savefiles.serialize_chat_log(other, [], {}))
                 params = {**self._params('blocked'), 'idempotencyKey': 'same-submission'}
-                reply = await channel.request('session/prompt', params)
-                self.assertIn('messageId', reply)
+                # Let the other writer win *after* insertion but before the
+                # foreground task can publish the model input.
+                replies = []
+                with mock.patch.object(worker, '_write', replies.append):
+                    await worker.handle(acps.request(1, 'session/prompt', params))
+                    reply = next(m['result'] for m in replies if m.get('id') == 1)
+                    self.assertIn('messageId', reply)
+                    files.atomic_write_text(path, savefiles.serialize_chat_log(other, [], {}))
                 await worker._prompt_task
                 self.assertEqual(await channel.request('session/prompt', params), reply)
                 completion.assert_not_awaited()
@@ -4897,7 +5105,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                                   "print('BANG_LOCAL_STDERR', file=sys.stderr)\n",
                                   witness_path])
             messages, attempts = [], []
-            async with self._channel(root, messages, None) as channel:
+            async with self._channel(root, messages, None, jobs=True) as channel:
                 loki.apply_runtime_config(connections.make_runtime_config(
                     'https://provider.example.test/v1/responses', protocols.OPENAI_RESPONSES,
                     model='bang-model', stream=True))
@@ -4969,7 +5177,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                          "import threading; print('bang-ready', flush=True); threading.Event().wait()"]
         command = shlex.join(command_parts)
         with tempfile.TemporaryDirectory() as root:
-            async with self._channel(root, messages, completion) as channel:
+            async with self._channel(root, messages, completion, jobs=True) as channel:
                 worker = channel.process.worker
                 active = asyncio.create_task(channel.request(
                     "session/prompt", self._params("!" + command)))

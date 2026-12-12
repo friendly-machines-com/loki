@@ -530,8 +530,15 @@ features, presented through the editor's interface.
 
 Loki saves your message and any staged images before it asks the model for a
 reply. If that save fails, Loki reports the error and does not send the message
-to the model. A local `!` command may already have run at that point. An ACP v2
-acknowledgement can arrive before the save, while the message is still queued.
+to the model. A local `!` command may already have run at that point.
+
+With ACP v2, Loki also saves the submitted text and resource links before it
+acknowledges a prompt, even when another turn is busy. If you cancel or the
+worker stops, the editor can replay messages that never reached the model.
+Loki does not run them on restart or include them in later model requests.
+To submit one again, send it as a new message. For `!` commands, check for
+side effects first. Local controls such as `/compact` and `/image` stay live
+only. Loki attaches staged images when it starts the model turn.
 
 Run the editor and Loki in the same intended, isolated environment as the
 terminal walkthrough. A later `export` in another shell does not update an
@@ -1616,6 +1623,13 @@ a new RPC ID. Loki returns the inserted message ID without repeating the work.
 Use a new key to submit the same text intentionally. Keys for retained user
 messages survive restart; keys for live-only commands such as `/compact` are
 recognized only while the session stays active on that connection.
+
+Loki stores unconsumed submissions in `session_state.acp_unconsumed`, not in
+the model transcript. Each entry holds the original blocks, message ID and
+position among retained user messages. One atomic save moves the submission
+into the transcript when its turn starts. Cancellation removes the queued work,
+not the saved entry. On `session/resume`, use `replayFrom: {"type":"start"}`
+to see retained messages in order. Without replay, Loki still recognizes retries.
 
 ### Message and saved-log formats
 

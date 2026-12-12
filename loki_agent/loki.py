@@ -2870,8 +2870,12 @@ def settle_interrupted_tools(*, restored=False):
         mark_chat_log_dirty()
 
 
-def save_chat_log(*, events=None, on_published=None):
+def save_chat_log(*, events=None, session_state=None, on_published=None):
     """Publish ordinary history or a candidate without temporary installation.
+
+    ACP insertion changes only saved state, not the live model input. Its
+    later consumption changes both together. Install neither before rename:
+    a failed insertion must not leak into a later unrelated save.
 
     Ordinary autosaves and explicit candidates both use the session's last
     loaded/published revision. Atomic rename alone could let either overwrite
@@ -2883,14 +2887,15 @@ def save_chat_log(*, events=None, on_published=None):
     """
     session = current_session()
 
+    candidate = events is not None or session_state is not None
     if session.chat_log_path is None:
-        if events is not None:
+        if candidate:
             raise compactions.CompactionError("Select a saved conversation before compacting context.")
         return False
-    if events is None and not session.chat_log_dirty:
+    if not candidate and not session.chat_log_dirty:
         return False
 
-    state = dict(session.session_state)
+    state = dict(session.session_state if session_state is None else session_state)
     saved_connection = state.get("connection")
     if isinstance(saved_connection, dict) and "api_url" in saved_connection:
         saved_connection = dict(saved_connection)
@@ -2946,7 +2951,7 @@ def save_chat_log(*, events=None, on_published=None):
             with contextlib.suppress(OSError):
                 print('Conversation saved, but cleanup failed: '
                       + texts.escape_terminal_text(diagnostics.exception_text(error), multiline=False), file=sys.stderr, flush=True)
-        elif events is None and isinstance(error, savefiles.ChatLogConflict):
+        elif not candidate and isinstance(error, savefiles.ChatLogConflict):
             print(f'Conversation not saved: {error}.', file=sys.stderr, flush=True)
             return False
         else:

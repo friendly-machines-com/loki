@@ -129,7 +129,7 @@ class ReplayFidelityTests(unittest.TestCase):
         from loki_agent.acp_worker import Worker
 
         updates = []
-        session = types.SimpleNamespace(reasoning_traces='off', transcript_items=[{
+        session = types.SimpleNamespace(reasoning_traces='off', session_state={}, transcript_items=[{
             'type': 'tool_result', 'call_id': 'result-status', 'name': 'Read',
             'is_error': is_error, 'content': [{'type': 'text', 'text': text}],
         }])
