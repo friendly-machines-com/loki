@@ -86,6 +86,10 @@ def classify_tool_result(item: dict):
     name = item.get("name") or item.get("call_id") or "<unknown>"
     label = "Tool error" if item.get("is_error") else "Tool result"
     text = process_outputs.presentation_text(item.get("content", [])).strip()
+    # ACP history shows only the first line. A failed result alone would
+    # not warn that an interrupted command might already have taken effect.
+    if item.get("is_error") and (item.get("execution") or {}).get("status") == "interrupted":
+        return [("tool", f"{name}: {text}", item.get("call_id"))]
     return [("tool", f"{label}: {name}" + (f"\n{text}" if text else ""),
              item.get("call_id"))]
 

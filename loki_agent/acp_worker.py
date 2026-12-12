@@ -1317,6 +1317,7 @@ class Worker:
                     })
         finally:
             try:
+                loki.settle_interrupted_tools()
                 loki.save_chat_log()
             finally:
                 await loki.run_turn_end_hooks_async(
@@ -1335,11 +1336,10 @@ class Worker:
 
     async def _run_turn(self, on_event, thinking):
         def on_response(turn, event):
-            loki.mark_chat_log_dirty()
             self._publish_context_usage(live=True)
 
         # The existing prompt task owns replay/continuation, backoff and hook
-        # cleanup through this await. _prompt then saves/notifies once and
+        # cleanup through this await. _prompt then finalizes the turn once and
         # _answer writes the sole reply; recovery adds no separate lifecycle.
         try:
             if not loki.current_model():

@@ -781,7 +781,7 @@ class McpToolLoopTests(unittest.IsolatedAsyncioTestCase):
             advertised, result = await self.run_turn()
             self.assertIn(self.alias, advertised)
             self.assertFalse(result["is_error"])
-            self.assertTrue(loki.save_chat_log())
+            self.assertFalse(self.session.chat_log_dirty)
             with open(filename, encoding="utf-8") as source:
                 saved = source.read()
             self.assertIn(self.alias, saved)

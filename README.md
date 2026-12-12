@@ -484,6 +484,12 @@ by the editor. The picker lists chats for that workspace even after `/cd`.
 Logs retain the selected model, connection settings and other session state,
 **not credential values**. They can still contain sensitive project data.
 
+Loki saves each model response and each tool result before starting the next
+operation. It does not save individual pieces of a streaming reply. If a turn
+stops during a tool call, the saved chat shows an error for the missing result.
+**Check what the tool did before retrying.** It may already have changed files
+or other state. Reopening the chat does not run the tool again.
+
 If another Loki session saves a newer version of the same chat, an older
 session cannot overwrite it. Its unsaved work stays in memory: copy it before
 reopening the chat. Loki writers coordinate through `.loki-chat-save.lock`

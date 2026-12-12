@@ -1753,23 +1753,34 @@ async def run_tool_loop_async(
         # advertised to the model only by such callers.
         tool_loop_extra_context["ask_user"] = ask_user
 
-    def append_turn(turn):
-        response_event = turn.to_event()
-        transcript_items.append(response_event)
-        if transcript_items is session.transcript_items:
-            # A mid-turn checkpoint just saved/cleared dirty state. The next
-            # real response must become saveable even without new user input.
-            mark_chat_log_dirty()
-        if advertised_tools is not None:
-            # The sampler owns the offered snapshot; terminal and ACP must
-            # record that same snapshot, not independently rebuild it later.
-            _remember_session_toolset(advertised_tools)
-        on_response(turn, response_event)
+    def append_progress(events):
+        # Only the owning conversation persists. A settings save or compaction
+        # can clear dirty between any two results. Publish each accepted reply
+        # and each finished tool before allowing another external action, never
+        # individual stream chunks. The final save can retry a failed write;
+        # model recovery must not retry the work that produced these events.
+        if not events:
+            return True
+        transcript_items.extend(events)
+        if transcript_items is not session.transcript_items or session.chat_log_path is None:
+            return True
+        mark_chat_log_dirty()
+        try:
+            if save_chat_log(events=transcript_items):
+                return True
+            message = "Could not save conversation."
+        except (OSError, ValueError) as error:
+            message = f"Could not save conversation: {error}"
+        # No tool is running at this boundary. Do not start the next one.
+        transcript_items.extend(_missing_tool_result(
+            call, "Tool call not executed because the conversation could not be saved.")
+            for call in formats.pending_tool_calls(transcript_items))
+        on_event({"type": "transcript_error", "error": OSError(message)})
+        return False
 
-    def append_unexecuted_results(tool_calls, reason):
-        for call in tool_calls:
-            transcript_items.append(formats.tool_result_for_call(
-                call, reason, is_error=True))
+    def cancel_remaining_tools():
+        reason = "Tool call not executed because the user cancelled the turn."
+        return append_progress([_missing_tool_result(call, reason) for call in formats.pending_tool_calls(transcript_items)])
 
     async def recover_failure(failure: dict, *, saved=False):
         # The same object was already available to prepared-request replay.
@@ -1923,6 +1934,29 @@ async def run_tool_loop_async(
                 "saved": False,
             })
             return ""
+        elapsed = time.perf_counter() - request_start
+        response_event = turn.to_event()
+        tool_calls = formats.response_tool_calls(turn.items)
+        refused = formats.turn_is_refusal(turn)
+        # If dispatch is already ruled out, save the actual reason in the
+        # same revision. There is no uncertain outcome to recover here.
+        progress = [response_event]
+        if tool_calls:
+            reason = None
+            if refused:
+                reason = "Tool call not executed because the provider refused the turn."
+            elif not turn.complete:
+                reason = "Tool call not executed because the provider response was incomplete."
+            elif loop_count >= max_loops:
+                reason = f"Tool call not executed because Loki reached its {max_loops}-response autonomous loop limit."
+            if reason:
+                progress.extend(_missing_tool_result(call, reason) for call in tool_calls)
+        if advertised_tools is not None:
+            # Persist the exact declarations offered by this sampler.
+            _remember_session_toolset(advertised_tools)
+        if not append_progress(progress):
+            finish_live_text(False, "error")
+            return ""
         buffered_reasoning = thinking.traces == "on" and not (live_reasoning or live_text_parts)
         if thinking.traces == "on" and not buffered_reasoning:
             source = next((key[1] for key in live_reasoning if key[0] == "chat"), formats.reasoning_field(turn))
@@ -1934,9 +1968,9 @@ async def run_tool_loop_async(
         if report_timing:
             on_event({
                 "type": "response_timing",
-                "elapsed": time.perf_counter() - request_start,
+                "elapsed": elapsed,
             })
-        append_turn(turn)
+        on_response(turn, response_event)
         for notice_code in formats.provider_notice_codes(turn):
             on_event({
                 "type": "provider_notice",
@@ -1956,7 +1990,6 @@ async def run_tool_loop_async(
                         buffered_answer_displayed = True
             close_reasoning(turn.complete)
 
-        tool_calls = formats.response_tool_calls(turn.items)
         assistant_items = [
             item for item in turn.items
             if item.get("type") == "message" and item.get("role") == "assistant"
@@ -1968,23 +2001,11 @@ async def run_tool_loop_async(
         if assistant_text and not live_text_parts and not buffered_answer_displayed:
             on_event({"type": "assistant_message", "content": assistant_text})
 
-        if formats.turn_is_refusal(turn):
-            if tool_calls:
-                append_unexecuted_results(
-                    tool_calls,
-                    "Tool call not executed because the provider refused "
-                    "the turn.",
-                )
+        if refused:
             on_event({"type": "response_refusal"})
             return assistant_text
 
         if not turn.complete:
-            if tool_calls:
-                append_unexecuted_results(
-                    tool_calls,
-                    "Tool call not executed because the provider response "
-                    "was incomplete.",
-                )
             failure = model_requests.failure_event(turn)
             # None is the completed-turn branch; this response is incomplete.
             assert failure is not None
@@ -2033,24 +2054,19 @@ async def run_tool_loop_async(
             return await finish_settled(assistant_text)
 
         if cancel_check():
-            reason = "Tool call not executed because the user cancelled the turn."
-            append_unexecuted_results(tool_calls, reason)
+            saved = cancel_remaining_tools()
             on_event({
                 "type": "response_cancelled",
                 "partial": bool(live_text_parts or live_reasoning),
-                "saved": True,
+                "saved": saved,
             })
             return assistant_text
 
         if loop_count >= max_loops:
-            reason = (
-                f"Tool call not executed because Loki reached its "
-                f"{max_loops}-response autonomous loop limit.")
-            append_unexecuted_results(tool_calls, reason)
             on_event({"type": "max_loops"})
             return await finish_settled(assistant_text)
 
-        for call_index, tc in enumerate(tool_calls):
+        for tc in tool_calls:
             result, execution = await execute_tool_call_async(
                 tc,
                 allowed=allowed,
@@ -2058,12 +2074,6 @@ async def run_tool_loop_async(
                 on_event=on_event,
                 hook_pipeline=hook_pipeline,
             )
-            if not result["ok"]:
-                on_event({
-                    "type": "tool_error",
-                    "call_id": formats.tool_call_id(tc),
-                    "result": result["content"],
-                })
             result_item = formats.tool_result_for_call(
                 tc,
                 result["content"],
@@ -2071,7 +2081,13 @@ async def run_tool_loop_async(
                 execution=execution,
                 process_output=result.get("process_output"),
             )
-            transcript_items.append(result_item)
+            saved = append_progress([result_item])
+            if not result["ok"]:
+                on_event({
+                    "type": "tool_error",
+                    "call_id": formats.tool_call_id(tc),
+                    "result": result["content"],
+                })
             event = {
                 "type": "tool_result",
                 "name": formats.tool_call_name(tc),
@@ -2082,16 +2098,14 @@ async def run_tool_loop_async(
             if "process_output" in result:
                 event["process_output"] = copy.deepcopy(result["process_output"])
             on_event(event)
+            if not saved:
+                return ""
             if cancel_check():
-                append_unexecuted_results(
-                    tool_calls[call_index + 1:],
-                    "Tool call not executed because the user cancelled "
-                    "the turn.",
-                )
+                saved = cancel_remaining_tools()
                 on_event({
                     "type": "response_cancelled",
                     "partial": False,
-                    "saved": True,
+                    "saved": saved,
                 })
                 return assistant_text
 
@@ -2818,6 +2832,44 @@ def new_chat_log(filename):
     session.chat_log_dirty = True
 
 
+def _missing_tool_result(call, reason, *, interrupted=False):
+    # Bash diagnostics are not stdout. Otherwise terminal replay hides the
+    # warning as legacy combined output. ACP uses status to show the warning
+    # in its title-only replay without guessing from text or claiming execution.
+    output = None
+    if formats.tool_call_name(call) == "Bash":
+        output = process_outputs.ProcessOutput(reason, "", "").to_dict()
+    return formats.tool_result_for_call(
+        call, reason, is_error=True, process_output=output,
+        execution={"status": "interrupted"} if interrupted else None)
+
+
+def _interrupted_tool_results(events, *, restored=False):
+    """Close open calls for recovery, not for the running model.
+
+    Dispatch is serial. Only the first missing result can belong to a tool
+    which started: append_progress publishes its result before the next call.
+    Older settings saves could precede several executions with no more writes.
+    Some providers carry just the text, not is_error. Explain the uncertainty
+    there too; saved arguments must never become work to resume.
+    """
+    return [_missing_tool_result(
+        call, "Turn interrupted. The tool may have run. Check its effects before retrying."
+        if restored or index == 0 else "Tool call not executed because the turn was interrupted.",
+        interrupted=True)
+        for index, call in enumerate(formats.pending_tool_calls(events))]
+
+
+def settle_interrupted_tools(*, restored=False):
+    # Only after the turn has unwound (or on restore) can the live history
+    # adopt the same errors as a recovery snapshot. No later result can arrive.
+    archive = current_transcript()
+    results = _interrupted_tool_results(archive, restored=restored)
+    if results:
+        archive.extend(results)
+        mark_chat_log_dirty()
+
+
 def save_chat_log(*, events=None, on_published=None):
     """Publish ordinary history or a candidate without temporary installation.
 
@@ -2862,8 +2914,13 @@ def save_chat_log(*, events=None, on_published=None):
             state.pop(name, None)
         else:
             state[name] = value
+    # Even a settings change can publish while a tool is waiting for input.
+    # Complete the disk copy only. The next revision replaces these errors
+    # with actual outcomes; inference and compaction never see them in flight.
+    archive = session.transcript_items if events is None else events
+    interrupted = _interrupted_tool_results(archive)
     content = savefiles.serialize_chat_log(
-        session.transcript_items if events is None else events,
+        archive + interrupted if interrupted else archive,
         session.session_todos,
         state,
         toolsets=session.session_toolsets,
@@ -3026,6 +3083,10 @@ def load_chat_log(filename, loaded=None, *, apply_shell_cwd=True):
     current_session().replace_transcript(
         loaded.events, loaded.todos, loaded.toolsets, loaded.state, filename, revision=loaded.revision)
     load_session_state(loaded.state, apply_shell_cwd=apply_shell_cwd)
+    # A previous mid-turn save may still end in unanswered calls. Close
+    # those before replay or another user message, not by running the tools.
+    # Opening the log does not authorize a write; keep its revision guard.
+    settle_interrupted_tools(restored=True)
 
 
 def load_session_state(state: dict, *, apply_shell_cwd=True):

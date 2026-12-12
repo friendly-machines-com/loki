@@ -621,7 +621,7 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
     elif kind == "transcript_error":
         terminal.set_background_color(ERROR_COLOR)
         error = event["error"]
-        print("Transcript render error: ", end="")
+        print("Transcript error: ", end="")
         terminal.write_text(model_requests.format_error(error), multiline=True)
         terminal.reset_colors_and_flags()
         print()
@@ -1988,17 +1988,6 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     turn_events.append({"type": "response_cancelled"})
                 terminal.reset_colors_and_flags()
                 print("\n\n? [EMERGENCY STOP] Agent execution cancelled by user!")
-                # Keep the provider response.  Complete every outstanding call
-                # with an explicit local error so the next protocol projection
-                # has no dangling call/result pair.
-                for call in formats.pending_tool_calls(current_transcript()):
-                    current_transcript().append(formats.tool_result_for_call(
-                        call,
-                        "Tool call not executed because the user interrupted "
-                        "the turn.",
-                        is_error=True,
-                    ))
-                mark_chat_log_dirty()
                 continue
             except BaseException as error:
                 turn_error = error
@@ -2007,6 +1996,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                 try:
                     try:
                         # Attempt to persist the transcript before notifying hooks.
+                        _core.settle_interrupted_tools()
                         save_chat_log()
                     finally:
                         if turn_events is not None:

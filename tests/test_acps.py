@@ -4299,6 +4299,167 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([u['stopReason'] for u in idle], ['error'])
             self.assertIn('changed on disk', idle[0]['error']['message'])
 
+    async def test_progress_saves_keep_live_calls_open_and_replace_only_missing_results(self):
+        from loki_agent import formats, loki, savefiles
+
+        for interrupt in [False, True]:
+            with self.subTest(interrupt=interrupt), tempfile.TemporaryDirectory() as root:
+                entered, release = asyncio.Event(), asyncio.Event()
+                calls = [formats.tool_call_item(key, 'TodoRead', {}) for key in ['one', 'two', 'three']]
+                dispatched = []
+                snapshots = []
+
+                async def completion(items, **kwargs):
+                    if not dispatched:
+                        return formats.DecodedTurn(calls, {'protocol': protocols.OPENAI_CHAT})
+                    snapshots.append(savefiles.read_chat_log_snapshot(path).events)
+                    return formats.DecodedTurn([formats.message_item('assistant', 'Done')],
+                                               {'protocol': protocols.OPENAI_CHAT})
+
+                async def execute(call, **kwargs):
+                    snapshots.append(savefiles.read_chat_log_snapshot(path).events)
+                    dispatched.append(call['call_id'])
+                    if call['call_id'] == 'two':
+                        entered.set()
+                        await release.wait()
+                    return {'ok': True, 'content': 'answer ' + call['call_id']}, None
+
+                with mock.patch.object(loki, 'execute_tool_call_async', new=execute):
+                    async with self._channel(root, [], completion) as channel:
+                        worker = channel.process.worker
+                        path = worker.session.chat_log_path
+                        worker._set_choices([worker._disconnected_choice()], 'loki-disconnected')
+                        pending = asyncio.create_task(channel.request('session/prompt', self._params('work')))
+                        try:
+                            await observe_fixture(entered.wait(), pending)
+                            await channel.request('session/set_config_option', {'configId': 'reasoning_traces', 'value': 'on'})
+                            settings_save = savefiles.read_chat_log_snapshot(path)
+                            self.assertEqual(settings_save.state['thinking_traces'], 'on')
+                            self.assertEqual(settings_save.events, snapshots[1])
+                            self.assertEqual(formats.pending_tool_calls(worker.session.transcript_items), calls[1:])
+                            if interrupt:
+                                await worker.close()
+                            else:
+                                release.set()
+                            self.assertEqual(await pending, {'stopReason': 'cancelled' if interrupt else 'end_turn'})
+                        finally:
+                            release.set()
+                            await asyncio.gather(pending, return_exceptions=True)
+                        saved = savefiles.read_chat_log_snapshot(path).events
+                        self.assertEqual(saved, worker.session.transcript_items)
+                        self.assertEqual(dispatched, ['one', 'two'] if interrupt else ['one', 'two', 'three'])
+                        self.assertEqual(len(snapshots), 2 if interrupt else 4)
+                        for finished, snapshot in enumerate(snapshots):
+                            formats.validate_replacement(snapshot)
+                            results = [e for e in snapshot if e['type'] == 'tool_result']
+                            self.assertEqual([r['call_id'] for r in results], ['one', 'two', 'three'])
+                            for index, result in enumerate(results):
+                                self.assertEqual(result['is_error'], index >= finished)
+                                if index < finished:
+                                    self.assertEqual(formats.item_text(result), 'answer ' + result['call_id'])
+                        if interrupt:
+                            self.assertEqual(saved, settings_save.events)
+                            self.assertIn('may have', formats.item_text(saved[-2]))
+                            self.assertIn('not executed', formats.item_text(saved[-1]))
+                        else:
+                            self.assertEqual(saved[:-1], snapshots[-1])
+                            self.assertEqual(formats.item_text(saved[-1]), 'Done')
+
+    async def test_resume_previously_open_calls_warns_before_new_input_and_never_dispatches_them(self):
+        from loki_agent import files, formats, loki, savefiles
+
+        # A settings save from before per-result saves could leave *both*
+        # commands without results, even if they had already run.
+        calls = [formats.tool_call_item(key, 'Bash', {'command': key}) for key in ['one', 'two']]
+        old = [formats.message_item('user', 'work'),
+               formats.DecodedTurn(calls, {'protocol': protocols.OPENAI_CHAT}).to_event()]
+        messages = []
+
+        async def completion(items, **kwargs):
+            chat = formats.items_to_openai_chat_messages(items)
+            self.assertEqual([m['role'] for m in chat], ['user', 'assistant', 'tool', 'tool', 'user'])
+            self.assertEqual([m['tool_call_id'] for m in chat[2:4]], ['one', 'two'])
+            self.assertTrue(all('may have run' in m['content'] for m in chat[2:4]))
+            _, anthropic = formats.items_to_anthropic_parts(items)
+            results = anthropic[-1]['content']
+            self.assertEqual([r['tool_use_id'] for r in results[:-1] if r['is_error']], ['one', 'two'])
+            self.assertEqual(results[-1]['text'], 'next')
+            return formats.DecodedTurn([formats.message_item('assistant', 'Done')], {'protocol': protocols.OPENAI_CHAT})
+
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, messages, completion) as channel:
+                worker = channel.process.worker
+                path = worker.session.chat_log_path
+                files.atomic_write_text(path, savefiles.serialize_chat_log(old, [], {}))
+                with mock.patch.object(loki, 'execute_tool_call_async') as execute:
+                    loki.load_chat_log(path)
+                    worker._replay_transcript()
+                    self.assertEqual(savefiles.read_chat_log_snapshot(path).events, old)
+                    terminal = savefiles.ResumeTranscriptRenderer(show_bash_stdout=False)
+                    blocks = terminal.presentation(worker.session.transcript_items)
+                    self.assertEqual(sum('may have run' in text for _, parts in blocks for _, text in parts), 2)
+                    self.assertEqual(await channel.request('session/prompt', self._params('next')), {'stopReason': 'end_turn'})
+                    execute.assert_not_awaited()
+                formats.validate_replacement(savefiles.read_chat_log_snapshot(path).events)
+            failures = [u for u in _tool_updates(messages, 'prompt-owner') if u.get('status') == 'failed']
+            self.assertEqual([u['toolCallId'] for u in failures], ['one', 'two'])
+            self.assertTrue(all('may have run' in u['title'] for u in failures))
+
+    async def test_progress_save_conflict_stops_before_dispatch_and_preserves_newer_log(self):
+        from loki_agent import files, formats, loki, savefiles
+
+        newer = [formats.message_item('user', 'from a different session')]
+
+        async def completion(items, **kwargs):
+            files.atomic_write_text(path, savefiles.serialize_chat_log(newer, [], {}))
+            return formats.DecodedTurn([formats.tool_call_item('one', 'TodoRead', {})], {'protocol': protocols.OPENAI_CHAT})
+
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, [], completion) as channel:
+                session = channel.process.worker.session
+                path = session.chat_log_path
+                with mock.patch.object(loki, 'execute_tool_call_async') as execute:
+                    with self.assertRaisesRegex(acps.TransportError, 'changed on disk'):
+                        await channel.request('session/prompt', self._params('work'))
+                    execute.assert_not_awaited()
+                self.assertEqual(savefiles.read_chat_log_snapshot(path).events, newer)
+                self.assertTrue(session.chat_log_dirty)
+                formats.validate_replacement(session.transcript_items)
+                self.assertIn('not executed', formats.item_text(session.transcript_items[-1]))
+
+    async def test_progress_save_failure_stops_before_another_tool_and_keeps_real_result(self):
+        from loki_agent import files, formats, loki, savefiles
+
+        calls = [formats.tool_call_item(key, 'TodoRead', {}) for key in ['one', 'two']]
+        completion = mock.AsyncMock(side_effect=[formats.DecodedTurn(calls, {'protocol': protocols.OPENAI_CHAT})])
+        dispatched = []
+        previous = []
+        publish = files.atomic_write_text
+
+        def fail_first_result(path, content, **kwargs):
+            if dispatched and not previous:
+                previous.append(savefiles.read_chat_log_snapshot(path).events)
+                raise OSError('disk full')
+            publish(path, content, **kwargs)
+
+        async def execute(call, **kwargs):
+            dispatched.append(call['call_id'])
+            return {'ok': True, 'content': 'completed'}, None
+
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, [], completion) as channel:
+                with mock.patch.object(files, 'atomic_write_text', new=fail_first_result), \
+                        mock.patch.object(loki, 'execute_tool_call_async', new=execute):
+                    with self.assertRaisesRegex(acps.TransportError, 'disk full'):
+                        await channel.request('session/prompt', self._params('work'))
+                self.assertEqual(dispatched, ['one'])
+                completion.assert_awaited_once()
+                self.assertEqual([e['is_error'] for e in previous[0] if e['type'] == 'tool_result'], [True, True])
+                saved = savefiles.read_chat_log_snapshot(channel.process.worker.session.chat_log_path)
+                formats.validate_replacement(saved.events)
+                self.assertEqual(formats.item_text(saved.events[-2]), 'completed')
+                self.assertTrue(saved.events[-1]['is_error'])
+
     async def test_todo_plan_is_visible_before_turn_end_and_survives_cancellation(self):
         from loki_agent import formats, protocols
         proposed = [{"content": "  Inspect the code  ", "status": "in_progress", "priority": "high"}]
