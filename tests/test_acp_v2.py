@@ -14,6 +14,7 @@ from loki_agent import acp, acp_events, acp_worker, acps, formats, savefiles
 from loki_agent.credentials import CredentialStore
 from loki_agent.sessions import Session
 from process_lifecycle_fixtures import observe_fixture
+from settings_fixtures import write_user_settings
 
 
 setUpModule = fixtures.setUpModule
@@ -338,6 +339,89 @@ class ChannelInsertionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
+    async def _idle(self, front, preceding):
+        seen = list(preceding)
+        while True:
+            for message in seen:
+                update = message.get("params", {}).get("update", {})
+                if update.get("sessionUpdate") == "state_update" and update.get("state") == "idle" and "stopReason" in update:
+                    return update, seen
+            line = await front.stdout.readline()
+            self.assertTrue(line, "front exited before idle")
+            seen.append(json.loads(line))
+
+    async def test_worker_uses_user_permission_not_saved_state_and_preserves_reasoning(self):
+        workspace = self.enterContext(tempfile.TemporaryDirectory())
+        config = self.enterContext(tempfile.TemporaryDirectory())
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        write_user_settings(config, "[compaction]\nallow_opaque_checkpoints = true\n")
+        reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "reasoning-for-replay"}
+        checkpoint = {"type": "compaction", "encrypted_content": "previous-checkpoint"}
+
+        async def respond(request):
+            if len(requests) == 1:
+                return [reasoning, checkpoint]
+            if len(requests) == 2:
+                return [{"type": "compaction", "encrypted_content": "new-checkpoint"}]
+            if len(requests) == 3:
+                return [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "<summary>work done</summary>"}]}]
+            return [reasoning, {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}]
+
+        endpoint, requests, _ = await self._provider(respond, protocol=formats.OPENAI_RESPONSES)
+        env = child_environment(HOME=workspace, PATH=os.environ.get("PATH", ""), TERM="dumb",
+                                XDG_CONFIG_HOME=config, XDG_STATE_HOME=state,
+                                LOKI_PROVIDER=formats.OPENAI_RESPONSES, LOKI_API_BASE=endpoint, LOKI_MODEL="workflow-model")
+        initialize = {"protocolVersion": 2, "info": {"name": "wire-test", "version": "test"}}
+        configure_container(env, workspace)
+        front, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
+        await self._request(front, 1, "initialize", initialize)
+        opened, _ = await self._request(front, 2, "session/new", {"cwd": workspace})
+        session_id = opened["sessionId"]
+
+        async def prompt(process, identifier, text):
+            _, preceding = await self._request(process, identifier, "session/prompt", {
+                "sessionId": session_id, "prompt": [{"type": "text", "text": text}]})
+            ended, _ = await self._idle(process, preceding)
+            return ended
+
+        self.assertEqual((await prompt(front, 3, "work"))["stopReason"], "end_turn")
+        await self._finish(front, diagnostics, session_id)
+        with os.scandir(workspace) as entries:
+            storage = next(entry.path for entry in entries if entry.name == ".loki")
+        with os.scandir(storage) as entries:
+            chats = next(entry.path for entry in entries if entry.name == "chats")
+        path = savefiles.saved_chat_log_path(chats, session_id)
+        saved = savefiles.read_chat_log_snapshot(path)
+        self.assertNotIn("allow_opaque_checkpoints", json.dumps(saved.state))
+        self.assertTrue(formats.has_active_checkpoint(saved.events))
+        # A customer opens the same project with a different user configuration.
+        # Even forged settings in the project log must not enable new checkpoints.
+        forged = {**saved.state, "allow_opaque_checkpoints": True, "compaction": {"allow_opaque_checkpoints": True}}
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(savefiles.serialize_chat_log(saved.events, saved.todos, forged, toolsets=saved.toolsets))
+        env["XDG_CONFIG_HOME"] = self.enterContext(tempfile.TemporaryDirectory())
+        configure_container(env, workspace)
+        resumed, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
+        await self._request(resumed, 1, "initialize", initialize)
+        await self._request(resumed, 2, "session/resume", {"cwd": workspace, "sessionId": session_id})
+        failed = await prompt(resumed, 3, "continue")
+        self.assertEqual(failed["stopReason"], "error")
+        self.assertIn("opaque compaction checkpoint", failed["error"]["message"])
+        self.assertIn(reasoning, requests[1]["input"])
+        self.assertIn(checkpoint, requests[1]["input"])
+        self.assertEqual((await prompt(resumed, 4, "/compact"))["stopReason"], "end_turn")
+        self.assertEqual((await prompt(resumed, 5, "next task"))["stopReason"], "end_turn")
+        await self._finish(resumed, diagnostics, session_id)
+        self.assertEqual(len(requests), 4)
+        self.assertIn(checkpoint, requests[2]["input"])
+        self.assertNotIn(checkpoint, requests[3]["input"])
+        result = savefiles.read_chat_log_snapshot(path).events
+        self.assertEqual(result[:len(saved.events)], saved.events)
+        self.assertNotIn("new-checkpoint", json.dumps(result))
+        self.assertIn({"type": "openai_reasoning", "value": reasoning}, result[-1]["items"])
+        self.assertFalse(formats.has_active_checkpoint(result))
+        self.assertEqual(formats.CompactionSummary.from_window(formats.active_events(result)).text, "work done")
+
     async def test_midturn_text_compaction_overflow_and_fresh_resume(self):
         workspace = self.enterContext(tempfile.TemporaryDirectory())
         config = self.enterContext(tempfile.TemporaryDirectory())
@@ -524,18 +608,6 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(command["type"] == "command" for command in opened["availableCommands"]))
         packets = []
 
-        async def idle(preceding):
-            seen = list(preceding)
-            while True:
-                for message in seen:
-                    update = message.get("params", {}).get("update", {})
-                    if update.get("sessionUpdate") == "state_update" and update.get("state") == "idle" and "stopReason" in update:
-                        packets.extend(seen)
-                        return update
-                line = await front.stdout.readline()
-                self.assertTrue(line, "front exited before idle")
-                seen.append(json.loads(line))
-
         identifiers = []
         submissions = {}
         for request_id, text, reason in [(3, "/compact", "end_turn"), (4, "work", "end_turn"),
@@ -545,7 +617,8 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
             reply, preceding = await self._request(front, request_id, "session/prompt", submissions[request_id])
             self.assertEqual(list(reply), ["messageId"])
             identifiers.append(reply["messageId"])
-            ended = await idle(preceding)
+            ended, seen = await self._idle(front, preceding)
+            packets.extend(seen)
             self.assertEqual(ended["stopReason"], reason)
             if reason == "error":
                 self.assertIn("error", ended)

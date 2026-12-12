@@ -1465,6 +1465,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
     # process cwd, not a path to canonicalize or a value to load from history.
     if shell_cwd is not None:
         current_session().workspace_cwd = shell_cwd
+    current_session().compaction_settings = configuration.compaction
 
     if headless:
         try:

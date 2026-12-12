@@ -25,6 +25,7 @@ from . import authentications, connections, diagnostics, formats, http_client, p
 from . import google_interactions, google_subscriptions
 from . import response_headers as header_observations
 from .lifetimes import OperationCancelled, wait_with_cancel
+from .settings import CompactionSettings
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,9 @@ class RequestContext:
     conversation_id: str
     root_conversation_id: str
     response_headers: header_observations.Store
+    # Keep the same immutable permission for deciding when the turn may pause
+    # and which compaction request it may send. Never part of the wire payload.
+    compaction_settings: CompactionSettings = CompactionSettings()
 
 
 HTTP_RETRY_MAX_ATTEMPTS_LLM = 3     # for chat-completion POSTs (with idempotency key)
@@ -1222,9 +1226,12 @@ async def async_chat_completion(transcript_items: list, tools, report_errors: bo
         context.config.chat_provider.chat_url,
         context.conversation_id,
     )
-    # The quota method has only an SSE contract. The connection's stream flag
-    # still controls callbacks/display, not a second Google request format.
-    stream = context.config.stream or context.config.chat_provider.kind == google_subscriptions.PROTOCOL
+    # The quota method and ChatGPT subscription compaction both require SSE
+    # even with display streaming off. A summary is buffered for validation
+    # either way; do not change the connection's ordinary sampling preference.
+    provider = context.config.chat_provider
+    stream = (context.config.stream or provider.kind == google_subscriptions.PROTOCOL
+              or (for_summary and provider.openai_request_profile is not None))
     payload = sampling_payload(transcript_items, tools, context=context, thinking=thinking,
                                reasoning_effort=reasoning_effort, stream=stream)
     request_kwargs = {

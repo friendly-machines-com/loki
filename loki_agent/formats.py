@@ -615,6 +615,31 @@ def projection_target(protocol, *, provider_id=None, provider_name=None,
     return target
 
 
+def has_opaque_checkpoint(items):
+    """Classify compaction state, not encryption anywhere in a response.
+
+    A signed Messages text block can carry the actual summary. A preview
+    beside encrypted or unrecognized checkpoint state is not a substitute.
+    OpenAI reasoning, redacted thinking and their signatures are separate
+    items needed for continuation. Never inspect tool output or message prose.
+    This admission check does not change loading or replay of existing logs.
+    """
+    for item in items:
+        if item.get("type") == "compaction":
+            content = item.get("content")
+            if (not isinstance(content, str) or not content.strip() or item.get("encrypted_content") is not None
+                    or item.keys() - {"type", "content", "signature", "tool_changes", "encrypted_content"}):
+                return True
+        elif item.get("type") == "native_output" and item.get("protocol") == OPENAI_RESPONSES:
+            # Codex ResponseItem also accepts compaction_summary as an alias
+            # and context_compaction as a distinct provider-controlled item.
+            # The Responses decoder preserves both as native output.
+            wire = item.get("value")
+            if isinstance(wire, dict) and wire.get("type") in ["compaction_summary", "context_compaction"]:
+                return True
+    return False
+
+
 def _has_checkpoint(event):
     return event.get("type") == "model_response" and any(
         item.get("type") == "compaction" for item in event.get("items", []))

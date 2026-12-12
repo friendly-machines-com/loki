@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
 
 from .response_headers import Store
+from .settings import CompactionSettings
 from .lifetimes import finish_cleanup
 
 if TYPE_CHECKING:
@@ -62,6 +63,10 @@ class Session:
 
     # RuntimeConfig, or None before startup config is applied.
     runtime_config: Any = None
+    # Both ordinary replies and explicit compaction can add checkpoints. Borrow
+    # the user's startup policy across model changes and transcript replacement;
+    # neither a connection descriptor nor saved session_state grants permission.
+    compaction_settings: CompactionSettings = field(default_factory=CompactionSettings, kw_only=True)
     # The single-session inference runtime owns this diagnostic store. It is
     # deliberately not serialized or replaced when switching conversations.
     response_headers: Store = field(default_factory=Store)

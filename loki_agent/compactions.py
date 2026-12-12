@@ -11,7 +11,7 @@ import copy
 import json
 import uuid
 
-from . import authentications, formats, model_requests, protocols, recoveries
+from . import authentications, formats, model_requests, models, protocols, recoveries
 from .tool_runtime import HookExecutionError
 
 
@@ -154,9 +154,13 @@ def _new_material(event, index, latest):
 
 
 def _uses_chat(context):
+    # The subscription's V2 result requires opaque state. Permission alone
+    # cannot give another provider that contract. Both deferral and request
+    # selection must agree before the owner can insert a summary prompt.
     config = context.config
-    return (config is not None and config.chat_provider.provider_id != "openai-subscription"
-            and config.chat_provider.kind in protocols.SUPPORTED_PROTOCOLS)
+    return (config is not None and config.chat_provider.kind in protocols.SUPPORTED_PROTOCOLS
+            and not (config.chat_provider.provider_id == models.OPENAI_SUBSCRIPTION_PROVIDER_ID
+                     and context.compaction_settings.allow_opaque_checkpoints))
 
 
 def _must_continue(event):
@@ -183,7 +187,9 @@ def operation(context, active):
         latest = _latest_user(active)
         if not any(_new_material(event, i, latest) for i, event in enumerate(active)):
             return None
-        if not context.config.model:
+        if context.config.chat_provider.provider_id == models.OPENAI_SUBSCRIPTION_PROVIDER_ID:
+            _require_subscription(context)
+        elif not context.config.model:
             raise CompactionError("Select a model before compacting context.")
         if latest is None:
             raise CompactionError("There is no user request to retain.")
@@ -192,24 +198,23 @@ def operation(context, active):
         return "client_summary"
     if len(retained_messages(active)) == len(active):
         return None
-    require_v2(context)
+    _require_subscription(context)
     return "remote_v2"
 
 
-def require_v2(context):
-    """Admit the native subscription contract, not a model-name capability guess.
+def _require_subscription(context):
+    """Both methods use the same authenticated subscription connection.
 
     The authenticated catalog owns the request profile (including Responses-Lite).
-    The tested contract uses the already-admitted Responses URL, never a sibling
-    compact URL. This admits an operation, not universal model/deployment support:
-    a provider/context-limit rejection is reported without trimming or fallback.
+    Use the already-admitted Responses URL, never a sibling compact URL. Choosing
+    a text summary cannot bypass authentication or authorize a different endpoint.
     """
     config = context.config
     if config is None:
         raise CompactionError("Select a model before compacting context.")
     provider = config.chat_provider
     if (provider.kind != formats.OPENAI_RESPONSES
-            or provider.provider_id != "openai-subscription"
+            or provider.provider_id != models.OPENAI_SUBSCRIPTION_PROVIDER_ID
             or provider.chat_url != authentications.OPENAI_CHATGPT_RESPONSES_URL
             or provider.openai_request_profile is None
             or config.auth_spec is None or config.auth_spec.scheme != "openai-subscription"
@@ -232,7 +237,9 @@ async def request_v2(context, active_events, tools, thinking, cancel_check, *, c
     items/instructions; only the whole native checkpoint is decoded and copied into
     its origin-bound response. No returned tool can execute through this path.
     """
-    require_v2(context)
+    _require_subscription(context)
+    if not context.compaction_settings.allow_opaque_checkpoints:
+        raise CompactionError("Opaque compaction checkpoints are disabled.")
     formats.validate_replacement(active_events)
     if cancel_check():
         raise recoveries.Cancelled()
@@ -321,14 +328,19 @@ def _prefixes(active, latest):
     cuts = []
     pending = 0
     continuing = False
-    for i, event in enumerate(active[:-1]):
+    for i, event in enumerate(active):
         kind = event["type"]
         if kind == "model_response":
+            # Older checkpoints can be replayed to their original connection.
+            # Every text attempt must submit them, though: a shorter cut would
+            # copy them into the unsummarized suffix of a new replacement.
+            if formats.has_opaque_checkpoint(event["items"]):
+                cuts.clear()
             pending += len(formats.response_tool_calls(event))
             continuing = _must_continue(event)
         elif kind == "tool_result":
             pending -= 1
-        if pending or continuing or not _new_material(event, i, latest):
+        if i + 1 == len(active) or pending or continuing or not _new_material(event, i, latest):
             continue
         if kind == "message" and event["role"] == "user" and active[i + 1]["type"] == "model_response":
             continue
@@ -378,6 +390,8 @@ def _summary_window(active, latest, summary):
     if latest >= summary.submitted:
         window.append(summary.to_message())
     window.extend(active[summary.submitted:])
+    if any(event["type"] == "model_response" and formats.has_opaque_checkpoint(event["items"]) for event in window):
+        raise CompactionError("The summary would leave an opaque compaction checkpoint in the active context.")
     return formats.validate_replacement(window)
 
 
@@ -428,7 +442,7 @@ async def request_summary(context, active, tools, thinking, cancel_check, *, cod
         if size(window) >= original_size:
             raise CompactionError("The summary would not reduce the active context.")
         return window
-    raise CompactionError(f"No smaller section fits without splitting a message or tool batch. {rejection}")
+    raise CompactionError(f"No smaller section can preserve the required history and complete tool batches. {rejection}")
 
 
 def replay_id(record, index, summary):

@@ -33,6 +33,15 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             value.terminal.show_bash_stdout = True
 
+    async def test_opaque_checkpoints_require_a_valid_explicit_user_opt_in(self):
+        self.assertFalse((await self.load(strict=True)).compaction.allow_opaque_checkpoints)
+        for value in [True, False, None]:
+            await self.update({"compaction.allow_opaque_checkpoints": value})
+            self.assertIs((await self.load(strict=True)).compaction.allow_opaque_checkpoints, value is True)
+        self.file.write_text("[compaction]\nallow_opaque_checkpoints = maybe\n", encoding="utf-8")
+        with self.assertRaisesRegex(settings.SettingsError, "compaction.allow_opaque_checkpoints"):
+            await self.load(strict=True)
+
     async def test_default_location_uses_shared_config_directory_resolution(self):
         config_home = self.directory / "config"
         file = config_home / "loki" / "settings.ini"

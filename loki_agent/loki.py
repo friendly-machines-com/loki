@@ -1861,6 +1861,13 @@ async def run_tool_loop_async(
                 turn = await chat_fn(
                     transcript_items,
                     codex_turn_state=codex_turn_state)
+            # A provider may return inline compaction during ordinary inference.
+            # Refuse the whole response before appending or dispatching calls;
+            # filtering it on save would leave different live and resumed turns.
+            # This is a local admission failure, never an invitation to retry.
+            if not session.compaction_settings.allow_opaque_checkpoints and formats.has_opaque_checkpoint(turn.items):
+                raise formats.TranscriptFormatError(
+                    "The provider returned an opaque compaction checkpoint. The response was not saved.")
         except recoveries.Cancelled:
             finish_live_text(False, "cancelled")
             on_event({
@@ -2491,7 +2498,8 @@ def _model_request_context():
         credential_authority=session.credential_authority,
         conversation_id=session.conversation_id,
         root_conversation_id=session.root_conversation_id,
-        response_headers=session.response_headers)
+        response_headers=session.response_headers,
+        compaction_settings=session.compaction_settings)
 
 
 async def async_provider_request(
@@ -2933,6 +2941,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
         if (current_session() is not session or session.conversation_id != identity
                 or session.chat_log_path != path or session.transcript_items is not archive or len(archive) != length
                 or session.runtime_config is not original_config or original_config != context.config
+                or session.compaction_settings != context.compaction_settings
                 or session.credential_authority is not authority or formats.active_events(archive) != active):
             raise compactions.CompactionError("The conversation or selected model changed; context was not compacted.")
 

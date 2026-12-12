@@ -54,9 +54,17 @@ class HookSettings:
 
 
 @dataclass(frozen=True)
+class CompactionSettings:
+    # Project chats should retain inspectable context when there is a choice.
+    # This permission concerns checkpoints, not model reasoning needed on resume.
+    allow_opaque_checkpoints: bool = False
+
+
+@dataclass(frozen=True)
 class Settings:
     terminal: TerminalSettings = field(default_factory=TerminalSettings)
     hooks: list[HookSettings] = field(default_factory=list)
+    compaction: CompactionSettings = field(default_factory=CompactionSettings)
 
 
 class SettingsError(ValueError):

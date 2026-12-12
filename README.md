@@ -689,9 +689,29 @@ optional user `settings.ini`:
 - A nonempty `XDG_CONFIG_HOME` overrides the base on both platforms:
   `$XDG_CONFIG_HOME/loki/settings.ini`.
 
-Startup does not create or rewrite the file. Hooks are loaded from this user
-configuration, **not from a repository's settings**. Restart Loki or your ACP
-agent after editing it.
+Startup does not create or rewrite the file. Hooks and compaction permissions
+come from this user configuration, **not from a repository or a saved chat**.
+Restart Loki or your ACP agent after editing it.
+
+### Opaque compaction checkpoints
+
+Loki saves conversations under `.loki/chats` in the workspace. People who
+receive the project should be able to inspect what compaction retained. By
+default, `/compact` uses a readable text summary on all supported connections.
+The distinction is what gets saved, not where the summary is generated.
+
+To allow checkpoints that only the provider can interpret, add this to your
+user `settings.ini` (default: `false`):
+
+```ini
+[compaction]
+allow_opaque_checkpoints = true
+```
+
+This applies to both the terminal and ACP. It does **not** disable or remove
+provider reasoning data needed to continue a conversation, including encrypted
+reasoning. See [context compaction](#context-compaction) for supported methods
+and the effect on existing chats.
 
 ### Tool-output display
 
@@ -980,8 +1000,8 @@ Compaction uses your saved conversation and selected model. It can cost tokens.
 Loki chooses the method **before** sending anything. It does not probe another
 endpoint, change models, or switch methods after a failed request.
 
-- **Text summary:** For ordinary chat connections, Loki sends the active context
-  to the same model with this final request:
+- **Text summary (default):** Loki sends the active context to the selected
+  model with this final request:
 
   ```text
   Context is almost full. Summarize and reply with <summary> and insert the summary and </summary>.  Make sure to keep important things.
@@ -992,11 +1012,21 @@ endpoint, change models, or switch methods after a failed request.
   request verbatim. It shows the generated request, how much history it sent,
   and the retained summary after saving. The generated request is not a user
   turn. It does not appear in prompt recall or subsequent model input.
-- **Native checkpoint:** The OpenAI ChatGPT subscription Responses connection
-  (including Responses-Lite) uses the service's encrypted checkpoint instead.
-  Loki retains all user messages and governing instructions. You cannot inspect
-  the checkpoint contents, and a different model or connection may be unable
-  to continue from it. The public Responses API uses the text method.
+- **Encrypted checkpoint (opt-in):** If you [allow opaque checkpoints](#opaque-compaction-checkpoints),
+  the OpenAI ChatGPT subscription Responses connection (including Responses-Lite)
+  uses the service's encrypted checkpoint. Loki retains all user messages and
+  governing instructions. You cannot inspect the checkpoint contents. Other
+  connections, including the public Responses API, still use text summaries.
+
+With the default setting, if a provider returns an opaque checkpoint during
+ordinary inference, Loki rejects the response without saving it or executing
+its tool calls. A readable preview alongside encrypted state is not sufficient.
+
+Turning the setting off does not rewrite existing chats. An active checkpoint
+still requires a compatible connection and model. You can run `/compact` on
+that connection to request a text summary. It must cover the old checkpoint,
+even if only part of the history fits. On success, the old checkpoint remains
+in the archive but is no longer part of the active context.
 
 ### When compaction runs
 

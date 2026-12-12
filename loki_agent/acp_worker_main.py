@@ -65,6 +65,7 @@ async def _serve_connected_runtime(runtime, write, *, allow_abstract_unix=False)
             pass
         try:
             configuration = await settings.load_settings(strict=True)
+            session.compaction_settings = configuration.compaction
             loki.configure_tool_hook_pipeline(configuration)
         except settings.SettingsError as error:
             print(
