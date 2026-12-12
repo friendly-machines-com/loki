@@ -149,6 +149,172 @@ class FrontCancellationTests(unittest.IsolatedAsyncioTestCase):
                 await front.shutdown()
 
 
+class InsertionReplyTests(unittest.IsolatedAsyncioTestCase):
+    def connect(self, version=2):
+        messages = []
+        front = acp.Front(None, messages.append, CredentialStore({}))
+        front.initialize({'protocolVersion': version, 'info': {'name': 'client', 'version': 'test'}})
+        source = fixtures._FrontInput(front)
+        self.addAsyncCleanup(source.close)
+        return front, source, messages
+
+    def attach(self, front, name):
+        session = Session()
+        self.addAsyncCleanup(session.close_state)
+        process = fixtures._LocalWorkerProcess(session, name, lambda message: None)
+        process.worker.protocol_version = front.protocol_version
+        owner = front._reserve_session(name)
+        owner.state = 'active'
+        owner.channel = acp.WorkerChannel(name, process, front.write)
+        owner.channel._reader_task.add_done_callback(lambda task: front._worker_finished(owner, task))
+        return process
+
+    def prompt(self, identifier, text='/pwd', **options):
+        return acps.request(identifier, 'session/prompt', {
+            'sessionId': 'one', 'prompt': [{'type': 'text', 'text': text}], **options})
+
+    async def test_saved_insertion_with_lost_reply_ends_connection_without_rejecting_either_retry(self):
+        from loki_agent import loki
+
+        front, source, messages = self.connect()
+        process = self.attach(front, 'one')
+        other = self.attach(front, 'two')
+        session = process.worker.session
+        self.enterContext(mock.patch.object(loki, '_DEFAULT_SESSION', session))
+        with tempfile.NamedTemporaryFile(dir=self.enterContext(tempfile.TemporaryDirectory())) as log:
+            session.chat_log_path = log.name
+        # Hold the decision inside the worker. Lose its whole outbound stream
+        # after publication, not just an echo or a later foreground update.
+        decisions = []
+        process.worker._write = decisions.append
+        await source.send_many(self.prompt(7, 'work', idempotencyKey='same'), self.prompt(8, 'work', idempotencyKey='same'))
+        await front._sessions['one'].forwarded.wait()
+        saved = savefiles.read_chat_log_snapshot(log.name)
+        message_id = next(packet['result']['messageId'] for packet in decisions if 'result' in packet)
+        saved_ids = [record['messageId'] for record in saved.state.get('acp_unconsumed', [])]
+        saved_ids.extend(formats._protocol_fields(event, 'loki')['acp_message_id']
+                         for event in saved.events if event.get('role') == 'user')
+        self.assertEqual(saved_ids, [message_id])
+        self.assertEqual(process.methods, ['session/prompt'])
+        await source.send(acps.notification('$/cancel_request', {'requestId': 8}))
+        pending = list(front._sessions['one'].tasks)
+        process.close()
+        await asyncio.gather(*pending)
+        self.assertEqual(messages, [])
+        # Input is still open. Leaving unanswered RPCs on a live connection
+        # would strand the editor. The existing front shutdown must join both.
+        with self.assertRaises(acp.PromptReplyLost):
+            await source.task
+        self.assertTrue(other.finished.is_set())
+        self.assertFalse(front._sessions)
+        self.assertFalse(front._v2_prompt_cancellations)
+        self.assertEqual(messages, [])
+
+    async def test_close_during_drain_cannot_reject_an_unanswered_live_only_prompt(self):
+        front, source, messages = self.connect()
+        process = self.attach(front, 'one')
+        drain = process.drain
+        entered = asyncio.Event()
+
+        async def hold():
+            await drain()
+            entered.set()
+            await asyncio.Future()
+
+        process.worker._write = lambda packet: None
+        process.drain = hold
+        await source.send(self.prompt(10))
+        await observe_fixture(entered.wait(), source.task)
+        pending = list(front._sessions['one'].tasks)
+        await source.send(acps.request(11, 'session/close', {'sessionId': 'one'}))
+        await asyncio.gather(*pending)
+        self.assertFalse([packet for packet in messages if packet.get('id') == 10])
+        with self.assertRaises(acp.PromptReplyLost):
+            await source.task
+        self.assertFalse(front._sessions)
+
+    async def test_worker_decision_survives_a_broken_drain_and_immediate_exit(self):
+        for text in ['/pwd', '']:
+            with self.subTest(text=text):
+                front, source, messages = self.connect()
+                process = self.attach(front, 'one')
+                drain = process.drain
+
+                async def fail_after_delivery():
+                    await drain()
+                    process.close()
+                    raise BrokenPipeError('lost pipe after delivery')
+
+                process.drain = fail_after_delivery
+                front.handle(self.prompt(3, text))
+                await asyncio.gather(*list(front._sessions['one'].tasks))
+                replies = [packet for packet in messages if packet.get('id') == 3]
+                self.assertEqual(len(replies), 1)
+                if text:
+                    self.assertIn('messageId', replies[0]['result'])
+                else:
+                    self.assertEqual(replies[0]['error']['code'], acps.INVALID_PARAMS)
+                await source.finish()
+
+    async def test_invalid_worker_reply_is_not_an_insertion_decision(self):
+        for fields in [{'result': {}}, {'error': None},
+                       {'result': {'messageId': 'one'}, 'error': {'code': -32800, 'message': 'cancelled'}}]:
+            with self.subTest(fields=fields):
+                front, source, messages = self.connect()
+                process = self.attach(front, 'one')
+
+                def corrupt(packet):
+                    if 'result' in packet:
+                        process.stdout.feed_data(acps.encode_message({'jsonrpc': '2.0', 'id': packet['id'], **fields}))
+
+                process.worker._write = corrupt
+                front.handle(self.prompt(7))
+                await asyncio.gather(*list(front._sessions['one'].tasks))
+                self.assertEqual(messages, [])
+                with self.assertRaises(acp.PromptReplyLost):
+                    await source.task
+                self.assertTrue(process.finished.is_set())
+
+    async def test_delivery_failure_halfway_through_joined_replies_cannot_reverse_success(self):
+        front, source, messages = self.connect()
+        self.attach(front, 'one')
+
+        def fail_second(packet):
+            if packet.get('id') == 8 and 'result' in packet:
+                raise BrokenPipeError('lost client')
+            messages.append(packet)
+
+        front._write = fail_second
+        for identifier in [7, 8]:
+            front.handle(self.prompt(identifier, idempotencyKey='same'))
+        await asyncio.gather(*list(front._sessions['one'].tasks))
+        replies = [packet for packet in messages if 'id' in packet]
+        self.assertEqual([packet['id'] for packet in replies], [7])
+        self.assertIn('messageId', replies[0]['result'])
+        with self.assertRaises(acp.PromptReplyLost):
+            await source.task
+
+    async def test_unforwarded_v2_and_lost_v1_requests_still_fail_locally(self):
+        for version in [1, 2]:
+            with self.subTest(version=version):
+                front, source, messages = self.connect(version)
+                process = self.attach(front, 'one')
+                other = self.attach(front, 'two')
+                process.worker._write = lambda packet: None
+                if version == 2:
+                    process.close()
+                    await process.wait()
+                front.handle(self.prompt(7))
+                if version == 1:
+                    await front._sessions['one'].forwarded.wait()
+                    process.close()
+                await asyncio.gather(*list(front._tasks), return_exceptions=True)
+                self.assertEqual([m.get('id') for m in messages if 'error' in m], [7])
+                self.assertEqual(process.methods, ['session/prompt'] if version == 1 else [])
+                self.assertFalse(other.finished.is_set())
+                await source.finish()
+
+
 class EventIdentityTests(unittest.TestCase):
     def test_stream_ids_follow_message_boundaries_and_completed_tools_are_explicit(self):
         state = {}

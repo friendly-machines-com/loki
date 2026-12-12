@@ -35,7 +35,7 @@ from .connections import (
     connection_display_fields,
 )
 from .credentials import CredentialInventory, CredentialStore
-from .lifetimes import finish_cleanup
+from .lifetimes import discard_reply, finish_cleanup
 # The Ask bounds are the tool's public contract and live with the tool
 # definition; the front validates against the same values instead of
 # restating them. Model-authored questions are rendered by the client,
@@ -73,6 +73,20 @@ RESTORE_METHODS = (
 )
 
 
+class PromptReplyLost(acps.TransportError):
+    """The v2 front cannot report either insertion or rejection.
+
+    An RPC error promises no insertion. Only the worker decides that, and
+    it may have saved the message or run a live-only command before dying.
+    Neither a retry key nor an untrusted, possibly incomplete chat log is
+    a receipt. End the connection with the request unanswered instead.
+    """
+
+    def __init__(self):
+        super().__init__('Could not confirm whether your message was accepted. '
+                         'Check the conversation before sending it again.')
+
+
 class WorkerChannel:
     """One request multiplexer around one worker subprocess."""
 
@@ -106,7 +120,6 @@ class WorkerChannel:
         request_id = (
             f"front-{self.session_id}-{self._next_request_id}")
         future = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = future
         insertion = {"sent": False, "cancelled": False}
         if cancellation_id is not None:
             self._cancellable_prompts[cancellation_id] = insertion
@@ -114,28 +127,63 @@ class WorkerChannel:
             message = acps.request(request_id, method, params)
             encoded = acps.encode_message(message)
             async with self._write_lock:
-                if self._closed or self.process.stdin is None:
+                if self._closed or self.process.returncode is not None or self.process.stdin is None:
                     raise acps.TransportError(
                         f"worker for {self.session_id} is closed")
                 if insertion["cancelled"]:
                     raise acps.TransportError("Request cancelled before insertion", code=-32800)
+                self._pending[request_id] = future
                 self.process.stdin.write(encoded)
                 insertion["sent"] = True
-                await self.process.stdin.drain()
+                try:
+                    await self.process.stdin.drain()
+                except asyncio.CancelledError:
+                    if cancellation_id is None:
+                        raise
+                    # Session close sends EOF before joining sent insertions.
+                    # Even cancellation here must wait for the worker's reply.
+                except Exception:
+                    if cancellation_id is None:
+                        raise
+                    # Losing the write pipe does not discard a decision still
+                    # buffered in stdout. End input and let the sole reader
+                    # deliver that decision or report loss of the channel.
+                    self._closed = True
+                    with contextlib.suppress(OSError):
+                        self.process.stdin.close()
             if forwarded is not None:
                 forwarded.set()
-            return await future if cancellation_id is None else await asyncio.shield(future)
-        except asyncio.CancelledError:
-            if cancellation_id is None or not insertion["sent"]:
-                raise
-            # Close sends EOF before joining operations. Even cancellation in
-            # drain() must await the worker's insertion decision, not manufacture
-            # an error for a message already inserted on the other side.
-            return await finish_cleanup(future, preserve_failure=True)
+            reply = await future if cancellation_id is None else await self._insertion_reply(future)
+            if 'error' in reply:
+                error = reply.get('error') or {}
+                raise acps.TransportError(str(error.get('message') or 'worker error'),
+                                          code=error.get('code', acps.INTERNAL_ERROR))
+            return reply.get('result')
         finally:
             self._pending.pop(request_id, None)
+            discard_reply(future)
             if cancellation_id is not None:
                 self._cancellable_prompts.pop(cancellation_id, None)
+
+    @staticmethod
+    async def _insertion_reply(future):
+        # The reader returns both kinds of explicit RPC reply as data. Its
+        # exceptions describe transport loss, never a worker rejection.
+        try:
+            reply = await finish_cleanup(future, preserve_failure=True)
+        except acps.TransportError as error:
+            raise PromptReplyLost() from error
+        if reply.get('jsonrpc') != '2.0' or ('result' in reply) == ('error' in reply):
+            raise PromptReplyLost()
+        if 'error' in reply:
+            error = reply['error']
+            if not isinstance(error, dict) or type(error.get('code')) is not int or not isinstance(error.get('message'), str):
+                raise PromptReplyLost()
+        else:
+            result = reply['result']
+            if not isinstance(result, dict) or not isinstance(result.get('messageId'), str) or not result['messageId']:
+                raise PromptReplyLost()
+        return reply
 
     def cancel_prompt(self, cancellation_id):
         # The worker inserts synchronously on receipt. Withdrawals while waiting
@@ -219,14 +267,7 @@ class WorkerChannel:
                         # A late reply can legitimately arrive after its
                         # caller was cancelled; discard it.
                         continue
-                    if "error" in message:
-                        error = message.get("error") or {}
-                        future.set_exception(acps.TransportError(
-                            str(error.get("message") or "worker error"),
-                            code=error.get("code", acps.INTERNAL_ERROR),
-                        ))
-                    else:
-                        future.set_result(message.get("result"))
+                    future.set_result(message)
         except asyncio.CancelledError:
             failure = acps.TransportError(
                 f"worker channel for {self.session_id} closed")
@@ -321,7 +362,7 @@ class Front:
             self, read, write, credentials: CredentialStore,
             credential_storage=None, *, allow_abstract_unix: bool = False):
         self.read = read
-        self.write = write
+        self._write = write
         self.credential_supervisor = (
             credential_supervisors.CredentialSupervisor(
                 credentials, credential_storage))
@@ -332,6 +373,7 @@ class Front:
         self._allow_abstract_unix = allow_abstract_unix
         self._sessions: dict[str, SessionOperations] = {}
         self._connected = True
+        self._lost_reply: asyncio.Future | None = None
         self._tasks: set[asyncio.Task] = set()
         self._client_requests: dict[str, asyncio.Future] = {}
         self._next_client_request_id = 0
@@ -356,32 +398,41 @@ class Front:
     def credentials(self) -> CredentialInventory:
         return self.credential_supervisor.inventory
 
+    def write(self, message):
+        # Worker notifications also come through here while shutdown joins
+        # the remaining sessions. Nothing may restart a failed connection.
+        if self._connected:
+            self._write(message)
+
     async def run(self):
-        startup_tasks = []
+        # A session operation cannot join shutdown (which joins it), and a
+        # client awaiting its reply may keep stdin open forever. Wake this
+        # connection owner just as EOF would, without cancelling its caller.
+        self._lost_reply = asyncio.get_running_loop().create_future()
+        tasks = []
         try:
-            if not self.credential_supervisor.startup_pending:
-                await self._dispatch_input()
-                return
-            # Keep the reader live while startup waits on an external refresh.
-            # Operations cannot delegate early, and peer EOF must release the
-            # wait without cancelling the other supervisor's token exchange.
-            startup = asyncio.create_task(self.credential_supervisor.prepare_startup())
-            startup_tasks.append(startup)
+            if self.credential_supervisor.startup_pending:
+                # Keep the reader live while startup waits on an external
+                # refresh. EOF must not cancel the other supervisor's exchange.
+                tasks.append(asyncio.create_task(self.credential_supervisor.prepare_startup()))
             reader = asyncio.create_task(self._dispatch_input())
-            startup_tasks.append(reader)
-            await asyncio.wait(startup_tasks, return_when=asyncio.FIRST_COMPLETED)
-            if startup.done():
-                startup.result()
-            await reader
+            tasks.append(reader)
+            waiting = [*tasks, self._lost_reply]
+            while reader in waiting:
+                done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                if self._lost_reply in done:
+                    raise self._lost_reply.result()
+                for task in done:
+                    task.result()
         finally:
-            for task in startup_tasks:
+            self._lost_reply = None
+            for task in tasks:
                 task.cancel()
             try:
                 await self.shutdown()
             finally:
-                if startup_tasks:
-                    await finish_cleanup(asyncio.gather(*startup_tasks, return_exceptions=True),
-                                         preserve_failure=sys.exc_info()[0] is not None)
+                await finish_cleanup(asyncio.gather(*tasks, return_exceptions=True),
+                                     preserve_failure=sys.exc_info()[0] is not None)
 
     async def _dispatch_input(self):
         async for message in self.read():
@@ -393,6 +444,9 @@ class Front:
                     self._error(message, acps.TransportError("initialize is required first", code=acps.INVALID_REQUEST))
                 continue
             self.handle(message)
+        # The reader is now a separate task even without a startup refresh.
+        # Invalidate admission at EOF, not when run() next gets a timeslice.
+        self._connected = False
 
     async def shutdown(self):
         self._connected = False
@@ -450,6 +504,13 @@ class Front:
     def _error(self, message, error):
         if not self._connected:
             return
+        if isinstance(error, PromptReplyLost):
+            # This also leaves every joined retry unanswered. A session close
+            # alone still owes those responses on the same ACP connection.
+            self._connected = False
+            if self._lost_reply is not None:
+                self._lost_reply.set_result(error)
+            return
         if message.get("id") is None:
             print(f"ACP notification {message.get('method')!r} failed: "
                   f"{error!r}", file=sys.stderr)
@@ -474,7 +535,7 @@ class Front:
         return owner
 
     def _check_owner(self, owner):
-        if (self._sessions.get(owner.session_id) is not owner
+        if (not self._connected or self._sessions.get(owner.session_id) is not owner
                 or owner.state == "closing"):
             raise acps.TransportError("session operation was closed")
         channel = owner.channel
@@ -764,16 +825,21 @@ class Front:
             for packet in outgoing:
                 for _encoded in acps.encoded_messages(packet):
                     del _encoded
-        except acps.TransportError as error:
+            for packet in outgoing:
+                self.write(packet)
+        except Exception as error:
+            if self.protocol_version == 2 and method == 'session/prompt':
+                # Insertion succeeded. A local delivery failure, even halfway
+                # through joined replies, cannot turn success into rejection.
+                raise PromptReplyLost() from error
+            if not isinstance(error, acps.TransportError):
+                raise
             if owner is not None and (method == 'session/new' or method in RESTORE_METHODS):
                 owner.state = 'closing'
                 # This open operation is itself owned by owner.tasks; do not
                 # join it through _begin_close while retiring failed publication.
                 await finish_cleanup(self._finish_close(owner, []), preserve_failure=True)
             self._error(message, error)
-            return
-        for packet in outgoing:
-            self.write(packet)
 
     async def dispatch(
             self, method: str, params: dict, request_id=None,

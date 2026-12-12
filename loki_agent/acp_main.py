@@ -25,7 +25,7 @@ from .process_protections import (
 
 async def amain(credentials: CredentialStore, *, allow_abstract_unix: bool = False) -> int:
     from . import acps
-    from .acp import Front
+    from .acp import Front, PromptReplyLost
     from .credential_storages import JsonCredentialStorage
 
     saved_stdout = os.dup(1)
@@ -54,6 +54,9 @@ async def amain(credentials: CredentialStore, *, allow_abstract_unix: bool = Fal
         front = Front(read, write, credentials, storage, allow_abstract_unix=allow_abstract_unix)
         await front.run()
         return 0
+    except PromptReplyLost as error:
+        print(error, file=sys.stderr)
+        return 1
     except acps.MessageTooLarge as error:
         write(acps.error_response(None, {'code': acps.INVALID_REQUEST, 'message': str(error)}))
         return 2

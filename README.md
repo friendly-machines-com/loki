@@ -1624,6 +1624,14 @@ Use a new key to submit the same text intentionally. Keys for retained user
 messages survive restart; keys for live-only commands such as `/compact` are
 recognized only while the session stays active on that connection.
 
+A v2 prompt error means Loki did not insert the message. If the front sent
+it to a worker but lost the worker's reply, it cannot make that promise.
+It ends the ACP connection without answering that request or its joined
+retries. This closes **all sessions on that connection**. Reconnect and
+resume the conversation to check its history. A missing reply does not mean
+the prompt failed. Do not retry automatically if repeating work could cause
+harm, especially for commands or prompts sent without a key.
+
 Loki stores unconsumed submissions in `session_state.acp_unconsumed`, not in
 the model transcript. Each entry holds the original blocks, message ID and
 position among retained user messages. One atomic save moves the submission
