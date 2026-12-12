@@ -522,6 +522,11 @@ results with it. You normally configure **the `loki-acp` launcher**, not
 `loki.py`. Model selection, tools, saved chats and compaction are the same agent
 features, presented through the editor's interface.
 
+Loki saves your message and any staged images before it asks the model for a
+reply. If that save fails, Loki reports the error and does not send the message
+to the model. A local `!` command may already have run at that point. An ACP v2
+acknowledgement can arrive before the save, while the message is still queued.
+
 Run the editor and Loki in the same intended, isolated environment as the
 terminal walkthrough. A later `export` in another shell does not update an
 already-running editor. Supply API-key environment variables before starting

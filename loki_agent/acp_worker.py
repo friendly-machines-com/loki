@@ -1272,8 +1272,24 @@ class Worker:
             if acp_message["content"] != user_content:
                 metadata["acp_content"] = acp_message["content"]
             user_event["protocol_data"] = {"loki": metadata}
-        self.session.transcript_items.append(user_event)
-        loki.mark_chat_log_dirty()
+        # The worker may die during inference without reaching the final
+        # save. Publish the complete input here, after local commands and
+        # before model work. As with compaction, only install the candidate
+        # at replacement: a failed save must not feed a later prompt. V2
+        # already acknowledged insertion; this is consumption, not queueing.
+        archive = self.session.transcript_items
+        if self.session.chat_log_path is None:
+            # In-memory callers have no log. ACP session open selects one.
+            archive.append(user_event)
+        else:
+            try:
+                saved = loki.save_chat_log(
+                    events=archive + [user_event], on_published=lambda: archive.append(user_event))
+            except (OSError, ValueError) as error:
+                raise TurnFailure(f"Could not save your message: {error}") from error
+            if not saved:
+                raise TurnFailure("Could not save your message.")
+
         events = []
         mapper_state: dict = {}
 

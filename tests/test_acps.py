@@ -4220,6 +4220,85 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 waiter.cancel()
                 await asyncio.gather(waiter, process.close_task, return_exceptions=True)
 
+    async def test_prompt_saved_before_inference_on_new_and_resumed_chats(self):
+        from loki_agent import attachments, formats, loki, savefiles
+
+        image = attachments.image_attachment_from_bytes('sample.png', b'\x89PNG\r\n\x1a\nexample')
+        for version in [1, 2]:
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
+                previous = None
+                for text in ['first', 'second']:
+                    snapshots = []
+
+                    async def completion(items, **kwargs):
+                        # Read from disk while the worker is alive, before any
+                        # response, turn-end save or orderly close can help.
+                        snapshots.append(savefiles.read_chat_log_snapshot(path).events)
+                        return formats.DecodedTurn([formats.message_item('assistant', 'Answer')],
+                                                   {'protocol': protocols.OPENAI_CHAT})
+
+                    async with self._channel(root, [], completion) as channel:
+                        worker = channel.process.worker
+                        worker.protocol_version = version
+                        path = worker.session.chat_log_path
+                        if previous is None:
+                            previous = list(worker.session.transcript_items)
+                        else:
+                            loki.load_chat_log(path)
+                        worker._pending_images.append(image)
+                        params = self._params(text)
+                        reply = await channel.request('session/prompt', params)
+                        await worker._prompt_task
+                        user = formats.message_item('user', [formats.text_block(text), image.content_block()])
+                        if version == 2:
+                            user['protocol_data'] = {'loki': {'acp_message_id': reply['messageId'],
+                                                              'acp_content': params['prompt']}}
+                        self.assertEqual(snapshots, [previous + [user]])
+                        saved = savefiles.read_chat_log_snapshot(path).events
+                        self.assertEqual(saved[:-1], snapshots[0])
+                        self.assertEqual(saved[-1]['type'], 'model_response')
+                        previous = saved
+
+    async def test_prompt_save_error_does_not_send_or_leak_rejected_input(self):
+        from loki_agent import files, formats, savefiles
+
+        completion = mock.AsyncMock(return_value=formats.DecodedTurn(
+            [formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT}))
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, [], completion) as channel:
+                with mock.patch.object(files, 'atomic_write_text', side_effect=OSError('disk full')):
+                    with self.assertRaisesRegex(acps.TransportError, 'disk full'):
+                        await channel.request('session/prompt', self._params('rejected'))
+                completion.assert_not_awaited()
+                await channel.request('session/prompt', self._params('accepted'))
+                saved = savefiles.read_chat_log_snapshot(channel.process.worker.session.chat_log_path)
+                self.assertEqual(formats.user_prompt_history(saved.events), ['accepted'])
+
+    async def test_prompt_save_conflict_after_v2_insertion_reports_failure_without_inference(self):
+        from loki_agent import files, formats, savefiles
+
+        messages = []
+        completion = mock.AsyncMock(side_effect=AssertionError('unexpected inference'))
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, messages, completion) as channel:
+                worker = channel.process.worker
+                worker.protocol_version = 2
+                path = worker.session.chat_log_path
+                other = [formats.message_item('user', 'other writer')]
+                files.atomic_write_text(path, savefiles.serialize_chat_log(other, [], {}))
+                params = {**self._params('blocked'), 'idempotencyKey': 'same-submission'}
+                reply = await channel.request('session/prompt', params)
+                self.assertIn('messageId', reply)
+                await worker._prompt_task
+                self.assertEqual(await channel.request('session/prompt', params), reply)
+                completion.assert_not_awaited()
+                self.assertEqual(savefiles.read_chat_log_snapshot(path).events, other)
+                self.assertEqual(formats.user_prompt_history(worker.session.transcript_items), [])
+            updates = [m['params']['update'] for m in messages if m.get('method') == 'session/update']
+            idle = [u for u in updates if u.get('state') == 'idle']
+            self.assertEqual([u['stopReason'] for u in idle], ['error'])
+            self.assertIn('changed on disk', idle[0]['error']['message'])
+
     async def test_todo_plan_is_visible_before_turn_end_and_survives_cancellation(self):
         from loki_agent import formats, protocols
         proposed = [{"content": "  Inspect the code  ", "status": "in_progress", "priority": "high"}]
