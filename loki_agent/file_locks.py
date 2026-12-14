@@ -1,21 +1,17 @@
-"""Advisory locks for a whole read-modify-write operation on one file.
+"""Coordinate writers through a stable file beside the entry they replace.
 
-``fcntl.flock`` has no Windows equivalent and the two primitives report
-contention differently, so callers go through here instead of repeating a
-platform branch.  The protocol is an exclusive lock on the one-byte range at
-offset zero of an already-open lock file; the caller opens the file, keeps it
-open for the operation, and closing it releases the lock.
-
-The token is the platform's: a POSIX descriptor for ``flock``, or a Windows
-``HANDLE`` for ``LockFileEx``.  A handle is not a CRT descriptor, so
-``msvcrt.locking`` cannot serve it; the Windows branch locks the handle.
+POSIX flock covers the whole lock file. Windows LockFileEx excludes ordinary
+I/O on byte zero through other handles. Neither protects the data file from
+nonparticipants. Never unlink the lock: a waiter can still have it open.
 """
 
 from __future__ import annotations
 
+import asyncio
 import sys
+from contextlib import asynccontextmanager, contextmanager
 
-from . import windows_api
+from . import private_files, windows_api
 
 if sys.platform != "win32":
     import fcntl
@@ -48,3 +44,56 @@ def unlock(token) -> None:
             raise OSError(str(error)) from error
     else:
         fcntl.flock(token, fcntl.LOCK_UN)
+
+
+def _open_at(directory, name):
+    token = private_files.open_lock_file_at(directory, name, 0o600)
+    try:
+        facts = private_files.information(token)
+        if not facts.regular or facts.reparse_point:
+            raise OSError('lock is not a regular file')
+    except BaseException:
+        private_files.close(token)
+        raise
+    return token
+
+
+@contextmanager
+def try_exclusive_at(directory, name, *, opener=_open_at):
+    """One synchronous attempt. Only native contention yields False.
+
+    Credential storage supplies its stricter private opener. Both openers
+    transfer ownership here. Explicitly unlock before close: Windows can
+    defer the release of outstanding locks after CloseHandle.
+    """
+    token = opener(directory, name)
+    try:
+        try:
+            try_lock_exclusive(token)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            unlock(token)
+    finally:
+        private_files.close(token)
+
+
+@asynccontextmanager
+async def exclusive_at(directory, name, *, opener=_open_at, wait_while=None):
+    """Wait without a deadline or an open handle across cancellation points.
+
+    Credential waiters may stop when a grant changes. Slot allocation must
+    never wait under the document lock needed by the current slot owner.
+    """
+    while True:
+        with try_exclusive_at(directory, name, opener=opener) as acquired:
+            if acquired:
+                yield True
+                return
+        if wait_while is not None and not wait_while():
+            yield False
+            return
+        await asyncio.sleep(0.01)

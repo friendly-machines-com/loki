@@ -1901,10 +1901,8 @@ def flush_file(handle) -> None:
 
 
 # -- range locks ---------------------------------------------------------
-# ``LockFileEx`` is the Windows equivalent of ``flock``: an advisory lock on a
-# byte range of an open handle.  It locks from the OVERLAPPED offset, so the
-# one-byte range at zero has to be stated explicitly.  Contention is reported
-# as ERROR_LOCK_VIOLATION, not as a blocking wait.
+# LockFileEx excludes competing access to the range at the OVERLAPPED
+# offset. Only LOCKFILE_FAIL_IMMEDIATELY requests a nonblocking attempt.
 
 # LOCKFILE_* (winnt.h): how LockFileEx is to behave while another holds a range.
 class LockFlags(enum.IntFlag):

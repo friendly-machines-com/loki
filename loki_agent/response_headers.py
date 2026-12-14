@@ -8,7 +8,6 @@ observation time, not shutdown order, decides which value survives.
 from __future__ import annotations
 
 import argparse
-import asyncio
 import contextlib
 import json
 import math
@@ -270,52 +269,28 @@ class Store:
         """
         if not self.dirty:
             return True
-        name = self._name
-        # The directory was acquired at construction. All reads, locks and
-        # publication use that object, even after its ancestors are renamed.
-        directory_fd = self._directory()
-        try:
-            lock_fd = private_files.open_lock_file_at(
-                directory_fd, name + ".lock", 0o600)
-        except OSError as error:
-            raise OSError(
-                f"could not open response status lock: {error}") from error
-        try:
-            facts = private_files.information(lock_fd)
-            if not facts.regular or facts.reparse_point:
-                raise OSError("response status lock is not a regular file")
-            try:
-                file_locks.try_lock_exclusive(lock_fd)
-            except BlockingIOError:
-                return False
-            # No yield anywhere in this operation: observations cannot race
-            # the merge/publication or this runtime's dirty reset. The file
-            # lock separately serializes writers in independent runtimes.
-            entries = _read(self._directory(), self._name)
-            _merge(entries, self.observations.values())
-            content = json.dumps(_document(entries), indent=2, ensure_ascii=True)
-            if len(content) > MAX_SNAPSHOT_BYTES:
-                raise ValueError("response status snapshot is too large")
-            private_files.publish_synced_bytes_at(directory_fd, name, (content + "\n").encode("utf-8"))
-            self.dirty = False
-            return True
-        finally:
-            private_files.close(lock_fd)
+        with file_locks.try_exclusive_at(self._directory(), self._name + ".lock") as acquired:
+            if acquired:
+                self._save_locked()
+            return acquired
 
     async def save(self):
-        # ACP and orderly shutdown may yield only between complete attempts,
-        # never while holding a publication lock or resetting dirty state.
-        # Waiting for a competing holder deliberately has no duration: its
-        # completion has no guaranteed wall time, and an arbitrary grace
-        # budget would give up on a lock that is about to free. The
-        # synchronous terminal path uses try_save() instead, where
-        # nonblocking "currently held" reporting is the only option.
-        if self.try_save():
-            return
-        while True:
-            await asyncio.sleep(0.01)
-            if self.try_save():
-                return
+        if self.dirty:
+            async with file_locks.exclusive_at(self._directory(), self._name + ".lock"):
+                if self.dirty:  # A synchronous save may have finished during the wait.
+                    self._save_locked()
+
+    def _save_locked(self):
+        # Do not yield between merging the current observations and clearing dirty.
+        directory_fd = self._directory()
+        name = self._name
+        entries = _read(directory_fd, name)
+        _merge(entries, self.observations.values())
+        content = json.dumps(_document(entries), indent=2, ensure_ascii=True)
+        if len(content) > MAX_SNAPSHOT_BYTES:
+            raise ValueError("response status snapshot is too large")
+        private_files.publish_synced_bytes_at(directory_fd, name, (content + "\n").encode("utf-8"))
+        self.dirty = False
 
     async def save_on_exit(self):
         try:

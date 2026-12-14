@@ -1,58 +1,36 @@
-"""Portable tests for the advisory lock protocol.
+"""Exercise native lock lifetimes and Windows error translation."""
 
-The POSIX branch runs here; the Windows branch is exercised with the native
-calls mocked, because the values that matter are the ones Windows reports
-(``ERROR_LOCK_VIOLATION``) and the translation into the ``BlockingIOError`` the
-callers' retry loops expect.
-"""
-
-import os
 import tempfile
 import unittest
 from unittest import mock
 
-from loki_agent import file_locks
-from loki_agent import windows_api
+from loki_agent import file_locks, private_files, windows_api
 
 
 class ExclusiveLockTests(unittest.TestCase):
-    def test_posix_contention_is_blocking_io_error(self):
-        if os.name != "posix":
-            # Two independent Win32 handles on one file; LockFileEx reports the
-            # second acquisition as contention.  (NamedTemporaryFile cannot be
-            # reopened here -- it holds the file with delete sharing.)
-            directory = tempfile.TemporaryDirectory()
-            self.addCleanup(directory.cleanup)
-            path = os.path.join(directory.name, "lock")
-            open(path, "wb").close()
-            rights = (windows_api.AccessMask.GENERIC_READ
-                      | windows_api.AccessMask.GENERIC_WRITE)
-            first = windows_api.open_with_access(path, rights, flags=0)
-            second = windows_api.open_with_access(path, rights, flags=0)
-            self.addCleanup(windows_api.close_handle, first)
-            self.addCleanup(windows_api.close_handle, second)
+    def test_release_after_failure_and_immediate_reacquisition(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        directory = private_files.open_directory(root)
+        self.addCleanup(private_files.close, directory)
+        with self.assertRaisesRegex(RuntimeError, 'aborted'):
+            with file_locks.try_exclusive_at(directory, 'lock') as first:
+                self.assertTrue(first)
+                with file_locks.try_exclusive_at(directory, 'lock') as second:
+                    self.assertFalse(second)
+                raise RuntimeError('aborted')
+        with file_locks.try_exclusive_at(directory, 'lock') as third:
+            self.assertTrue(third)
 
-            file_locks.try_lock_exclusive(first)
-            try:
-                with self.assertRaises(BlockingIOError):
-                    file_locks.try_lock_exclusive(second)
-            finally:
-                file_locks.unlock(first)
-            return
-        with tempfile.NamedTemporaryFile() as handle:
-            # Two separate opens, so the two locks are independent; a dup would
-            # share one open-file description and never contend.
-            first = os.open(handle.name, os.O_RDWR)
-            second = os.open(handle.name, os.O_RDWR)
-            self.addCleanup(os.close, first)
-            self.addCleanup(os.close, second)
-
-            file_locks.try_lock_exclusive(first)
-            try:
-                with self.assertRaises(BlockingIOError):
-                    file_locks.try_lock_exclusive(second)
-            finally:
-                file_locks.unlock(first)
+    def test_close_when_explicit_unlock_fails(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        directory = private_files.open_directory(root)
+        self.addCleanup(private_files.close, directory)
+        with mock.patch.object(file_locks, 'unlock', side_effect=OSError('unlock failed')), \
+                mock.patch.object(private_files, 'close', wraps=private_files.close) as close:
+            with self.assertRaisesRegex(OSError, 'unlock failed'):
+                with file_locks.try_exclusive_at(directory, 'lock') as acquired:
+                    self.assertTrue(acquired)
+            close.assert_called_once()
 
     def test_windows_contention_is_reported_as_blocking_io_error(self):
         with mock.patch.object(file_locks.sys, "platform", "win32"), \

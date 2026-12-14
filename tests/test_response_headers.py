@@ -461,8 +461,8 @@ class ResponseHeadersTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(response_headers.time, "time_ns", return_value=2):
                 self.observe(headers={"x-remaining": "5"})
 
-        with mock.patch.object(file_locks, "try_lock_exclusive",
-                               side_effect=[BlockingIOError, None]) as lock, \
+        with mock.patch.object(file_locks, "try_lock_exclusive", wraps=file_locks.try_lock_exclusive,
+                               side_effect=[BlockingIOError, mock.DEFAULT]) as lock, \
                 mock.patch.object(asyncio, "sleep", side_effect=observe_while_waiting) as sleep:
             await self.store.save()
             self.assertEqual(lock.call_count, 2)

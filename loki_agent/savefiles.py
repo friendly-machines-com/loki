@@ -515,15 +515,9 @@ def guard_chat_log_revision(expected, directory, name):
     This coordinates participating writers, not external programs that ignore
     the lock. No lock is held across prompts, hooks or model requests.
     """
-    lock = private_files.open_lock_file_at(directory, '.loki-chat-save.lock', 0o600)
-    try:
-        facts = private_files.information(lock)
-        if not facts.regular or facts.reparse_point:
-            raise OSError('conversation save lock is not a regular file')
-        try:
-            file_locks.try_lock_exclusive(lock)
-        except BlockingIOError as error:
-            raise ChatLogConflict('another session is saving a conversation in this directory') from error
+    with file_locks.try_exclusive_at(directory, '.loki-chat-save.lock') as acquired:
+        if not acquired:
+            raise ChatLogConflict('another session is saving a conversation in this directory')
         try:
             target = private_files.open_read_at(directory, name)
         except FileNotFoundError:
@@ -544,8 +538,6 @@ def guard_chat_log_revision(expected, directory, name):
         if current != expected:
             raise ChatLogConflict('the saved conversation changed on disk; copy unsaved work before reopening it')
         yield
-    finally:
-        private_files.close(lock)
 
 
 def chat_log_blob(events: list, todos: list,

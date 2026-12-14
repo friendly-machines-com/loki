@@ -30,7 +30,6 @@ from .lifetimes import wait_with_cancel
 
 FORMAT_VERSION = 1
 MAX_CREDENTIAL_FILE_BYTES = 1024 * 1024
-LOCK_RETRY_DELAY_S = 0.05
 OPENAI_RECORD_TYPE = "openai-chatgpt-oauth"
 OPENAI_CREDENTIAL_KEY = (
     authentications.CredentialRef.openai_subscription().encode())
@@ -635,31 +634,16 @@ class JsonCredentialStorage:
     async def _locked_file(self, filename, *, wait_while=None):
         self.ensure_directory()
         directory_fd = self._directory_fd
-        lock_fd = self._open_lock_at(directory_fd, filename)
+        entered = False
         try:
-            acquired = False
-            try:
-                while True:
-                    try:
-                        file_locks.try_lock_exclusive(lock_fd)
-                        acquired = True
-                        break
-                    except BlockingIOError:
-                        # Read-only waiters may stop when their durable
-                        # marker changes. Slot allocation also uses this seam
-                        # to try a lock without waiting under the document lock.
-                        if wait_while is not None and not wait_while():
-                            break
-                        await asyncio.sleep(LOCK_RETRY_DELAY_S)
-                    except OSError as error:
-                        raise CredentialStorageError(f"could not lock credential file: {error}") from error
+            async with file_locks.exclusive_at(
+                    directory_fd, filename, opener=self._open_lock_at, wait_while=wait_while) as acquired:
+                entered = True
                 yield directory_fd if acquired else None
-            finally:
-                if acquired:
-                    with contextlib.suppress(OSError):
-                        file_locks.unlock(lock_fd)
-        finally:
-            private_files.close(lock_fd)
+        except OSError as error:
+            if entered:
+                raise  # The operation or cleanup failed, not acquisition.
+            raise CredentialStorageError(f"could not lock credential file: {error}") from error
 
     @staticmethod
     def _next_revision(document):

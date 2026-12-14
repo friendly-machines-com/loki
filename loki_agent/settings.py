@@ -14,7 +14,6 @@ asyncio, and the public I/O API can later await centrally managed storage.
 
 from __future__ import annotations
 
-import asyncio
 import configparser
 import io
 import logging
@@ -388,48 +387,29 @@ async def update_user_settings(changes, *, file=None) -> Settings:
         directory_fd = private_files.open_directory(directory, follow_symlinks=True)
     except OSError as error:
         raise SettingsError(f"Could not save settings {selected}: {error}") from error
-    lock_fd = None
     try:
-        lock_fd = private_files.open_lock_file_at(directory_fd, name + ".lock", 0o600)
-        facts = private_files.information(lock_fd)
-        if not facts.regular or facts.reparse_point:
-            raise SettingsError("Settings lock is not a regular file")
-        # Waiting for the holder deliberately has no duration: another
-        # writer's completion has no guaranteed wall time, and an arbitrary
-        # grace budget would report "busy" for a lock that is about to free.
-        # Cancellation stops the wait.
-        while True:
-            try:
-                file_locks.try_lock_exclusive(lock_fd)
-                break
-            except BlockingIOError:
-                await asyncio.sleep(0.01)
-        parser = read_ini(target, directory_fd=directory_fd, name=name)
-        _overrides(parser, target)
-        for qualified, value in changes.items():
-            definition = definitions[qualified]
-            section, key = definition["section"], definition["key"]
-            if value is None:
-                if parser.has_section(section):
-                    parser.remove_option(section, key)
-            else:
-                if not parser.has_section(section):
-                    parser.add_section(section)
-                parser.set(section, key, str(value).lower())
-        result = from_parser(parser, file=selected)
-        output = io.StringIO()
-        parser.write(output)
-        data = output.getvalue().encode("utf-8")
-        if len(data) > _MAX_BYTES:
-            raise SettingsError("Settings file is too large")
-        private_files.publish_synced_bytes_at(directory_fd, name, data)
+        async with file_locks.exclusive_at(directory_fd, name + ".lock"):
+            parser = read_ini(target, directory_fd=directory_fd, name=name)
+            _overrides(parser, target)
+            for qualified, value in changes.items():
+                definition = definitions[qualified]
+                section, key = definition["section"], definition["key"]
+                if value is None:
+                    if parser.has_section(section):
+                        parser.remove_option(section, key)
+                else:
+                    if not parser.has_section(section):
+                        parser.add_section(section)
+                    parser.set(section, key, str(value).lower())
+            result = from_parser(parser, file=selected)
+            output = io.StringIO()
+            parser.write(output)
+            data = output.getvalue().encode("utf-8")
+            if len(data) > _MAX_BYTES:
+                raise SettingsError("Settings file is too large")
+            private_files.publish_synced_bytes_at(directory_fd, name, data)
     except OSError as error:
         raise SettingsError(f"Could not save settings {selected}: {error}") from error
     finally:
-        # A lock-close failure must not prevent release of the retained directory.
-        try:
-            if lock_fd is not None:
-                private_files.close(lock_fd)
-        finally:
-            private_files.close(directory_fd)
+        private_files.close(directory_fd)
     return result
