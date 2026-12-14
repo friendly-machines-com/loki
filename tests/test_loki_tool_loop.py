@@ -2158,7 +2158,7 @@ class SettingsFilenameTests(unittest.TestCase):
                     'builtins.open', mock.mock_open(read_data=b'[terminal]\n')) as opened:
                 configuration = settings.from_parser(settings.read_ini(raw))
                 self.assertEqual(configuration.hooks, [])
-                opened.assert_called_once_with(raw, 'rb')
+                opened.assert_called_once_with(raw, 'rb', opener=private_files.snapshot_opener)
 
     def test_real_entrypoint_reads_literal_tilde_config_not_home_decoy(self):
         with tempfile.TemporaryDirectory() as workspace, \
