@@ -201,22 +201,37 @@ def read(handle, size):
         _raise_oserror(error)
 
 
-def binary_file(handle, mode):
-    """Consume a native HANDLE as a standard Python binary stream.
-
-    Relative opens return HANDLEs, but fdopen and subprocess fileno consumers
-    require CRT descriptors. Convert without reopening the selected pathname:
-    each stage closes only the representation it owns, including on failure.
-    A successful Python file is the sole close owner afterward.
-    """
+def _descriptor(handle, access):
+    """Transfer this HANDLE to the CRT, closing it ourselves only on failure."""
     import msvcrt
 
     try:
-        fd = msvcrt.open_osfhandle(
-            handle, os.O_BINARY | os.O_NOINHERIT | (os.O_RDONLY if mode == 'rb' else os.O_WRONLY))
+        return msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_NOINHERIT | access)
     except BaseException:
         close(handle)
         raise
+
+
+def snapshot_opener(path, _flags):
+    """Read an atomically replaced file without preventing the next rename.
+
+    The CRT's ordinary open denies delete sharing. Use the same sharing as
+    retained reads, but follow a user-selected final link as open() does.
+    Python owns the returned descriptor, including on stream setup failure.
+    """
+    path = os.fspath(path)
+    if '\0' in path:  # CreateFileW would silently open the prefix, unlike os.open.
+        raise ValueError('embedded null character')
+    try:
+        handle = windows_api.open_with_access(path, windows_api.AccessMask.GENERIC_READ, flags=0)
+    except windows_api.WindowsApiError as error:
+        _raise_oserror(error)
+    return _descriptor(handle, os.O_RDONLY)
+
+
+def binary_file(handle, mode):
+    """Consume a native HANDLE as a standard Python binary stream."""
+    fd = _descriptor(handle, os.O_RDONLY if mode == 'rb' else os.O_WRONLY)
     try:
         return os.fdopen(fd, mode)
     except BaseException:

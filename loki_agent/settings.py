@@ -133,7 +133,7 @@ def read_ini(file, *, directory_fd=None, name=None):
     parser = _parser()
     try:
         if directory_fd is None:
-            with open(file, "rb") as source:
+            with open(file, "rb", opener=private_files.snapshot_opener) as source:
                 data = source.read(_MAX_BYTES + 1)
         else:
             # A locked update must read through its retained publication

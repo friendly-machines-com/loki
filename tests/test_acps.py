@@ -1940,40 +1940,22 @@ class SessionListingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(os.readlink(link), target)
 
     async def test_timestamp_and_metadata_describe_the_same_opened_file(self):
+        from loki_agent import files, savefiles
+
         with tempfile.TemporaryDirectory() as workspace:
             original = self.write_log(workspace, 'original', {'shell_cwd': 'original cwd'}, 1000)
-            replacement = self.write_log(workspace, 'replacement', {'shell_cwd': 'replacement cwd'}, 2000)
-            open_file = os.open
-            attempted = False
-            replaced = False
-            blocked = None
+            open_log = savefiles.open_chat_log
 
-            def select(path, flags):
-                nonlocal attempted, replaced, blocked
-                descriptor = open_file(path, flags)
-                if path == original and not attempted:
-                    attempted = True
-                    try:
-                        os.replace(replacement, original)
-                        replaced = True
-                    except PermissionError as error:
-                        # A native CRT reader can deny delete sharing. Prove
-                        # that closing it removes the obstruction below.
-                        if os.name != 'nt' or error.winerror not in [5, 32]:
-                            os.close(descriptor)
-                            raise
-                        blocked = error.winerror
-                    except BaseException:
-                        os.close(descriptor)
-                        raise
-                return descriptor
+            @contextmanager
+            def select(path):
+                with open_log(path) as opened:
+                    files.atomic_write_text(original, json.dumps({'session_state': {'shell_cwd': 'updated cwd'}}))
+                    yield opened
 
-            with mock.patch.object(acp.os, 'open', side_effect=select):
+            with mock.patch.object(savefiles, 'open_chat_log', select):
                 result = await self.front().list_sessions({'cwd': workspace})
-            self.assertTrue(attempted)
-            self.assertTrue(replaced or blocked is not None)
-            if blocked is not None:
-                os.replace(replacement, original)
+            latest = await self.front().list_sessions({'cwd': workspace})
+            self.assertEqual(latest['sessions'][0]['cwd'], 'updated cwd')
             selected = [entry for entry in result['sessions'] if entry['sessionId'] == 'original']
             self.assertEqual(selected, [{
                 'sessionId': 'original', 'cwd': 'original cwd',

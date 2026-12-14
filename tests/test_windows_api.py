@@ -1568,10 +1568,39 @@ class HandleRelativeFileDeclarationTests(unittest.TestCase):
     def test_file_rename_information_carries_a_root_and_a_counted_name(self):
         pointer = ctypes.sizeof(ctypes.c_void_p)
         rename = windows_api.FileRenameInformation
-        self.assertEqual(rename.ReplaceIfExists.offset, 0)
+        self.assertEqual(rename.Flags.offset, 0)
+        self.assertEqual(rename.Flags.size, 4)
         self.assertEqual(rename.RootDirectory.offset, pointer)
         self.assertEqual(rename.FileNameLength.offset, 2 * pointer)
         self.assertEqual(rename.FileName.offset, 2 * pointer + 4)
+
+    def test_snapshot_rejects_an_embedded_null_before_native_lookup(self):
+        from loki_agent import _private_files_windows as native
+
+        with mock.patch.object(windows_api, 'open_with_access') as lookup:
+            with self.assertRaises(ValueError):
+                native.snapshot_opener('chat.json\0other', os.O_RDONLY)
+        lookup.assert_not_called()
+
+    def test_replace_allows_snapshot_readers_to_keep_the_old_file(self):
+        from loki_agent import _private_files_windows as native
+
+        create = mock.Mock(return_value=37)
+        with mock.patch.object(windows_api, 'bind', return_value=create), \
+                mock.patch.object(native, '_descriptor', return_value=19) as adopt:
+            self.assertEqual(native.snapshot_opener('chat.json', os.O_RDONLY), 19)
+        self.assertEqual(create.call_args.args[2], 7)  # Share read, write and delete.
+        adopt.assert_called_once_with(37, os.O_RDONLY)
+
+        rename = mock.Mock(return_value=0)
+        with mock.patch.object(windows_api, 'bind', return_value=rename):
+            windows_api.nt_rename(17, 23, 'chat.json')
+        source, _status, buffer, _length, operation = rename.call_args.args
+        self.assertEqual(source, 17)
+        self.assertEqual(operation, 65)  # FileRenameInformationEx
+        info = windows_api.FileRenameInformation.from_buffer(buffer)
+        self.assertEqual(info.Flags, 3)  # ReplaceIfExists | POSIX semantics
+        self.assertEqual(info.RootDirectory, 23)
 
     def test_by_handle_file_information_is_all_fixed_width(self):
         # All c_uint32, so the layout is the same on every host -- which is the

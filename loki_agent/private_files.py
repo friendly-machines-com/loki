@@ -56,10 +56,13 @@ if sys.platform == "win32":
         read,
         replace_at,
         seek,
+        snapshot_opener,
         unlink_at,
         write,
     )
 else:
+    # POSIX opens already let another writer replace the directory entry.
+    snapshot_opener = os.open
     from ._private_files_posix import (
         binary_file,
         close,
@@ -182,6 +185,7 @@ __all__ = [
     "read",
     "replace_at",
     "seek",
+    "snapshot_opener",
     "unlink_at",
     "write",
     "write_all",

@@ -61,7 +61,7 @@ _.hStdOutput
 _.hStdError
 # FILE_RENAME_INFORMATION is filled in for NtSetInformationFile; nothing reads
 # the fields back on this side, the kernel does.
-_.ReplaceIfExists
+_.Flags
 _.RootDirectory
 _.FileNameLength
 

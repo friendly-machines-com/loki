@@ -1628,7 +1628,9 @@ class FileAttribute(enum.IntFlag):
     FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 
 
-FILE_RENAME_INFORMATION = 10
+FILE_RENAME_INFORMATION_EX = 65
+FILE_RENAME_REPLACE_IF_EXISTS = 0x01
+FILE_RENAME_POSIX_SEMANTICS = 0x02
 FILE_DISPOSITION_INFO = 4
 # NTSTATUS values.  ``NtCreateFile`` returns these directly; the caller
 # translates the ones it can name to the OSError the storage protocol expects.
@@ -1680,7 +1682,7 @@ class IoStatusBlock(ctypes.Structure):
 class FileRenameInformation(ctypes.Structure):
     """FILE_RENAME_INFORMATION with ``RootDirectory`` for a relative rename."""
 
-    _fields_ = [("ReplaceIfExists", ctypes.c_ubyte),
+    _fields_ = [("Flags", ctypes.c_uint32),
                 ("RootDirectory", ctypes.c_void_p),
                 ("FileNameLength", ctypes.c_uint32),
                 ("FileName", ctypes.c_uint16 * 1)]
@@ -1778,7 +1780,10 @@ def nt_rename(source, directory, name):
     buffer = ctypes.create_string_buffer(
         ctypes.sizeof(FileRenameInformation) + len(encoded) + 2)
     info = FileRenameInformation.from_buffer(buffer)
-    info.ReplaceIfExists = 1
+    # Readers of a chat, settings or credentials may still hold the old
+    # snapshot. Ordinary FileRenameInformation refuses an open destination
+    # even with delete sharing. Ex lets those handles retain their snapshot.
+    info.Flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
     info.RootDirectory = directory
     info.FileNameLength = len(encoded)
     ctypes.memmove(
@@ -1786,7 +1791,7 @@ def nt_rename(source, directory, name):
         encoded, len(encoded))
     io = IoStatusBlock()
     status = set_information(source, ctypes.byref(io), buffer,
-                             ctypes.sizeof(buffer), FILE_RENAME_INFORMATION)
+                             ctypes.sizeof(buffer), FILE_RENAME_INFORMATION_EX)
     if status < 0:
         raise WindowsApiError(
             "NtSetInformationFile(rename) failed: "

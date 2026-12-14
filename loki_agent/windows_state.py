@@ -370,7 +370,7 @@ def load_ledger() -> dict:
     """
     location = ledger_path()
     try:
-        stream = open(location, "r", encoding="utf-8")
+        stream = open(location, "r", encoding="utf-8", opener=private_files.snapshot_opener)
     except FileNotFoundError:
         return {"version": LEDGER_VERSION, "workspaces": {}}
     with stream:

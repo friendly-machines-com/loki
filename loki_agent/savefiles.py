@@ -102,7 +102,7 @@ def open_chat_log(path: str, *, errors='strict'):
     flags = os.O_RDONLY
     if sys.platform != 'win32':
         flags |= os.O_NONBLOCK
-    descriptor = os.open(path, flags)
+    descriptor = private_files.snapshot_opener(path, flags)
     try:
         facts = os.fstat(descriptor)
         if not stat.S_ISREG(facts.st_mode):
