@@ -629,6 +629,76 @@ ChatGPT subscription credentials are not sent to models.dev or OpenAI's API
 billing service. The subscription connection lists models available to that
 account; those may differ from API-billed models.
 
+### Session model defaults
+
+To start without the catalog picker, define complete connections in your
+[user settings](#settings). Replace the example URLs and model IDs with the
+exact values from each service. Set the key variables before starting Loki.
+
+```ini
+[connection.primary]
+model = primary-model
+protocol = openai_chat
+chat_url = https://primary.example.com/v1/chat/completions
+credential_ref = env:PRIMARY_API_KEY
+
+[connection.fast]
+model = fast-model
+protocol = openai_chat
+chat_url = https://fast.example.com/v1/chat/completions
+credential_ref = env:FAST_API_KEY
+
+[selection.main]
+candidate.0 = primary
+candidate.1 = fast
+
+[selection.auxiliary]
+candidate.0 = fast
+fallback = main
+
+[selection.webfetch]
+inherit = auxiliary
+
+[selection.explore]
+inherit = auxiliary
+
+[selection.compaction]
+inherit = main
+```
+
+**Each definition authorizes the credential for the exact `chat_url` and
+any explicit `models_url` at startup**, even if you do not select it. This
+does not authorize other paths on the host. Use a credential reference, never
+a key value. Omit `credential_ref` for an unauthenticated service. These are
+local names, not models.dev entries. Review all candidates: they can receive
+private conversation or tool data and charge different rates.
+
+An explicit launch connection takes priority over a saved choice, then the
+`main` policy. A launch override does not replace a saved main preference.
+Loki checks saved choices against the current definitions. If those change,
+you may need to select again. Permission to send a saved chat is separate
+from permission to use a credential.
+
+Number candidates from zero without gaps. Loki skips missing credentials and
+keeps the first available choice for the chat. It selects helpers on first
+use. `inherit` follows another purpose as it changes. `fallback` does the
+same only after local candidates run out. The last three sections above show
+the defaults. Without an `auxiliary` section, it follows `main`. Running
+Explore jobs keep the connection they started with. A failed request does
+not change connections unless a [retry hook](#retrying-model-requests) asks.
+
+- `/model status` shows selections, pins and inheritance.
+- `/model main` lets you pin a named connection. Bare `/model` still opens
+  the usual picker. A manual choice disables automatic switching for that selection.
+- `/model auxiliary`, `/model webfetch`, `/model explore` and `/model compaction`
+  offer the candidates configured for that purpose. ACP exposes these choices
+  in the editor's session controls.
+- `/model reset main` returns to the configured policy. Substitute another
+  purpose to reset it instead.
+- `/model export` prints a settings section for the current main connection.
+  Review it before copying it into `settings.ini`. No `/model` command writes
+  that file. Restart Loki or the ACP agent after editing it.
+
 ### Custom endpoints and startup overrides
 
 For an explicitly configured OpenAI- or Anthropic-compatible endpoint, provide
@@ -649,7 +719,7 @@ Obtain the key from the service whose URL you configure. Its model availability
 can change. The older base
 `https://opencode.ai/zen/go/v1/chat/completions` remains supported.
 
-Without an explicit `LOKI_API_BASE` or a resumed connection, choose a
+Without `LOKI_API_BASE`, a resumed connection or a `main` policy, choose a
 connection and model before sending your first prompt. For an explicit
 endpoint, set `LOKI_MODEL` or choose a model after starting Loki.
 
@@ -1067,7 +1137,9 @@ continue the conversation; it does not delete the saved transcript.
 /compact
 ```
 
-Compaction uses your saved conversation and selected model. It can cost tokens.
+Text compaction sends the saved conversation to the `compaction` selection.
+Loki checks that the result reduces context for the main model. Native opaque
+checkpoints stay on the original connection. Both can cost tokens.
 Loki chooses the method **before** sending anything. It does not probe another
 endpoint, change models, or switch methods after a failed request.
 
@@ -1322,7 +1394,8 @@ Empty successful stdout or `{"action":"continue"}` permits the attempt;
 `{"action":"deny","message":"Not now"}` rejects it. The reply accepts only
 `action`, `message`, and `changed_paths`, not replacement instructions/context.
 Errors abort the operation; `pre_compact` cannot use `on_error = continue`.
-The hook runs once per compaction operation, not once per model-request retry.
+The hook runs again when compaction switches connections, but not when it
+retries the same request.
 
 If declared, pre-compaction workspace effects invalidate file observations
 before the program starts, including on failure/cancellation. They cannot be
@@ -1368,6 +1441,19 @@ Ctrl+C (terminal) or cancellation (editor) stops waiting. Waiting cannot repair
 invalid credentials; some quotas require an account reset or limit change.
 Retries can repeat generated output/provider work and can be billed again.
 This hook retries **model requests**, not failed Bash commands or other tools.
+
+To switch connections instead of waiting, add `command.2 = --fallback` (or use
+whatever index comes next). The bundled hook stops when no fallback is available.
+`--max-retries` counts switches too. A switch builds a new request from saved
+history. It can send that history to a different provider and incur new charges.
+The selection stays there until you change or reset it.
+
+A custom hook can return `{"action":"fallback"}`. Loki supplies `purpose`,
+`connection` (local name), `model`, `provider`, `fallback_available` and
+`switch_count` for routed requests. The hook cannot specify a destination.
+Only the main loop can change the main connection, after the failed request
+ends. WebFetch and active-turn text compaction can switch independent
+selections, not main. Automatic switches never ask for approval.
 
 For your own recovery program, input includes `event`, `retry_count`,
 `error_type`, `error_message`, `recovery_point`, `output_started`,
