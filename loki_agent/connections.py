@@ -688,6 +688,56 @@ def explicit_connection_option(
     )
 
 
+def config_from_named_connection(descriptor: ConnectionDescriptor) -> RuntimeConfig:
+    """Build the exact connection declared in settings, without authorizing it.
+
+    Saved-chat restore below applies launch overrides and checks the live
+    credential inventory. Neither is appropriate when validating every named
+    candidate: a missing credential affects availability, not identity. Keep
+    the original descriptor for startup grants; the provider may also derive
+    discovery URLs that the user never specified.
+    """
+    if descriptor.protocol not in protocols.SUPPORTED_PROTOCOLS:
+        raise ValueError("a named connection requires an explicit supported protocol")
+    authentications.validate_destination_url(descriptor.chat_url)
+    if descriptor.models_url is not None:
+        authentications.validate_destination_url(descriptor.models_url)
+    reference = descriptor.credential_ref
+    if reference is not None:
+        if reference.kind == "env":
+            if not is_credential_name(reference.name):
+                raise ValueError("expected a credential variable ending in _KEY, _TOKEN or _PAT")
+        elif reference not in [CredentialRef.openai_subscription(), CredentialRef.anthropic_subscription(),
+                                CredentialRef.google_ai_ultra()]:
+            raise ValueError("expected a provider credential reference")
+    if descriptor.auth_header is not None and (
+            reference is None or reference.kind != "env" or descriptor.auth_scheme not in [None, "custom"]):
+        raise ValueError("auth_header requires a custom header and an environment credential")
+    models_url = descriptor.models_url
+    if reference == CredentialRef.openai_subscription():
+        # The subscription's authorized discovery URL includes a version
+        # query. Deriving /models from the chat URL loses that restriction.
+        if models_url is None:
+            models_url = authentications.OPENAI_CHATGPT_MODELS_REQUEST_URL
+        if (descriptor.chat_url != authentications.OPENAI_CHATGPT_RESPONSES_URL
+                or models_url != authentications.OPENAI_CHATGPT_MODELS_REQUEST_URL):
+            raise ValueError("OpenAI subscription requires the exact subscription endpoints")
+    config = make_runtime_config(
+        descriptor.chat_url, descriptor.protocol, model=descriptor.model,
+        models_url=models_url, provider_id=descriptor.provider_id,
+        provider_name=descriptor.provider_name, credential_ref=reference,
+        auth_header=descriptor.auth_header, auth_scheme=descriptor.auth_scheme,
+        max_tokens=descriptor.max_tokens, anthropic_version=descriptor.anthropic_version,
+        stream=descriptor.stream, prompt_cache=descriptor.prompt_cache,
+        openai_request_profile=descriptor.openai_request_profile,
+        reasoning_effort_profile=descriptor.reasoning_effort_profile,
+        reasoning_capabilities=descriptor.reasoning_capabilities,
+        context_capacity=descriptor.context_capacity)
+    if config.chat_provider.chat_url != descriptor.chat_url:
+        raise ValueError("chat_url must be the exact request endpoint for the selected protocol")
+    return config
+
+
 def config_from_connection_descriptor(
         descriptor: ConnectionDescriptor,
         credentials) -> RuntimeConfig:

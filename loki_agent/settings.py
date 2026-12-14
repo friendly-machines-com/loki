@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import configparser
 import io
+import json
 import logging
 import os
+import re
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
 
-from . import file_locks, paths, private_files
+from . import authentications, connections, file_locks, paths, private_files
 
 
 @dataclass(frozen=True)
@@ -62,10 +64,35 @@ class CompactionSettings:
 
 
 @dataclass(frozen=True)
+class SelectionPolicy:
+    """Ordered local names, then a live reference to another purpose if set.
+
+    Inheritance is the case with no local candidates. The empty main policy
+    leaves selection to launch, restore or the picker. Never store a session's
+    progress through the candidates in this shared startup snapshot.
+    """
+
+    candidates: list[str] = field(default_factory=list)
+    fallback: str | None = None
+
+
+def _selection_defaults():
+    return {
+        "main": SelectionPolicy(),
+        "auxiliary": SelectionPolicy(fallback="main"),
+        "webfetch": SelectionPolicy(fallback="auxiliary"),
+        "explore": SelectionPolicy(fallback="auxiliary"),
+        "compaction": SelectionPolicy(fallback="main"),
+    }
+
+
+@dataclass(frozen=True)
 class Settings:
     terminal: TerminalSettings = field(default_factory=TerminalSettings)
     hooks: list[HookSettings] = field(default_factory=list)
     compaction: CompactionSettings = field(default_factory=CompactionSettings)
+    named_connections: dict[str, connections.ConnectionDescriptor] = field(default_factory=dict)
+    selections: dict[str, SelectionPolicy] = field(default_factory=_selection_defaults)
 
 
 class SettingsError(ValueError):
@@ -204,7 +231,7 @@ def _report_error(error):
     logging.getLogger(__name__).warning("%s", ascii(str(error)))
 
 
-def _indexed_values(options, name, location):
+def _indexed_values(options, name, location, error_type):
     values = {}
     for key, value in options.items():
         base, separator, index = key.partition(".")
@@ -212,14 +239,14 @@ def _indexed_values(options, name, location):
             continue
         if (not separator or not index.isascii() or not index.isdecimal()
                 or (len(index) > 1 and index.startswith("0"))):
-            raise HookConfigurationError(f"{location}: invalid option {key!r}")
+            raise error_type(f"{location}: invalid option {key!r}")
         if not value:
-            raise HookConfigurationError(f"{location}: {key} must not be empty")
+            raise error_type(f"{location}: {key} must not be empty")
         values[index] = value
     if not values:
         return None
     if set(values) != {str(index) for index in range(len(values))}:
-        raise HookConfigurationError(
+        raise error_type(
             f"{location}: {name} indices must start at zero without gaps")
     return [values[str(index)] for index in range(len(values))]
 
@@ -255,7 +282,7 @@ def _hooks(parser, report):
                 raise HookConfigurationError(f"{location}: invalid option {key!r}")
         for name, definition in definitions.items():
             if definition.metadata.get("indexed"):
-                value = _indexed_values(options, name, location)
+                value = _indexed_values(options, name, location, HookConfigurationError)
                 present = value is not None
             else:
                 present = name in options
@@ -295,6 +322,87 @@ def _hooks(parser, report):
     return hooks
 
 
+def _named_connection(parser, section):
+    # Only explicit INI fields can define a route. Convert their scalar syntax
+    # before reusing the descriptor's validation; in particular, never accept
+    # old saved-log credential spellings or a raw credential value here.
+    values = {}
+    for key, value in parser.items(section):
+        if not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise SettingsError(f"[{section}]: {key} must be a nonempty single line")
+        try:
+            if key in ["provider_id", "provider_name", "model", "protocol", "chat_url", "models_url",
+                       "auth_scheme", "auth_header", "anthropic_version"]:
+                values[key] = value
+            elif key == "credential_ref":
+                values["credential"] = authentications.CredentialRef.decode(value).to_dict()
+            elif key in ["stream", "prompt_cache"]:
+                values[key] = parser.getboolean(section, key)
+            elif key == "max_tokens":
+                values[key] = int(value)
+            elif key == "context_capacity":
+                values[key] = {"tokens": int(value), "source": "configured"}
+            elif key in ["openai_request_profile", "reasoning_effort_profile", "reasoning_capabilities"]:
+                profile = json.loads(value)
+                if not isinstance(profile, dict):
+                    raise ValueError("expected a JSON object")
+                values[key] = profile
+            else:
+                raise SettingsError(f"[{section}]: unknown connection option {key!r}")
+        except SettingsError:
+            raise
+        except (ValueError, RecursionError) as error:
+            raise SettingsError(f"[{section}]: invalid {key}") from error
+    try:
+        descriptor = connections.ConnectionDescriptor.from_dict(values)
+        connections.config_from_named_connection(descriptor)
+    except (ValueError, authentications.CredentialError) as error:
+        raise SettingsError(f"[{section}]: {error}") from error
+    return descriptor
+
+
+def _selection_policies(parser, named):
+    policies = _selection_defaults()
+    for section in parser.sections():
+        prefix, _, purpose = section.partition(".")
+        if prefix != "selection":
+            continue
+        location = f"[{section}]"
+        if purpose not in policies:
+            raise SettingsError(f"{location}: unknown selection purpose")
+        options = dict(parser.items(section))
+        for key in options:
+            if key not in ["inherit", "fallback"] and key.partition(".")[0] != "candidate":
+                raise SettingsError(f"{location}: unknown selection option {key!r}")
+        candidates = _indexed_values(options, "candidate", location, SettingsError)
+        if "inherit" in options:
+            if len(options) != 1:
+                raise SettingsError(f"{location}: inherit cannot be combined with other options")
+            policies[purpose] = SelectionPolicy(fallback=options["inherit"])
+        else:
+            if not candidates:
+                raise SettingsError(f"{location}: specify inherit or candidate.0")
+            if len(set(candidates)) != len(candidates):
+                raise SettingsError(f"{location}: duplicate candidate")
+            for name in candidates:
+                if name not in named:
+                    raise SettingsError(f"{location}: unknown connection {name!r}")
+            policies[purpose] = SelectionPolicy(candidates, options.get("fallback"))
+    # Include implicit edges: main -> explore also follows the default
+    # explore -> auxiliary -> main, even when neither section is present.
+    for start in policies:
+        seen = set()
+        purpose = start
+        while purpose is not None:
+            if purpose not in policies:
+                raise SettingsError(f"[selection.{start}]: unknown selection purpose {purpose!r}")
+            if purpose in seen:
+                raise SettingsError(f"[selection.{start}]: selection cycle through {purpose}")
+            seen.add(purpose)
+            purpose = policies[purpose].fallback
+    return policies
+
+
 def from_parser(parser, *, file="settings.ini", on_error=None) -> Settings:
     """Decode one configuration snapshot, without opening any file.
 
@@ -307,8 +415,15 @@ def from_parser(parser, *, file="settings.ini", on_error=None) -> Settings:
     known = {}
     for definition in _definitions():
         known.setdefault(definition["section"], set()).add(definition["key"])
+    named = {}
     for section in parser.sections():
-        if section == "hook" or section.startswith("hook."):
+        prefix, _, name = section.partition(".")
+        if prefix == "connection":
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise SettingsError(f"[{section}]: expected connection.<name> using letters, digits, _ or -")
+            named[name] = _named_connection(parser, section)
+            continue
+        if prefix in ["hook", "selection"]:
             continue
         if section not in known:
             report(f"[{section}]: unsupported section; values not applied")
@@ -317,7 +432,8 @@ def from_parser(parser, *, file="settings.ini", on_error=None) -> Settings:
                 if option not in known[section]:
                     report(f"[{section}]: unsupported option {option!r}; value not applied")
     return replace(_merge(_DEFAULTS, _overrides(parser, file)),
-                   hooks=_hooks(parser, report))
+                   hooks=_hooks(parser, report), named_connections=named,
+                   selections=_selection_policies(parser, named))
 
 
 async def load_settings(*, files=None, on_error=None, strict=False) -> Settings:
