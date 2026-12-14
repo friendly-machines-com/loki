@@ -1510,7 +1510,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
 
     if headless:
         try:
-            apply_runtime_config(routes.resolve('main') if use_policy else build_config_from_env(
+            apply_runtime_config(routes.effective_config('main') if use_policy else build_config_from_env(
                 credentials=_core.CREDENTIALS))
         except (protocols.ProtocolError, ValueError) as e:
             _print_text_line(
@@ -1597,12 +1597,13 @@ async def async_main(args, configuration: settings.Settings) -> int:
         try:
             if explicit_api_base_configured(_core.CREDENTIALS):
                 config = build_config_from_env(credentials=_core.CREDENTIALS)
+                routes.override_for_launch(saved_state)
             else:
                 descriptor = connection_from_session_state(saved_state)
                 routes.restore(saved_state)
                 config = routes.restored_main(descriptor)
                 if config is None and descriptor is None:
-                    config = (routes.resolve('main') if use_policy else make_runtime_config(
+                    config = (routes.effective_config('main') if use_policy else make_runtime_config(
                         "http://dummy.invalid/v1", protocols.DUMMY, model="dummy"))
                 elif config is None:
                     try:

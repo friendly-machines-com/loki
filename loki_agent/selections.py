@@ -51,6 +51,10 @@ class Routes:
     pins: set[str] = field(default_factory=set)
     configs: dict[str, connections.RuntimeConfig] = field(default_factory=dict)
 
+    # A launch override must not rewrite the saved main path on helper use.
+    saved_chain: dict[str, str | None] = field(default_factory=dict)
+    saved_pins: frozenset[str] = field(default_factory=frozenset)
+
     def copy(self):
         return replace(self, choices=self.choices.copy(), pins=self.pins.copy(), configs=self.configs.copy())
 
@@ -102,7 +106,7 @@ class Routes:
             purpose = self.source.selections[purpose].fallback
         return purpose
 
-    def resolve(self, purpose, main=None):
+    def effective_config(self, purpose, main=None):
         if purpose == 'main' and main is not None:
             return main
         policy = self.source.selections[purpose]
@@ -114,15 +118,32 @@ class Routes:
         name = self.choices[purpose]
         if name is not None:
             return self.config(name)
-        return self.resolve(policy.fallback, main)
+        return self.effective_config(policy.fallback, main)
+
+    def override_for_launch(self, state):
+        self.restore(state)
+        purpose = 'main'
+        while purpose in self.choices:
+            name = self.choices[purpose]
+            self.saved_chain[purpose] = name
+            if name is not None:
+                break
+            purpose = self.source.selections[purpose].fallback
+        self.saved_pins = frozenset(self.pins.intersection(self.saved_chain))
+        self.choices.pop('main', None)
+        self.pins.discard('main')
 
     def manual_main(self):
+        self.saved_chain = {}
+        self.saved_pins = frozenset()
         self.choices.pop('main', None)
         self.pins.discard('main')
 
     def select(self, purpose, name, main):
         """Pin a named choice, or reset to policy. Use on a staged copy."""
         policy = self.source.selections[purpose]
+        if purpose == "main":
+            self.manual_main()
         self.pins.discard(purpose)
         self.choices.pop(purpose, None)
         if name is not None:
@@ -130,7 +151,7 @@ class Routes:
                 raise ValueError(f"Connection is not configured for {purpose}")
             self.choices[purpose] = name
             self.pins.add(purpose)
-        return self.resolve(purpose, None if purpose == 'main' else main)
+        return self.effective_config(purpose, None if purpose == 'main' else main)
 
     def fallback(self, purpose, main):
         """Try the next distinct route, without disturbing a running request."""
@@ -139,26 +160,37 @@ class Routes:
         if current is None or owner in self.pins:
             return None
         policy = self.source.selections[owner]
-        previous = self.config(current)
         staged = self.copy()
-        for name in policy.candidates[policy.candidates.index(current) + 1:]:
-            if staged.available(name) and staged.config(name) != previous:
+        # Distinct local names may describe the same request. Include the
+        # exhausted prefixes before any live reference in this chain.
+        prefix = []
+        while purpose != owner:
+            parent = self.source.selections[purpose]
+            prefix.extend(parent.candidates)
+            purpose = parent.fallback
+        start = policy.candidates.index(current) + 1
+        prefix.extend(policy.candidates[:start])
+        previous = [staged.config(name) for name in prefix if staged.available(name)]
+        for name in policy.candidates[start:]:
+            if staged.available(name) and staged.config(name) not in previous:
                 staged.choices[owner] = name
                 return staged
         if policy.fallback is not None:
             staged.choices[owner] = None
             try:
-                target = staged.resolve(policy.fallback, main)
+                target = staged.effective_config(policy.fallback, main)
             except ValueError:
                 return None
-            if target != previous:
+            if target not in previous:
                 return staged
         return None
 
     def snapshot(self):
-        if not self.choices or not self.source.named_connections:
+        choices = self.choices | self.saved_chain
+        pins = self.pins.difference(self.saved_chain) | self.saved_pins
+        if not choices or not self.source.named_connections:
             return None
-        return {"policy": self.source.routing_digest(), "choices": self.choices.copy(), "pins": sorted(self.pins)}
+        return {"policy": self.source.routing_digest(), "choices": choices, "pins": sorted(pins)}
 
     def restore(self, state):
         """A log may remember a position but cannot supply a connection.
@@ -192,7 +224,7 @@ class Routes:
     def restored_main(self, descriptor):
         if 'main' not in self.choices:
             return None
-        config = self.resolve('main')
+        config = self.effective_config('main')
         if connections.connection_descriptor_from_config(config) != descriptor:
             raise ValueError('Saved main connection does not match the configured selection')
         return config

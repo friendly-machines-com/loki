@@ -37,7 +37,7 @@ def routes(text=POLICY):
 class HelperTests(unittest.IsolatedAsyncioTestCase):
     async def test_helper_snapshot_is_distinct_from_main_and_shared_by_purpose(self):
         selected = routes()
-        main = selected.resolve('main')
+        main = selected.effective_config('main')
         session = sessions.Session(runtime_config=main, routes=selected)
         self.enterContext(mock.patch.object(loki, '_DEFAULT_SESSION', session))
         with mock.patch.object(loki.model_requests, 'async_chat_completion', return_value=None) as request:
@@ -54,31 +54,51 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(launch['env']['LOKI_API_BASE'], helper.chat_provider.chat_url)
         self.assertEqual(launch['env']['LOKI_MODEL'], helper.model)
         self.assertFalse(launch['credential_refs'])
-        self.assertIs(session.routes.resolve('explore', main), helper)
+        self.assertIs(session.routes.effective_config('explore', main), helper)
         self.assertIs(loki.current_config(), main)
 
 
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         self.routes = routes()
-        self.main = self.routes.resolve('main')
+        self.main = self.routes.effective_config('main')
         self.session = sessions.Session(runtime_config=self.main, routes=self.routes)
         self.enterContext(mock.patch.object(loki, '_DEFAULT_SESSION', self.session))
 
     def test_lazy_shared_target_and_independent_conversations(self):
         self.assertNotIn('auxiliary', self.routes.choices)
-        helper = self.routes.resolve('explore', self.main)
+        helper = self.routes.effective_config('explore', self.main)
         self.assertEqual(helper.model, 'two')
-        self.assertIs(self.routes.resolve('webfetch', self.main), helper)
+        self.assertIs(self.routes.effective_config('webfetch', self.main), helper)
         changed = self.routes.fallback('webfetch', self.main)
-        self.assertIs(changed.resolve('explore', self.main), self.main)
-        self.assertIs(changed.resolve('webfetch', helper), helper)
-        self.assertIs(self.routes.resolve('explore', self.main), helper)
-        self.assertEqual(routes().resolve('main').model, 'one')
+        self.assertIs(changed.effective_config('explore', self.main), self.main)
+        self.assertIs(changed.effective_config('webfetch', helper), helper)
+        self.assertIs(self.routes.effective_config('explore', self.main), helper)
+        self.assertEqual(routes().effective_config('main').model, 'one')
+
+    def test_temporary_launch_keeps_saved_pin_after_lazy_selection(self):
+        self.routes.select('main', 'next', self.main)
+        saved = self.routes.snapshot()
+        changed = routes()
+        changed.override_for_launch({'model_selections': saved})
+        self.assertIs(changed.effective_config('compaction', self.main), self.main)
+        self.assertNotIn('main', changed.choices)
+        self.assertEqual(changed.snapshot()['choices']['main'], 'next')
+        self.assertEqual(changed.snapshot()['pins'], ['main'])
+        changed.select('main', None, self.main)
+        self.assertEqual(changed.snapshot()['choices']['main'], 'first')
+        self.assertFalse(changed.snapshot()['pins'])
+
+    def test_alias_does_not_repeat_an_exhausted_connection(self):
+        selected = routes()
+        selected.source.named_connections['alias'] = selected.source.named_connections['first']
+        selected.source.selections['main'].candidates.append('alias')
+        changed = selected.fallback('main', selected.effective_config('main'))
+        self.assertIsNone(changed.fallback('main', changed.effective_config('main')))
 
     def test_fallback_resume_and_tampering(self):
         changed = self.routes.fallback('main', self.main)
-        target = changed.resolve('main')
+        target = changed.effective_config('main')
         self.assertEqual(target.model, 'two')
         snapshot = {'model_selections': changed.snapshot()}
         resumed = routes()

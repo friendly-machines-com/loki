@@ -523,7 +523,7 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
                     'original': original, 'backup': connections.connection_descriptor_from_config(other)})
                 config.selections['main'] = settings.SelectionPolicy(['original', 'backup'])
                 self.session.routes = loki.selections.Routes(config)
-                self.session.runtime_config = self.session.routes.resolve('main')
+                self.session.runtime_config = self.session.routes.effective_config('main')
                 events = []
                 pipeline = self.policy(['--fallback', '--max-retries', '1'])
                 with mock.patch.object(loki, 'TOOL_HOOK_PIPELINE', pipeline):
@@ -559,7 +559,7 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
         self.assertEqual(len(succeeded), 1)
         self.assertEqual(events[0]['type'], 'model_switch')
         self.assertIs(self.session.runtime_config, main)
-        self.assertIs(self.session.routes.resolve('explore', main), main)
+        self.assertIs(self.session.routes.effective_config('explore', main), main)
 
     async def test_real_buffered_503_replays_prepared_body_and_key(self):
         requests = await self.serve([

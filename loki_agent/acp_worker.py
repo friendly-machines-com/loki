@@ -875,13 +875,20 @@ class Worker:
 
         routes = self.session.routes
         named = None
-        if not connections.explicit_api_base_configured(loki.CREDENTIALS):
+        if connections.explicit_api_base_configured(loki.CREDENTIALS):
+            # Never reconcile a shadowed saved connection against the catalog.
+            saved_descriptor = None
+            try:
+                routes.override_for_launch(self.session.session_state)
+            except ValueError as error:
+                raise acps.TransportError(str(error), code=acps.INVALID_PARAMS) from error
+        else:
             try:
                 routes.restore(self.session.session_state)
                 named = routes.restored_main(saved_descriptor)
                 policy = routes.source.selections['main']
                 if saved_descriptor is None and (policy.candidates or policy.fallback):
-                    named = routes.resolve('main')
+                    named = routes.effective_config('main')
                     connection_update = connections.connection_descriptor_from_config(named)
                 if named is not None:
                     loki.validate_checkpoint_connection(named, self.session.transcript_items)

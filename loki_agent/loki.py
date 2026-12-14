@@ -1806,7 +1806,7 @@ async def run_tool_loop_async(
             # Never reuse an already prepared body, request key, routing token
             # or model-specific controls. Check the actual continuing history
             # against the new wire before making a sticky session change.
-            target = staged.resolve('main')
+            target = staged.effective_config('main')
             controls = capture_turn_settings(target)
             model_requests.sampling_payload(
                 transcript_items, advertised_tools, context=replace(_model_request_context(), config=target),
@@ -2168,11 +2168,11 @@ def _purpose_config(purpose):
     if not routes.source.named_connections:
         return session.runtime_config
     if purpose in routes.choices:
-        return routes.resolve(purpose, session.runtime_config)
+        return routes.effective_config(purpose, session.runtime_config)
     # Resolve lazily. Failed resolution must not leave a partial chain in
     # the session, and no global provider is changed for a helper request.
     staged = routes.copy()
-    config = staged.resolve(purpose, session.runtime_config)
+    config = staged.effective_config(purpose, session.runtime_config)
     session.routes = staged
     remember_routes()
     return config
@@ -2583,7 +2583,7 @@ def _switch_helper(purpose, routes, recovery, error, on_switch):
             or routes.owner(purpose) == routes.owner('main')):
         return False
     staged = recovery.pending_fallback
-    target = staged.resolve(purpose, session.runtime_config)
+    target = staged.effective_config(purpose, session.runtime_config)
     if purpose == 'compaction':
         validate_checkpoint_connection(target, session.transcript_items)
     capture_turn_settings(target)
@@ -3232,7 +3232,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
                 # A switch is a new projection, not replay of the approved
                 # body. Recheck the new target before sending any history.
                 routes = session.routes
-                target = routes.resolve('compaction', original_config)
+                target = routes.effective_config('compaction', original_config)
                 summary_context = replace(context, config=copy.deepcopy(target))
                 summary_thinking = capture_turn_settings(target)
                 codex_turn_state = model_requests.CodexTurnState()
@@ -3367,7 +3367,7 @@ def publish_routes(routes: selections.Routes):
     No request, credential or approval is suspended across the commit.
     """
     session = current_session()
-    main = routes.resolve('main') if 'main' in routes.choices else session.runtime_config
+    main = routes.effective_config('main') if 'main' in routes.choices else session.runtime_config
     state = dict(session.session_state)
     if main is not session.runtime_config:
         validate_checkpoint_connection(main, session.transcript_items)
