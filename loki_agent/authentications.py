@@ -813,6 +813,7 @@ class CredentialBroker:
         # storage-free authorities need in-memory user approvals; production
         # reads the protected document afresh rather than caching permissions.
         self._startup_destinations: dict[CredentialRef, frozenset[str]] = {}
+        self.routing_digest: str | None = None
         self._memory_approvals: dict[CredentialRef, set[str]] = {}
 
     def available(self) -> frozenset[CredentialRef]:
@@ -941,7 +942,7 @@ class CredentialBroker:
     def allow_startup_destinations(self, credential, destinations):
         """Grant only the exact URLs derived from captured launch configuration."""
         self._check_destinations(credential, destinations)
-        self._startup_destinations[credential] = frozenset(destinations)
+        self._startup_destinations[credential] = self._startup_destinations.get(credential, frozenset()).union(destinations)
 
     async def unapproved_destinations(self, credential, destinations):
         self._check_destinations(credential, destinations)

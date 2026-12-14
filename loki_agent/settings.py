@@ -15,6 +15,7 @@ asyncio, and the public I/O API can later await centrally managed storage.
 from __future__ import annotations
 
 import configparser
+import hashlib
 import io
 import json
 import logging
@@ -93,6 +94,23 @@ class Settings:
     compaction: CompactionSettings = field(default_factory=CompactionSettings)
     named_connections: dict[str, connections.ConnectionDescriptor] = field(default_factory=dict)
     selections: dict[str, SelectionPolicy] = field(default_factory=_selection_defaults)
+
+    def check_routing(self, authority):
+        if authority is not None and self.routing_digest() != authority.routing_digest:
+            raise SettingsError("Model selection settings changed after startup. Restart Loki.")
+
+    def routing_digest(self):
+        # The supervisor and each isolated worker open settings separately.
+        # Check that a later worker cannot combine changed routes (including
+        # unauthenticated ones) with the supervisor's earlier startup grants.
+        # Do not send hook definitions or the whole file across the channel.
+        if not self.named_connections and self.selections == _DEFAULTS.selections:
+            return None
+        data = {
+            "connections": {name: desc.to_dict() for name, desc in self.named_connections.items()},
+            "policies": {key: [policy.candidates, policy.fallback] for key, policy in self.selections.items()},
+        }
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 class SettingsError(ValueError):

@@ -2071,6 +2071,7 @@ async def _run_frontend(args) -> int:
             strict=True, on_error=lambda warning: _print_text_line(
                 "Configuration warning: ", warning,
                 file=sys.stderr, multiline=True))
+        configuration.check_routing(current_session().credential_authority)
         configure_tool_hook_pipeline(
             configuration, stderr_reporter=_report_hook_stderr)
     except settings.SettingsError as error:

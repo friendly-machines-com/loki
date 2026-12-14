@@ -21,7 +21,7 @@ import sys
 from dataclasses import dataclass
 
 from . import connections, credential_capabilities, google_subscriptions, host_ipc, mcp_profiles, protocols
-from . import runtime_isolation
+from . import runtime_isolation, settings
 from .authentications import CredentialBroker, CredentialUnavailable
 from .credential_errors import CredentialStorageError
 from .credentials import CredentialInventory, CredentialStore
@@ -111,6 +111,24 @@ class CredentialSupervisor:
             if config is not None and config.auth_spec is not None:
                 self.broker.allow_startup_destinations(
                     config.auth_spec.credential, config.credential_destinations())
+        # Only the supervisor's own trusted read grants startup authority.
+        # Never grant a derived /models or account route, even when it shares
+        # the configured host. Subscription scopes remain broker-defined.
+        try:
+            configuration = settings.from_parser(
+                settings.read_ini(settings.user_path()), on_error=lambda warning: None)
+        except settings.SettingsError:
+            # The frontend reports invalid settings before admitting work.
+            # If repaired between reads, a changed routing digest fails closed.
+            configuration = settings.Settings()
+        for descriptor in configuration.named_connections.values():
+            ref = descriptor.credential_ref
+            if ref is not None and ref.kind == "env" and inventory.has_ref(ref):
+                destinations = [descriptor.chat_url]
+                if descriptor.models_url is not None:
+                    destinations.append(descriptor.models_url)
+                self.broker.allow_startup_destinations(ref, destinations)
+        self.broker.routing_digest = configuration.routing_digest()
         self._inventory = inventory
 
     async def delegate(self, allowed=None, *, manage_approvals=False, profiles=None) -> "RuntimeDelegation":

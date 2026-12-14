@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest import mock
 
-from loki_agent import authentications, connections, openai_models, settings
+from loki_agent import authentications, connections, credential_supervisors, credentials, openai_models, settings
 
 
 def decode(text):
@@ -18,6 +18,32 @@ model = exact-wire-id
 protocol = openai_chat
 chat_url = https://provider.example/v1/chat/completions
 """
+
+
+class NamedGrants(unittest.IsolatedAsyncioTestCase):
+    async def test_only_exact_declared_pairs_are_granted_for_the_snapshot(self):
+        first = PRIMARY + 'credential_ref = env:USER_KEY\n'
+        second = first.replace('primary', 'other').replace('provider.example', 'second.example')
+        text = first + second + 'models_url = https://second.example/discover\n'
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(text)
+        store = credentials.CredentialStore({'USER_KEY': 'secret', 'OTHER_KEY': 'different'})
+        with mock.patch.object(settings, 'read_ini', return_value=parser):
+            broker = credential_supervisors.CredentialSupervisor(store).broker
+        config = decode(text)
+        config.check_routing(broker)
+        with self.assertRaises(settings.SettingsError):
+            decode(first).check_routing(broker)
+        ref = authentications.CredentialRef.environment('USER_KEY')
+        for descriptor in config.named_connections.values():
+            self.assertEqual(await broker.unapproved_destinations(ref, [descriptor.chat_url]), [])
+        lease = await broker.lease(ref, 'https://second.example/discover')
+        self.assertEqual(lease.value, 'secret')
+        with self.assertRaises(authentications.CredentialUnavailable):
+            await broker.lease(ref, 'https://provider.example/v1/models')
+        with self.assertRaises(authentications.CredentialUnavailable):
+            await broker.lease(authentications.CredentialRef.environment('OTHER_KEY'),
+                               config.named_connections['primary'].chat_url)
 
 
 class NamedConnections(unittest.TestCase):
