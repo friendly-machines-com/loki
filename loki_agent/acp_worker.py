@@ -523,7 +523,9 @@ class Worker:
 
     def describe_config_selection(self, params: dict) -> dict:
         """Describe effective request destinations; only the front owns consent."""
-        if params.get("configId") != "model":
+        # Named options have only supervisor-approved inference destinations.
+        # Do not elicit approval for unrelated derived account/discovery URLs.
+        if self._route_option(params) is not None or params.get("configId") != "model":
             return {}
         config = self._config_for_model_choice(params.get("value"))
         if config is None or config.auth_spec is None:
@@ -532,6 +534,26 @@ class Worker:
                 "destinations": config.credential_destinations()}
 
     # -- session lifecycle and model configuration -----------------------
+
+    def _route_option(self, params):
+        key = params.get('configId')
+        value = params.get('value')
+        if not isinstance(key, str) or not isinstance(value, str):
+            return None
+        purpose = 'main' if key == 'model' else key.removeprefix('model_')
+        if key != 'model' and (not key.startswith('model_') or purpose == 'main'):
+            return None
+        routes = self.session.routes
+        if purpose not in routes.source.selections:
+            return None
+        if value == 'loki-policy':
+            return purpose, None
+        if value.startswith('loki-pin:') and '/' not in value:
+            name = value.removeprefix('loki-pin:')
+            if name in routes.names(purpose):
+                return purpose, name
+            raise acps.TransportError('Unknown named connection', code=acps.INVALID_PARAMS)
+        return None
 
     def config_options(self) -> list:
         if not self._model_options:
@@ -548,6 +570,23 @@ class Worker:
             "currentValue": self._current_option_value,
             "options": copy.deepcopy(self._model_options),
         }]
+        routes = self.session.routes
+        for purpose, policy in routes.source.selections.items():
+            if not routes.source.named_connections:
+                break
+            names = routes.names(purpose)
+            status = routes.status(purpose, self.session.runtime_config)
+            choices = [{'value': 'loki-pin:' + name, 'name': routes.label(name)} for name in names]
+            current = ('loki-pin:' + routes.choices[purpose] if purpose in routes.pins else 'loki-policy')
+            if policy.candidates or policy.fallback:
+                choices.insert(0, {'value': 'loki-policy', 'name': 'Configured policy: ' + status})
+            if purpose == 'main':
+                options[0]['options'].extend(choices)
+                if 'main' in routes.choices:
+                    options[0]['currentValue'] = current
+            elif names:
+                options.append({'id': 'model_' + purpose, 'name': purpose.capitalize() + ' model',
+                                'category': 'other', 'type': 'select', 'currentValue': current, 'options': choices})
         reasoning_option = self._reasoning_config_option()
         if reasoning_option is not None:
             options.append(reasoning_option)
@@ -830,7 +869,21 @@ class Worker:
                 file=sys.stderr,
             )
 
-        if saved_descriptor is not None:
+        routes = self.session.routes
+        named = None
+        if not connections.explicit_api_base_configured(loki.CREDENTIALS):
+            try:
+                routes.restore(self.session.session_state)
+                named = routes.restored_main(saved_descriptor)
+                policy = routes.source.selections['main']
+                if saved_descriptor is None and (policy.candidates or policy.fallback):
+                    named = routes.resolve('main')
+                    connection_update = connections.connection_descriptor_from_config(named)
+                if named is not None:
+                    loki.validate_checkpoint_connection(named, self.session.transcript_items)
+            except ValueError as error:
+                raise acps.TransportError(str(error), code=acps.INVALID_PARAMS) from error
+        if saved_descriptor is not None and named is None:
             original_descriptor = saved_descriptor
             try:
                 saved_descriptor = connections.reconcile_connection_descriptor(
@@ -844,8 +897,12 @@ class Worker:
                 if saved_descriptor != original_descriptor:
                     connection_update = saved_descriptor
 
-        self._install_initial_choices(saved_descriptor)
-        if self._current_option_value != "loki-saved" and formats.has_active_checkpoint(self.session.transcript_items):
+        if named is None:
+            self._install_initial_choices(saved_descriptor)
+        else:
+            self.session.runtime_config = named
+            self._set_choices([self._disconnected_choice()], 'loki-disconnected')
+        if named is None and self._current_option_value != "loki-saved" and formats.has_active_checkpoint(self.session.transcript_items):
             # Do not persist retirement or a rejected refresh over the saved
             # origin, even if the chat can still open for viewing.
             connection_update = _UNCHANGED
@@ -853,7 +910,7 @@ class Worker:
             self._install_catalog_choices(discovered)
         runtime_config = self.session.runtime_config
         authorization_descriptor = None
-        if (self._current_option_value == "loki-saved"
+        if ((self._current_option_value == "loki-saved" or (named is not None and open_method != 'session/new'))
                 and runtime_config is not None):
             authorization_descriptor = (
                 connections.connection_descriptor_from_config(runtime_config))
@@ -922,6 +979,8 @@ class Worker:
                 loki.mark_chat_log_dirty()
             else:
                 loki.set_session_connection(pending.connection_update)
+                if 'main' in self.session.routes.choices:
+                    loki.remember_routes()
             loki.save_chat_log()
         # ACP load reconstructs the client's view; resume reconstructs only
         # the agent's context and must not emit historical session updates.
@@ -960,6 +1019,13 @@ class Worker:
 
     def set_config_option(self, params: dict) -> dict:
         config_id = params.get("configId")
+        route = self._route_option(params)
+        if route is not None:
+            try:
+                loki.select_connection(*route)
+            except (OSError, ValueError) as error:
+                raise acps.TransportError(str(error), code=acps.INVALID_PARAMS) from error
+            return {"configOptions": self.config_options()}
         if config_id in ["thinking_mode", "thinking_budget", "reasoning_retention", "reasoning_traces"]:
             available = next((option for option in self.config_options() if option["id"] == config_id), None)
             value = params.get("value")
@@ -1012,6 +1078,7 @@ class Worker:
             loki.apply_runtime_config(config)
 
         self._current_option_value = value
+        loki.remember_routes(manual=True)
         descriptor = loki.active_connection_descriptor()
         if descriptor is not None:
             loki.set_session_connection(descriptor)

@@ -66,6 +66,8 @@ async def _serve_connected_runtime(runtime, write, *, allow_abstract_unix=False)
             configuration = await settings.load_settings(strict=True)
             configuration.check_routing(session.credential_authority)
             session.compaction_settings = configuration.compaction
+            session.routes = loki.selections.Routes(
+                configuration, loki.CREDENTIALS.credential_refs() if loki.CREDENTIALS is not None else frozenset())
             loki.configure_tool_hook_pipeline(configuration)
         except settings.SettingsError as error:
             print(

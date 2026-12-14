@@ -1325,7 +1325,7 @@ class WorkerStartupCleanupTests(unittest.IsolatedAsyncioTestCase):
                     mock.patch.object(loki, '_DEFAULT_SESSION', loki._DEFAULT_SESSION), \
                     mock.patch.object(loki, 'apply_runtime_config'), \
                     mock.patch.object(loki, 'configure_tool_hook_pipeline'), \
-                    mock.patch.object(settings, 'load_settings', new=mock.AsyncMock()):
+                    mock.patch.object(settings, 'load_settings', return_value=settings.Settings()):
                 with self.assertRaises(BrokenPipeError) as caught:
                     await acp_worker_main._serve_connected_runtime(
                         runtime, mock.Mock(side_effect=failure))

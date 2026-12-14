@@ -1184,6 +1184,37 @@ async def _numbered_choice_async(modal, header, rows, prompt):
             return rows[index - 1][0]
 
 
+async def _model_command(command, session):
+    routes = current_session().routes
+    policies = routes.source.selections
+    args = command.split()[1:]
+    if args == ['status']:
+        for purpose in policies:
+            _print_text_line(f'{purpose}: ', routes.status(purpose, current_config()), multiline=False)
+        return
+    if args == ['export']:
+        terminal.write_text(_core.selections.export_connection(current_config()), multiline=True)
+        print()
+        return
+    if len(args) == 2 and args[0] == 'reset' and args[1] in policies:
+        purpose = args[1]
+        name = None
+    elif len(args) == 1 and args[0] in policies:
+        purpose = args[0]
+        rows = [(key, routes.label(key)) for key in routes.names(purpose)]
+        rows.append(('', 'Use configured policy'))
+        async with session.modal() as modal:
+            name = await _numbered_choice_async(modal, f'Connections for {purpose}:', rows,
+                                                'Connection number (empty cancels): ')
+        if name is None:
+            return
+    else:
+        raise ValueError('Use /model [status|export|[reset] ' + '|'.join(policies) + ']')
+    _core.select_connection(purpose, name or None)
+    _print_text_line(f'{purpose}: ', current_session().routes.status(purpose, current_config()), multiline=False)
+    _report_unavailable_reasoning_preference()
+
+
 def parse_ask_answer(text, labels, *, multi_select=False):
     """Classify one dialog answer against the offered labels.
 
@@ -1468,10 +1499,15 @@ async def async_main(args, configuration: settings.Settings) -> int:
     if shell_cwd is not None:
         current_session().workspace_cwd = shell_cwd
     current_session().compaction_settings = configuration.compaction
+    references = _core.CREDENTIALS.credential_refs() if _core.CREDENTIALS is not None else frozenset()
+    routes = _core.selections.Routes(configuration, references)
+    current_session().routes = routes
+    use_policy = (configuration.selections['main'] != settings.SelectionPolicy()
+                  and not explicit_api_base_configured(_core.CREDENTIALS))
 
     if headless:
         try:
-            apply_runtime_config(build_config_from_env(
+            apply_runtime_config(routes.resolve('main') if use_policy else build_config_from_env(
                 credentials=_core.CREDENTIALS))
         except (protocols.ProtocolError, ValueError) as e:
             _print_text_line(
@@ -1560,11 +1596,12 @@ async def async_main(args, configuration: settings.Settings) -> int:
                 config = build_config_from_env(credentials=_core.CREDENTIALS)
             else:
                 descriptor = connection_from_session_state(saved_state)
-                if descriptor is None:
-                    config = make_runtime_config(
-                        "http://dummy.invalid/v1", protocols.DUMMY,
-                        model="dummy")
-                else:
+                routes.restore(saved_state)
+                config = routes.restored_main(descriptor)
+                if config is None and descriptor is None:
+                    config = (routes.resolve('main') if use_policy else make_runtime_config(
+                        "http://dummy.invalid/v1", protocols.DUMMY, model="dummy"))
+                elif config is None:
                     try:
                         refreshed_descriptor = (
                             await _core.refresh_connection_descriptor_async(
@@ -1579,6 +1616,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                         raise
                     config = config_from_connection_descriptor(
                         refreshed_descriptor, _core.CREDENTIALS)
+                if loaded_chat is not None and config.chat_provider.kind != protocols.DUMMY:
                     _core.validate_checkpoint_connection(config, resume_events)
                     confirmed = await confirm_saved_connection_async(
                         config, session,
@@ -1598,6 +1636,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                   "LOKI_* configuration.", file=sys.stderr)
             sys.stderr.flush()
             current_session().runtime_config = None
+            current_session().routes = _core.selections.Routes(configuration, _core.CREDENTIALS.credential_refs())
             refreshed_descriptor = None
             config = None
 
@@ -1626,6 +1665,10 @@ async def async_main(args, configuration: settings.Settings) -> int:
             load_chat_log(
                 resolved_log_filename, loaded_chat,
                 apply_shell_cwd=shell_cwd is None)
+            if config is not None and 'main' in routes.choices and 'connection' not in saved_state:
+                set_session_connection(active_connection_descriptor())
+                _core.remember_routes()
+                save_chat_log()
             if discard_saved_connection:
                 current_session().session_state.pop("connection", None)
                 mark_chat_log_dirty()
@@ -1640,6 +1683,8 @@ async def async_main(args, configuration: settings.Settings) -> int:
             ).write(current_transcript())
         else:
             new_chat_log(new_chat_log_path())
+            if config is not None and routes.choices:
+                _core.remember_routes()
 
         # The staged-images list is shared with the immediate /queue command
         # (see _QueuedInputs); the loop keeps using this local name.
@@ -1745,6 +1790,14 @@ async def async_main(args, configuration: settings.Settings) -> int:
                 case _ if command_text == '/mcp' or command_text.startswith('/mcp '):
                     await _run_mcp_command(command_text, session.reader)
                     continue
+                case _ if command_text.split(maxsplit=1)[:1] == ['/model'] and command_text != '/model':
+                    try:
+                        await _model_command(command_text, session)
+                    except KeyboardInterrupt:
+                        print('Model selection cancelled.', file=sys.stderr)
+                    except (ValueError, OSError, authentications.CredentialError) as error:
+                        _print_text_line('Model selection: ', error, file=sys.stderr, multiline=False)
+                    continue
                 case '/model':
                     explicit_option = explicit_connection_option(_core.CREDENTIALS)
                     async with session.modal() as modal:
@@ -1792,6 +1845,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                                         )
                                         selected_label = selected_model
                                         selected_via = ""
+                                    _core.remember_routes(manual=True)
                                     descriptor = active_connection_descriptor()
                                     if descriptor is not None:
                                         set_session_connection(descriptor)
@@ -1852,6 +1906,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                             file=sys.stderr, multiline=True)
                         sys.stderr.flush()
                         continue
+                    _core.remember_routes(manual=True)
                     descriptor = active_connection_descriptor()
                     if descriptor is not None:
                         set_session_connection(descriptor)

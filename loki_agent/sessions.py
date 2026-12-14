@@ -16,6 +16,7 @@ from typing import Any, TYPE_CHECKING
 
 from .response_headers import Store
 from .settings import CompactionSettings
+from .selections import Routes
 from .lifetimes import finish_cleanup
 
 if TYPE_CHECKING:
@@ -63,6 +64,7 @@ class Session:
 
     # RuntimeConfig, or None before startup config is applied.
     runtime_config: Any = None
+    routes: Routes = field(default_factory=Routes, kw_only=True)
     # Both ordinary replies and explicit compaction can add checkpoints. Borrow
     # the user's startup policy across model changes and transcript replacement;
     # neither a connection descriptor nor saved session_state grants permission.

@@ -25,7 +25,7 @@ import stat
 from dataclasses import replace
 from functools import partial
 
-from . import connections
+from . import connections, selections
 from . import compactions
 from . import diagnostics
 from . import google_subscriptions
@@ -3172,3 +3172,52 @@ def connection_from_session_state(state: dict) -> ConnectionDescriptor | None:
 def set_session_connection(descriptor: ConnectionDescriptor):
     current_state()["connection"] = descriptor.to_dict()
     mark_chat_log_dirty()
+
+
+def remember_routes(*, manual=False):
+    session = current_session()
+    if manual:
+        session.routes.manual_main()
+    snapshot = session.routes.snapshot()
+    if snapshot is None:
+        session.session_state.pop('model_selections', None)
+    else:
+        session.session_state['model_selections'] = snapshot
+    mark_chat_log_dirty()
+
+
+def publish_routes(routes):
+    """Publish a staged change only after validation and successful save.
+
+    Also recalculate main when it inherits the changed auxiliary selection.
+    No request, credential or approval is suspended across the commit.
+    """
+    session = current_session()
+    main = routes.resolve('main') if 'main' in routes.choices else session.runtime_config
+    state = dict(session.session_state)
+    if main is not session.runtime_config:
+        validate_checkpoint_connection(main, session.transcript_items)
+        state['connection'] = connections.connection_descriptor_from_config(main).to_dict()
+    snapshot = routes.snapshot()
+    if snapshot is None:
+        state.pop('model_selections', None)
+    else:
+        state['model_selections'] = snapshot
+
+    def install():
+        session.routes = routes
+        if main is not session.runtime_config:
+            session.runtime_config = main
+            session.latest_usage_attribution = None
+            session.context_snapshot(live=True)
+
+    if session.chat_log_path is None:
+        install()
+    else:
+        save_chat_log(session_state=state, on_published=install)
+
+
+def select_connection(purpose, name):
+    routes = current_session().routes.copy()
+    routes.select(purpose, name, current_config())
+    publish_routes(routes)
