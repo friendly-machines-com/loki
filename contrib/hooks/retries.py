@@ -33,6 +33,8 @@ def main():
     parser.add_argument("--overload-initial-delay", type=nonnegative_number, default=600.0)
     parser.add_argument("--multiplier", type=nonnegative_number, default=2.0)
     parser.add_argument("--max-delay", type=nonnegative_number, default=1800.0)
+    parser.add_argument('--fallback', action='store_true',
+                        help='prefer the next configured connection to waiting on a failed request')
     parser.add_argument("--max-retries", type=int,
                         help="optional retry limit; by default, keep retrying")
     args = parser.parse_args()
@@ -59,8 +61,16 @@ def main():
     # from prose, and do not use the built-in quick-retry flag: a user-selected
     # hook owns long-wait recovery, including overloads that flag excludes.
     context_overflow = code == "context_length_exceeded" or category == "context_window"
+    switches = payload.get('switch_count', 0) if args.fallback else 0
+    if type(switches) is not int or switches < 0:
+        parser.error('switch_count must be a nonnegative integer')
     if payload.get("event") == "turn_error" and not context_overflow and (
-            args.max_retries is None or count < args.max_retries):
+            args.max_retries is None or count + switches < args.max_retries):
+        if args.fallback:
+            if payload.get('fallback_available') is True:
+                result = {'action': 'fallback'}
+            print(json.dumps(result))
+            return
         delay = args.initial_delay
         # Provider prose is diagnostic text, not a stable error discriminator.
         # Classify using the current structured contract only; unclassified

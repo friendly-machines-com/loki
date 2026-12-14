@@ -1793,6 +1793,36 @@ async def run_tool_loop_async(
         reason = "Tool call not executed because the user cancelled the turn."
         return append_progress([_missing_tool_result(call, reason) for call in formats.pending_tool_calls(transcript_items)])
 
+    def switch_after_failure(failure):
+        nonlocal thinking, reasoning_effort, codex_turn_state, compaction_context, automatic_at
+        staged = recovery.pending_fallback
+        if (staged is None or cancel_check() or session is not current_session()
+                or session.routes is not sampling_routes or session.runtime_config is not sampling_config
+                or failure.get('retry_forbidden') or formats.pending_tool_calls(transcript_items)):
+            return False
+        try:
+            # Never reuse an already prepared body, request key, routing token
+            # or model-specific controls. Check the actual continuing history
+            # against the new wire before making a sticky session change.
+            target = staged.resolve('main')
+            controls = capture_turn_settings(target)
+            model_requests.sampling_payload(
+                transcript_items, advertised_tools, context=replace(_model_request_context(), config=target),
+                thinking=controls, reasoning_effort=controls.effort, stream=target.stream)
+            publish_routes(staged)
+        except (ValueError, OSError, authentications.CredentialError) as error:
+            print('Cannot switch model: ' + texts.escape_terminal_text(str(error), multiline=False), file=sys.stderr)
+            return False
+        recovery.switched()
+        thinking, reasoning_effort = controls, controls.effort
+        tool_loop_extra_context.update(thinking=thinking, reasoning_effort=reasoning_effort)
+        codex_turn_state = model_requests.CodexTurnState()
+        if compaction_context is not None:
+            compaction_context = replace(compaction_context, config=copy.deepcopy(target))
+        automatic_at = None
+        on_event(_switch_event('main', sampling_routes, staged, failure))
+        return True
+
     async def recover_failure(failure: dict, *, saved=False):
         # The same object was already available to prepared-request replay.
         # A terminal request decision is latched there; do not create/reset a
@@ -1811,6 +1841,8 @@ async def run_tool_loop_async(
                                             or getattr(failure.get("error"),
                                                        "output_started", False)),
                         response_saved=saved):
+                    return True
+                if switch_after_failure(failure):
                     return True
             except recoveries.Cancelled:
                 pass
@@ -1888,6 +1920,11 @@ async def run_tool_loop_async(
                 })
                 live_text_started = False
 
+        sampling_routes = session.routes
+        sampling_config = session.runtime_config
+        if recovery is not None:
+            recovery.sampling(partial(_recovery_options, 'main', sampling_routes, sampling_config,
+                                      can_switch=loop_count < max_loops and transcript_items is session.transcript_items))
         request_start = time.perf_counter()
         try:
             if stream_chat:
@@ -2507,6 +2544,27 @@ PLAN_TOOLS = EXPLORE_TOOLS | {
 TOOL_HOOK_PIPELINE = tool_runtime.ToolHookPipeline()
 
 
+def _recovery_options(purpose, routes, config, *, can_switch):
+    owner = routes.owner(purpose)
+    facts = {'purpose': purpose, 'connection': routes.choices.get(owner),
+             'model': config.model if config else None,
+             'provider': config.chat_provider.provider_id if config else None}
+    # A helper cannot switch an in-flight main turn, even indirectly when
+    # both inherit the same target. Only the settled main loop can do that.
+    if not can_switch or (purpose != 'main' and owner == routes.owner('main')):
+        return facts, None
+    return facts, routes.fallback(purpose, current_config())
+
+
+def _switch_event(purpose, before, after, failure):
+    reason = recoveries.failure_fields(failure)
+    code = reason.get('error_category') or reason.get('http_status') or reason['error_type']
+    previous = before.choices.get(before.owner(purpose))
+    detail = after.status(purpose, current_config())
+    message = f'{purpose}: switched from {previous} to {detail} ({code}).'
+    return {'type': 'model_switch', 'text': texts.escape_terminal_text(message, multiline=False)}
+
+
 def make_turn_recovery(cancel_event):
     """Select policy once for a terminal/ACP turn, not inside each retry.
 
@@ -3105,6 +3163,8 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
          "model": summary_context.config.model, "provider": summary_context.config.chat_provider.provider_id},
         cancel_event=cancel_event, file_observations=session.file_observations)
     recheck()
+    if recovery is not None:
+        recovery.sampling(partial(_recovery_options, 'compaction', routes, summary_context.config, can_switch=False))
     if operation == "remote_v2":
         checkpoint = await compactions.request_v2(
             context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery)

@@ -46,9 +46,12 @@ class RetryDecision:
     """
 
     delay_seconds: float | None
+    fallback: bool = False
 
     def __post_init__(self):
         delay = self.delay_seconds
+        if self.fallback and delay is not None:
+            raise ValueError('fallback cannot also retry a prepared request')
         if delay is None:
             return
         try:
@@ -67,9 +70,11 @@ class RetryDecision:
             return None
         if value == {"action": "finish"}:
             return cls(None)
+        if value == {'action': 'fallback'}:
+            return cls(None, fallback=True)
         if (set(value) != {"action", "delay_seconds"}
-                or value["action"] != "retry"):
-            raise ValueError("expected finish or retry with delay_seconds")
+                or value["action"] != "retry" or value["delay_seconds"] is None):
+            raise ValueError("expected finish, fallback or retry with delay_seconds")
         return cls(value["delay_seconds"])
 
 
@@ -206,6 +211,24 @@ class TurnRecovery:
         self._cancel_event = cancel_event
         self._retry_count = 0
         self._finished = False
+        self._switch_count = 0
+        self._route = None
+        self.pending_fallback = None
+
+    def sampling(self, route):
+        """Bind facts for this operation without resetting turn accounting.
+
+        Only an error needs to look for an alternative. A fallback returns
+        False to the prepared-body executor so it unwinds with the original
+        failure. The history owner then takes the staged selection, without
+        asking the hook again or reusing the failed provider's request.
+        """
+        self._route = route
+        self.pending_fallback = None
+
+    def switched(self):
+        self._switch_count += 1
+        self.pending_fallback = None
 
     @property
     def cancel_event(self):
@@ -219,7 +242,7 @@ class TurnRecovery:
     async def retry(self, failure, *, recovery_point="request_replay",
                     output_started=False, response_saved=False):
         self._check_cancelled()
-        if self._finished:
+        if self._finished or self.pending_fallback is not None:
             return False
         if failure["type"] not in MODEL_FAILURE_TYPES:
             raise ValueError("recovery requires a model failure")
@@ -237,6 +260,10 @@ class TurnRecovery:
             fields.update(recovery_point=recovery_point,
                           output_started=output_started,
                           response_saved=response_saved)
+            candidate = None
+            if self._route is not None:
+                facts, candidate = self._route()
+                fields.update(facts, fallback_available=candidate is not None, switch_count=self._switch_count)
             decision = await self._policy({
                 "event": "turn_error", "retry_count": self._retry_count,
                 **fields,
@@ -244,6 +271,9 @@ class TurnRecovery:
             self._check_cancelled()
             if not isinstance(decision, RetryDecision):
                 raise TypeError("recovery policy must return RetryDecision")
+            if decision.fallback and candidate is not None:
+                self.pending_fallback = candidate
+                return False
             if decision.delay_seconds is None:
                 self._finished = True
                 return False

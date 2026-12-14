@@ -301,6 +301,10 @@ class Worker:
             raise ExceptionGroup("Could not deliver compaction replies", errors)
 
     def _event_updates(self, event, state):
+        if event.get('type') == 'model_switch':
+            return [acp_events.agent_message_chunk(self.session_id, event['text'] + '\n'), {
+                'sessionId': self.session_id,
+                'update': {'sessionUpdate': 'config_option_update', 'configOptions': self.config_options()}}]
         if event.get("type") == "compaction_failed":
             event = {**event, "text": compactions.failure_text(event["error"])}
         return acp_events.map_event(self.session_id, event, state,

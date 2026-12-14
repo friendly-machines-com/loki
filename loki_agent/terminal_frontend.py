@@ -599,7 +599,10 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
     # Error branches reset attributes before emitting their final newline. That
     # prevents terminal scroll-fill from inheriting the red background.
     kind = event.get("type")
-    if kind == "max_loops":
+    if kind == 'model_switch':
+        _print_text_line('', event['text'], file=sys.stderr)
+        _redraw_status()
+    elif kind == "max_loops":
         print("\n[!] [Max Loop Limit Reached - Stopping Autonomous Execution]")
     elif kind == "api_error":
         terminal.set_background_color(ERROR_COLOR)

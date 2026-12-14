@@ -510,6 +510,34 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
                     context = payload.get("invocation", payload)
                     self.assertEqual(context["cwd"], self.session.shell_cwd)
 
+    async def test_fallback_reprojects_history_with_fresh_key_and_switches_once(self):
+        for stream in [False, True]:
+            with self.subTest(stream=stream):
+                first = await self.serve([{'status': 503, 'body': {'error': 'busy'}}], stream=stream)
+                original = connections.connection_descriptor_from_config(self.session.runtime_config)
+                second = await self.serve([{'body': {'choices': [{'message': {'role': 'assistant', 'content': 'ok'},
+                                                                'finish_reason': 'stop'}]}}])
+                endpoint = self.session.runtime_config.chat_provider.chat_url.removesuffix('/responses')
+                other = connections.make_runtime_config(endpoint, protocols.OPENAI_CHAT, model='backup')
+                config = settings.Settings(named_connections={
+                    'original': original, 'backup': connections.connection_descriptor_from_config(other)})
+                config.selections['main'] = settings.SelectionPolicy(['original', 'backup'])
+                self.session.routes = loki.selections.Routes(config)
+                self.session.runtime_config = self.session.routes.resolve('main')
+                events = []
+                pipeline = self.policy(['--fallback', '--max-retries', '1'])
+                with mock.patch.object(loki, 'TOOL_HOOK_PIPELINE', pipeline):
+                    result = await self.run_loop(stream_chat=stream, on_event=events.append)
+                self.assertEqual(result, 'ok')
+                self.assertEqual(len(first), 1)
+                self.assertEqual(len(second), 1)
+                self.assertIn('input', first[0]['body'])
+                self.assertIn('messages', second[0]['body'])
+                self.assertNotEqual(first[0]['headers'][b'idempotency-key'], second[0]['headers'][b'idempotency-key'])
+                self.assertEqual(self.session.model, 'backup')
+                self.assertEqual(sum(event['type'] == 'model_switch' for event in events), 1)
+                self.items[:] = [formats.message_item('user', 'work')]
+
     async def test_real_buffered_503_replays_prepared_body_and_key(self):
         requests = await self.serve([
             {"status": 503, "body": {"error": "unavailable"}},
