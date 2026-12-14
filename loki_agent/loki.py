@@ -1079,7 +1079,7 @@ def _handle_skill(args: dict) -> dict:
 async def _handle_webfetch_async(args: dict, extra_context=None) -> dict:
     context = extra_context or {}
     return tool_runtime.tool_result(True, await run_webfetch_async(
-        args['url'], args['prompt'], cancel_event=context.get('cancel_event'),
+        args['url'], args['prompt'], cancel_event=context.get('cancel_event'), on_switch=context.get('on_switch'),
         reasoning_effort=context.get('reasoning_effort', _UNSET),
         thinking=context.get('thinking')))
 
@@ -1737,7 +1737,7 @@ async def run_tool_loop_async(
             lambda started: compact_context_async(
                 cancel_event=cancel_event, thinking=thinking, context=compaction_context,
                 tools=compaction_tools, codex_turn_state=codex_turn_state, on_start=started,
-                recovery=None if automatic and after_answer else recovery, automatic=automatic),
+                recovery=None if automatic and after_answer else recovery, automatic=automatic, on_switch=on_event),
             on_event, automatic_at=percent, after_answer=after_answer)
         if automatic and (outcome["type"] != "compaction_completed" or "compaction_id" not in outcome):
             session.context_usage.compaction_finished(automatic=True, published=False)
@@ -1756,6 +1756,8 @@ async def run_tool_loop_async(
 
     tool_loop_extra_context["reasoning_effort"] = reasoning_effort
     tool_loop_extra_context["thinking"] = thinking
+    if recovery is not None:
+        tool_loop_extra_context['on_switch'] = on_event
     if cancel_event is not None:
         tool_loop_extra_context["cancel_event"] = cancel_event
     if ask_user is not None:
@@ -2177,7 +2179,7 @@ def _purpose_config(purpose):
 
 
 async def run_toolless_completion_async(
-        transcript_items: list, cancel_check=None,
+        transcript_items: list, cancel_check=None, recovery=None,
         reasoning_effort=_UNSET,
         thinking: model_requests.TurnThinkingSettings | None = None) -> str:
     # Tool helpers such as WebFetch may run inside an outer user turn, but
@@ -2194,6 +2196,9 @@ async def run_toolless_completion_async(
     if reasoning_effort is _UNSET:
         reasoning_effort = thinking.effort
     kwargs = {}
+    if recovery is not None:
+        recovery.sampling(partial(_recovery_options, 'webfetch', current_session().routes, config, can_switch=True))
+        kwargs['recovery'] = recovery
     if config is not current_config():
         kwargs['context'] = replace(_model_request_context(), config=config)
     if cancel_check is not None:
@@ -2488,15 +2493,29 @@ def run_skill(skill: str, args: str | None = None) -> str:
 
 async def run_webfetch_async(
         url: str, prompt: str,
-        cancel_event: asyncio.Event | None = None,
+        cancel_event: asyncio.Event | None = None, *, on_switch=None,
         reasoning_effort=_UNSET,
         thinking: model_requests.TurnThinkingSettings | None = None) -> str:
     # The web backend owns retrieval/presentation; this adapter supplies only
     # the distinct tool-less inference turn and the existing process cache.
     async def complete(messages, cancel_check=None):
-        return await run_toolless_completion_async(
-            messages, cancel_check=cancel_check,
-            reasoning_effort=reasoning_effort, thinking=thinking)
+        # Never refetch the URL during a model retry. Only a separately
+        # configured helper opts in; it must not finish the parent's recovery.
+        recovery = None
+        if on_switch is not None and cancel_event is not None:
+            _purpose_config('webfetch')
+            routes = current_session().routes
+            if routes.source.named_connections and routes.owner('webfetch') != routes.owner('main'):
+                recovery = make_turn_recovery(cancel_event)
+        while True:
+            routes = current_session().routes
+            try:
+                return await run_toolless_completion_async(
+                    messages, cancel_check=cancel_check, recovery=recovery,
+                    reasoning_effort=reasoning_effort, thinking=thinking)
+            except (protocols.ProtocolError, model_requests.ApiError, OSError) as error:
+                if not _switch_helper('webfetch', routes, recovery, error, on_switch):
+                    raise
 
     return await web_tools.run_webfetch_async(
         url, prompt, cache=_webfetch_cache, complete=complete,
@@ -2554,6 +2573,28 @@ def _recovery_options(purpose, routes, config, *, can_switch):
     if not can_switch or (purpose != 'main' and owner == routes.owner('main')):
         return facts, None
     return facts, routes.fallback(purpose, current_config())
+
+
+def _switch_helper(purpose, routes, recovery, error, on_switch):
+    if recovery is None or recovery.pending_fallback is None:
+        return False
+    session = current_session()
+    if (recovery.cancel_event.is_set() or not session.active or session.routes is not routes
+            or routes.owner(purpose) == routes.owner('main')):
+        return False
+    staged = recovery.pending_fallback
+    target = staged.resolve(purpose, session.runtime_config)
+    if purpose == 'compaction':
+        validate_checkpoint_connection(target, session.transcript_items)
+    capture_turn_settings(target)
+    publish_routes(staged)
+    recovery.switched()
+    notice = _switch_event(purpose, routes, staged, model_requests.failure_event(error))
+    if on_switch is not None:
+        on_switch(notice)
+    else:
+        print(notice['text'], file=sys.stderr, flush=True)
+    return True
 
 
 def _switch_event(purpose, before, after, failure):
@@ -3058,7 +3099,7 @@ def save_chat_log(*, events=None, session_state=None, on_published=None):
 
 async def compact_context_async(*, cancel_event, thinking=None, allowed=None, allow_ask=False,
                                 context=None, tools=None, codex_turn_state=None, on_start=None, recovery=None,
-                                automatic=False):
+                                automatic=False, on_switch=None):
     """Shared operation; the existing turn/idle task retains execution.
 
     Ordinary tool turns append responses before dispatch and ordinary clean saves
@@ -3154,17 +3195,21 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
     compaction_id = on_start() if on_start is not None else None
     if not save_chat_log(events=archive):
         raise compactions.CompactionError("The conversation could not be saved; context was not compacted.")
-    await pipeline.prepare_compaction(
-        {"event": "pre_compact", "operation": operation, "conversation_id": identity,
-         "trigger": "automatic" if automatic else "manual",
-         # Preserve the log's opaque key AND its lookup context: a configured
-         # hook cwd need not be Loki's fixed process cwd. Do not absolutize it.
-         "chat_log_path": path, "chat_log_cwd": STARTUP_CWD,
-         "model": summary_context.config.model, "provider": summary_context.config.chat_provider.provider_id},
-        cancel_event=cancel_event, file_observations=session.file_observations)
-    recheck()
-    if recovery is not None:
-        recovery.sampling(partial(_recovery_options, 'compaction', routes, summary_context.config, can_switch=False))
+
+    async def admit_target():
+        await pipeline.prepare_compaction(
+            {"event": "pre_compact", "operation": operation, "conversation_id": identity,
+             "trigger": "automatic" if automatic else "manual",
+             # Preserve the log's opaque key AND its lookup context: a configured
+             # hook cwd need not be Loki's fixed process cwd. Do not absolutize it.
+             "chat_log_path": path, "chat_log_cwd": STARTUP_CWD,
+             "model": summary_context.config.model, "provider": summary_context.config.chat_provider.provider_id},
+            cancel_event=cancel_event, file_observations=session.file_observations)
+        recheck()
+        if recovery is not None:
+            recovery.sampling(partial(_recovery_options, 'compaction', routes, summary_context.config, can_switch=operation == "client_summary"))
+
+    await admit_target()
     if operation == "remote_v2":
         checkpoint = await compactions.request_v2(
             context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery)
@@ -3173,10 +3218,25 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
         context.config.chat_provider.streaming_chat_payload(window, tools, context.config.model)
     else:
         # The text producer checks both projections while measuring progress.
-        window = await compactions.request_summary(
-            context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery,
-            compaction_id=compaction_id, recheck=recheck, summary_context=summary_context,
-            summary_thinking=summary_thinking)
+        while True:
+            try:
+                window = await compactions.request_summary(
+                    context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery,
+                    compaction_id=compaction_id, recheck=recheck, summary_context=summary_context,
+                    summary_thinking=summary_thinking)
+                break
+            except (protocols.ProtocolError, model_requests.ApiError, OSError) as error:
+                recheck()
+                if not _switch_helper('compaction', routes, recovery, error, on_switch):
+                    raise
+                # A switch is a new projection, not replay of the approved
+                # body. Recheck the new target before sending any history.
+                routes = session.routes
+                target = routes.resolve('compaction', original_config)
+                summary_context = replace(context, config=copy.deepcopy(target))
+                summary_thinking = capture_turn_settings(target)
+                codex_turn_state = model_requests.CodexTurnState()
+                await admit_target()
     record = formats.context_replace_event(window)
     summary = formats.CompactionSummary.from_window(record["events"])
     candidate = archive + [record]

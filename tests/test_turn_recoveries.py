@@ -538,6 +538,29 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
                 self.assertEqual(sum(event['type'] == 'model_switch' for event in events), 1)
                 self.items[:] = [formats.message_item('user', 'work')]
 
+    async def test_webfetch_fallback_keeps_the_parent_and_does_not_repeat_retrieval(self):
+        failed = await self.serve([{'status': 503, 'body': {'error': 'busy'}}])
+        helper = connections.connection_descriptor_from_config(self.session.runtime_config)
+        succeeded = await self.serve([{'body': response()}])
+        main = self.session.runtime_config
+        config = settings.Settings(named_connections={'reader': helper})
+        config.selections['auxiliary'] = settings.SelectionPolicy(['reader'], fallback='main')
+        self.session.routes = loki.selections.Routes(config)
+        events = []
+        url = 'https://page.example'
+        page = {'status': 200, 'contentType': 'text/plain', 'content': 'sample', 'finalUrl': url}
+        with mock.patch.object(loki, 'TOOL_HOOK_PIPELINE', self.policy(['--fallback'])), \
+                mock.patch.object(loki, '_webfetch_cache', {}), \
+                mock.patch.object(loki.web_tools, '_fetch_url_async', return_value=page) as fetch:
+            answer = await loki.run_webfetch_async(url, 'read', asyncio.Event(), on_switch=events.append)
+        self.assertIn('done', answer)
+        fetch.assert_awaited_once()
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(len(succeeded), 1)
+        self.assertEqual(events[0]['type'], 'model_switch')
+        self.assertIs(self.session.runtime_config, main)
+        self.assertIs(self.session.routes.resolve('explore', main), main)
+
     async def test_real_buffered_503_replays_prepared_body_and_key(self):
         requests = await self.serve([
             {"status": 503, "body": {"error": "unavailable"}},

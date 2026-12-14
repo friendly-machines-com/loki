@@ -364,6 +364,30 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.kwargs['context'].config for call in project.call_args_list], [main, main])
         self.assertIs(self.session.runtime_config, main)
 
+    async def test_switching_text_summary_rechecks_gate_without_switching_main(self):
+        self.select_chat(formats.OPENAI_CHAT)
+        main = self.session.runtime_config
+        helper = connections.make_runtime_config('https://summary.test/v1', formats.OPENAI_CHAT, model='brief')
+        configuration = settings.Settings(named_connections={'short': connections.connection_descriptor_from_config(helper)})
+        configuration.selections['compaction'] = settings.SelectionPolicy(['short'], fallback='main')
+        self.session.routes = loki.selections.Routes(configuration)
+        policy = mock.AsyncMock(return_value=recoveries.RetryDecision.from_output({'action': 'fallback'}))
+        events = []
+        answers = [http_client.HttpResponse(helper.chat_provider.chat_url, 503, 'Busy', {}, b'{}'),
+                   http_client.HttpResponse(main.chat_provider.chat_url, 200, 'OK', {},
+                                            json.dumps(self.chat_reply('<summary>short</summary>')).encode())]
+        with mock.patch.object(http_client, 'async_http_request', side_effect=answers) as post, \
+                mock.patch.object(self.pipeline, 'prepare_compaction', new=mock.AsyncMock()) as gate:
+            summary = await loki.compact_context_async(cancel_event=self.event, tools=[], on_switch=events.append,
+                                                       recovery=recoveries.TurnRecovery(policy, self.event))
+        self.assertEqual(summary.text, 'short')
+        self.assertEqual([call.args[1] for call in post.await_args_list], [helper.chat_provider.chat_url, main.chat_provider.chat_url])
+        self.assertEqual([call.args[0]['model'] for call in gate.await_args_list], ['brief', main.model])
+        self.assertEqual(events[0]['type'], 'model_switch')
+        self.assertIs(self.session.runtime_config, main)
+        policy.assert_awaited_once()
+        self.assertEqual(policy.await_args.args[0]['purpose'], 'compaction')
+
     async def test_text_selection_storage_recompaction_and_model_switch(self):
         raw = " \n<summary>keep this fact</summary>\n"
         for kind, body in [
