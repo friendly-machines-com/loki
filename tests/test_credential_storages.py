@@ -13,7 +13,7 @@ from unittest import mock
 from process_lifecycle_fixtures import observe_fixture, running_fixture_task
 from loki_agent import authentications
 from loki_agent import private_files
-from loki_agent import credential_storages
+from loki_agent import credential_storages, credential_supervisors, credentials
 from loki_agent import file_locks
 from loki_agent import paths
 from loki_agent import windows_api
@@ -578,6 +578,9 @@ print('relative private store validated')
 
         stored = self.storage.load_openai_subscription()
         self.assertEqual(stored.state, "refreshing")
+        supervisor = credential_supervisors.CredentialSupervisor(credentials.CredentialStore({}), self.storage)
+        await supervisor.prepare_startup()
+        self.assertFalse(supervisor.inventory.has_ref(authentications.CredentialRef.openai_subscription()))
         replayed = False
 
         async def must_not_refresh(_value):
@@ -591,6 +594,41 @@ print('relative private store validated')
                 refresh=must_not_refresh,
             )
         self.assertFalse(replayed)
+
+    async def test_startup_waits_for_openai_and_delegates_the_refreshed_login(self):
+        current = (await self.storage.store_openai_login(tokens())).tokens
+        other = self.enterContext(closing(credential_storages.JsonCredentialStorage(self.directory)))
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def refresh(_value):
+            started.set()
+            await release.wait()
+            return authentications.RefreshResult('access-b', 'refresh-b')
+
+        async with running_fixture_task(self.storage.rotate_openai_subscription(current, refresh)) as rotation:
+            await observe_fixture(started.wait(), rotation)
+            supervisor = credential_supervisors.CredentialSupervisor(credentials.CredentialStore({}), other)
+            self.assertTrue(supervisor.startup_pending)
+            waiting = asyncio.Event()
+            original = file_locks.try_lock_exclusive
+
+            def observe(token):
+                try:
+                    original(token)
+                except BlockingIOError:
+                    waiting.set()
+                    raise
+
+            with mock.patch.object(file_locks, 'try_lock_exclusive', observe):
+                async with running_fixture_task(supervisor.prepare_startup()) as startup:
+                    await observe_fixture(waiting.wait(), startup, rotation)
+                    release.set()
+                    await asyncio.gather(startup, rotation)
+        ref = authentications.CredentialRef.openai_subscription()
+        self.assertTrue(supervisor.inventory.has_ref(ref))
+        lease = await supervisor.broker.lease(ref, authentications.OPENAI_CHATGPT_RESPONSES_URL)
+        self.assertEqual(lease.value, 'access-b')
 
     async def test_two_instances_send_only_one_rotation(self):
         first = credential_storages.JsonCredentialStorage(

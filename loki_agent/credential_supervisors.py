@@ -38,31 +38,20 @@ class CredentialSupervisor:
         self.storage = storage
         self._inventory = None
         self._startup_lock = asyncio.Lock()
-        stored_anthropic = None
+        stored_openai = stored_anthropic = stored_google = None
         if storage is not None:
             # This must happen before a runtime starts.  Even an empty
             # credential directory has to exist when Linux establishes the
             # runtime's cover mount; creating it after that point would expose
             # a later login file in an already-running runtime.
             storage.ensure_directory()
-            stored = storage.load_openai_subscription()
-            if (stored is not None
-                    and stored.state == "active"
-                    and stored.tokens is not None):
-                self.broker.install_openai_subscription(
-                    stored.tokens,
-                    rotate=storage.rotate_openai_subscription,
-                )
+            stored_openai = storage.load_openai_subscription()
             stored_anthropic = storage.load_anthropic_subscription(strict=False)
-        stored_google = self._load_google_ai()
+            if google_subscriptions.OAUTH_CLIENT_ID is not None:
+                stored_google = storage.load_google_ai_subscription(strict=False)
         if not any(stored is not None and stored.state == "refreshing"
-                   for stored in [stored_anthropic, stored_google]):
-            self._finish_startup(stored_anthropic, stored_google)
-
-    def _load_google_ai(self):
-        if self.storage is not None and google_subscriptions.OAUTH_CLIENT_ID is not None:
-            return self.storage.load_google_ai_subscription(strict=False)
-        return None
+                   for stored in [stored_openai, stored_anthropic, stored_google]):
+            self._finish_startup(stored_openai, stored_anthropic, stored_google)
 
     @property
     def startup_pending(self) -> bool:
@@ -83,13 +72,16 @@ class CredentialSupervisor:
         if self.startup_pending:
             async with self._startup_lock:
                 if self.startup_pending:
+                    stored_openai = await self.storage.wait_for_openai_refresh()
                     stored_anthropic = await self.storage.wait_for_anthropic_refresh()
-                    stored_google = self._load_google_ai()
-                    if stored_google is not None and stored_google.state == "refreshing":
+                    stored_google = None
+                    if google_subscriptions.OAUTH_CLIENT_ID is not None:
                         stored_google = await self.storage.wait_for_google_ai_refresh()
-                    self._finish_startup(stored_anthropic, stored_google)
+                    self._finish_startup(stored_openai, stored_anthropic, stored_google)
 
-    def _finish_startup(self, stored_anthropic, stored_google):
+    def _finish_startup(self, stored_openai, stored_anthropic, stored_google):
+        if stored_openai is not None and stored_openai.state == "active" and stored_openai.tokens is not None:
+            self.broker.install_openai_subscription(stored_openai.tokens, rotate=self.storage.rotate_openai_subscription)
         if (stored_anthropic is not None
                 and stored_anthropic.state == "active"
                 and stored_anthropic.tokens is not None):

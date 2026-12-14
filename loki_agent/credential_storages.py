@@ -983,24 +983,29 @@ class JsonCredentialStorage:
                 raise
             return None
 
+    async def wait_for_openai_refresh(self):
+        return await self._wait_for_refresh(OPENAI_REFRESH_LOCK, self.load_openai_subscription)
+
     async def wait_for_anthropic_refresh(self):
-        return await self._wait_for_bound_refresh(ANTHROPIC_REFRESH_LOCK, self.load_anthropic_subscription)
+        return await self._wait_for_refresh(ANTHROPIC_REFRESH_LOCK, lambda: self.load_anthropic_subscription(strict=False))
 
     async def wait_for_google_ai_refresh(self):
-        return await self._wait_for_bound_refresh(GOOGLE_AI_REFRESH_LOCK, self.load_google_ai_subscription)
+        return await self._wait_for_refresh(GOOGLE_AI_REFRESH_LOCK, lambda: self.load_google_ai_subscription(strict=False))
 
-    async def _wait_for_bound_refresh(self, lock, load):
+    async def _wait_for_refresh(self, lock, load):
         """Read a live refresh's result, never recover or replay an orphan."""
         stored = None
 
         def still_refreshing():
             nonlocal stored
-            stored = load(strict=False)
+            stored = load()
             return stored is not None and stored.state == "refreshing"
 
+        if not still_refreshing():
+            return stored
         async with self._locked_file(lock, wait_while=still_refreshing) as directory_fd:
             if directory_fd is not None:
-                stored = load(strict=False)
+                stored = load()
         return stored
 
     async def store_anthropic_login(self, tokens):
