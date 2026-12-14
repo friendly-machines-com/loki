@@ -348,6 +348,22 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
     def chat_reply(text):
         return {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
 
+    async def test_text_summary_uses_helper_but_measures_the_continuing_main_projection(self):
+        self.select_chat(formats.OPENAI_CHAT)
+        main = self.session.runtime_config
+        helper = connections.make_runtime_config('https://summary.test/v1', formats.ANTHROPIC_MESSAGES, model='brief')
+        configuration = settings.Settings(named_connections={'short': connections.connection_descriptor_from_config(helper)})
+        configuration.selections['compaction'] = settings.SelectionPolicy(['short'])
+        self.session.routes = loki.selections.Routes(configuration)
+        turn = formats.DecodedTurn([formats.message_item('assistant', '<summary>short</summary>')])
+        with mock.patch.object(model_requests, 'async_chat_completion', return_value=turn) as sample, \
+                mock.patch.object(model_requests, 'sampling_payload', wraps=model_requests.sampling_payload) as project:
+            summary = await loki.compact_context_async(cancel_event=self.event, tools=[])
+        self.assertEqual(summary.text, 'short')
+        self.assertEqual(sample.await_args.kwargs['context'].config.model, 'brief')
+        self.assertEqual([call.kwargs['context'].config for call in project.call_args_list], [main, main])
+        self.assertIs(self.session.runtime_config, main)
+
     async def test_text_selection_storage_recompaction_and_model_switch(self):
         raw = " \n<summary>keep this fact</summary>\n"
         for kind, body in [

@@ -426,7 +426,7 @@ def _summary_window(active, latest, summary):
 
 
 async def request_summary(context, active, tools, thinking, cancel_check, *, codex_turn_state,
-                          recovery, compaction_id, recheck):
+                          recovery, compaction_id, recheck, summary_context=None, summary_thinking=None):
     """Borrow ordinary inference, not the tool loop or a new logical turn.
 
     A smaller *projected* body demonstrates progress, not token fit. Comparing
@@ -434,7 +434,14 @@ async def request_summary(context, active, tools, thinking, cancel_check, *, cod
     never reached the provider. Check the original projection first so a cut
     cannot bypass an incompatible checkpoint or unsupported content.
     """
-    provider = context.config.chat_provider
+    # The summarizer must accept its actual input, but only the projection
+    # sent to the continuing main conversation measures useful reduction.
+    if summary_context is None:
+        summary_context = context
+        summary_thinking = thinking
+    provider = summary_context.config.chat_provider
+    if provider.provider_id == models.OPENAI_SUBSCRIPTION_PROVIDER_ID:
+        _require_subscription(summary_context)
     latest = _latest_user(active)
 
     def size(events):
@@ -455,8 +462,8 @@ async def request_summary(context, active, tools, thinking, cancel_check, *, cod
         # bypasses the tool loop and _summary_reply rejects any returned call.
         try:
             turn = await model_requests.async_chat_completion(
-                prefix + [prompt], tools, context=context, thinking=thinking,
-                reasoning_effort=thinking.effort, cancel_check=cancel_check, codex_turn_state=codex_turn_state,
+                prefix + [prompt], tools, context=summary_context, thinking=summary_thinking,
+                reasoning_effort=summary_thinking.effort, cancel_check=cancel_check, codex_turn_state=codex_turn_state,
                 recovery=recovery, for_summary=True)
             recheck()
             if provider.kind == formats.ANTHROPIC_MESSAGES and turn.metadata.get("stop_reason") == "model_context_window_exceeded":

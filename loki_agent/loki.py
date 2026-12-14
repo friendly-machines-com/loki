@@ -3052,6 +3052,21 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
     authority = context.credential_authority
     pipeline = TOOL_HOOK_PIPELINE
     thinking = thinking if thinking is not None else capture_turn_settings()
+    # Native checkpoints never leave their origin. For text only, borrow a
+    # distinct inference context without changing the owner of the archive.
+    summary_context = context
+    summary_thinking = thinking
+    if operation == 'client_summary':
+        try:
+            target = _purpose_config('compaction')
+            if target is not original_config:
+                validate_checkpoint_connection(target, active)
+                summary_context = replace(context, config=copy.deepcopy(target))
+                summary_thinking = capture_turn_settings(target)
+                codex_turn_state = model_requests.CodexTurnState()
+        except ValueError as error:
+            raise compactions.CompactionError(str(error)) from error
+    routes = session.routes
     if tools is None:
         registry = _capture_tool_registry(session, allowed, get_tool_loop_extra_context(active)["inhibit_edits"])
         tools = offered_tools(allowed, allow_ask=allow_ask, registry=registry)
@@ -3071,6 +3086,8 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
         if (current_session() is not session or session.conversation_id != identity
                 or session.chat_log_path != path or session.transcript_items is not archive or len(archive) != length
                 or session.runtime_config is not original_config or original_config != context.config
+                or session.routes is not routes
+                or (summary_context is not context and target != summary_context.config)
                 or session.compaction_settings != context.compaction_settings
                 or session.credential_authority is not authority or formats.active_events(archive) != active):
             raise compactions.CompactionError("The conversation or selected model changed; context was not compacted.")
@@ -3085,7 +3102,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
          # Preserve the log's opaque key AND its lookup context: a configured
          # hook cwd need not be Loki's fixed process cwd. Do not absolutize it.
          "chat_log_path": path, "chat_log_cwd": STARTUP_CWD,
-         "model": context.config.model, "provider": context.config.chat_provider.provider_id},
+         "model": summary_context.config.model, "provider": summary_context.config.chat_provider.provider_id},
         cancel_event=cancel_event, file_observations=session.file_observations)
     recheck()
     if operation == "remote_v2":
@@ -3098,7 +3115,8 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
         # The text producer checks both projections while measuring progress.
         window = await compactions.request_summary(
             context, active, tools, thinking, cancelled, codex_turn_state=codex_turn_state, recovery=recovery,
-            compaction_id=compaction_id, recheck=recheck)
+            compaction_id=compaction_id, recheck=recheck, summary_context=summary_context,
+            summary_thinking=summary_thinking)
     record = formats.context_replace_event(window)
     summary = formats.CompactionSummary.from_window(record["events"])
     candidate = archive + [record]
