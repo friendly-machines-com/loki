@@ -908,35 +908,33 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved, self.before + [newer])
 
     async def test_ordinary_saves_cannot_interleave_the_revision_check_and_replace(self):
-        path = self.session.chat_log_path
-        loki.mark_chat_log_dirty()
-        self.assertTrue(loki.save_chat_log())
-        other = Session(shell_cwd=self.session.shell_cwd, response_headers=self.session.response_headers)
-        with mock.patch.object(loki, "_DEFAULT_SESSION", other):
-            loki.load_chat_log(path)
-            other.transcript_items.append(formats.message_item("user", "second writer"))
-            loki.mark_chat_log_dirty()
-        self.session.transcript_items.append(formats.message_item("user", "first writer"))
         loki.mark_chat_log_dirty()
         replace_at = loki.files.private_files.replace_at
-        competing = []
 
         def publish(directory, temporary, name, **kwargs):
-            if not competing:
-                competing.append(True)
-                with mock.patch.object(loki, "_DEFAULT_SESSION", other):
-                    competing.append(loki.save_chat_log())
+            # A second synchronous save of this file would wait for us. Probe
+            # its lock without waiting at the actual replacement boundary.
+            with savefiles.file_locks.locked_at(directory, name + '.lock', wait=False) as acquired:
+                self.assertFalse(acquired)
             replace_at(directory, temporary, name, **kwargs)
 
-        with mock.patch.object(loki.files.private_files, "replace_at", side_effect=publish), \
-                contextlib.redirect_stderr(io.StringIO()) as errors:
+        with mock.patch.object(loki.files.private_files, 'replace_at', side_effect=publish):
             self.assertTrue(loki.save_chat_log())
-        self.assertEqual(competing, [True, False])
-        self.assertIn("another session is saving", errors.getvalue())
-        self.assertTrue(other.chat_log_dirty)
-        with open(path, encoding="utf-8") as stream:
-            saved, _todos, _state, _tools = savefiles.read_chat_log(stream)
-        self.assertEqual(saved, self.session.transcript_items)
+        self.assertEqual(savefiles.read_chat_log_snapshot(self.session.chat_log_path).events, self.before)
+
+    async def test_different_chats_can_publish_in_the_same_directory(self):
+        with tempfile.NamedTemporaryFile(dir=self.session.shell_cwd) as log:
+            other = Session(shell_cwd=self.session.shell_cwd, response_headers=self.session.response_headers,
+                            chat_log_path=log.name)
+        other.transcript_items.append(formats.message_item('user', 'other chat'))
+
+        def publish_other():
+            with mock.patch.object(loki, '_DEFAULT_SESSION', other):
+                loki.save_chat_log(events=other.transcript_items)
+
+        loki.save_chat_log(events=self.session.transcript_items, on_published=publish_other)
+        self.assertEqual(savefiles.read_chat_log_snapshot(self.session.chat_log_path).events, self.before)
+        self.assertEqual(savefiles.read_chat_log_snapshot(other.chat_log_path).events, other.transcript_items)
 
     async def test_failed_save_and_post_publication_cancel_boundary(self):
         attribution = {"items": {"msg_before": {"input_tokens": 30}}}

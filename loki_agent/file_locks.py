@@ -17,22 +17,24 @@ if sys.platform != "win32":
     import fcntl
 
 
-def try_lock_exclusive(token) -> None:
-    """Take the exclusive lock, raising BlockingIOError while it is held."""
+def _lock_exclusive(token, *, wait):
     if sys.platform == "win32":
+        flags = windows_api.LockFlags.LOCKFILE_EXCLUSIVE_LOCK
+        if not wait:
+            flags |= windows_api.LockFlags.LOCKFILE_FAIL_IMMEDIATELY
         try:
-            windows_api.lock_file(
-                token,
-                windows_api.LockFlags.LOCKFILE_EXCLUSIVE_LOCK
-                | windows_api.LockFlags.LOCKFILE_FAIL_IMMEDIATELY)
+            windows_api.lock_file(token, flags)
         except windows_api.WindowsApiError as error:
-            # LockFileEx reports contention as ERROR_LOCK_VIOLATION, not as
-            # EACCES and not as a blocking call.
-            if error.status == windows_api.ERROR_LOCK_VIOLATION:
+            if not wait and error.status == windows_api.ERROR_LOCK_VIOLATION:
                 raise BlockingIOError from error
             raise OSError(str(error)) from error
     else:
-        fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(token, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def try_lock_exclusive(token) -> None:
+    """Take the exclusive lock, raising BlockingIOError while it is held."""
+    _lock_exclusive(token, wait=False)
 
 
 def unlock(token) -> None:
@@ -59,8 +61,8 @@ def _open_at(directory, name):
 
 
 @contextmanager
-def try_exclusive_at(directory, name, *, opener=_open_at):
-    """One synchronous attempt. Only native contention yields False.
+def locked_at(directory, name, *, wait, opener=_open_at):
+    """Lock synchronously. Only a nonwaiting attempt can yield False.
 
     Credential storage supplies its stricter private opener. Both openers
     transfer ownership here. Explicitly unlock before close: Windows can
@@ -68,11 +70,14 @@ def try_exclusive_at(directory, name, *, opener=_open_at):
     """
     token = opener(directory, name)
     try:
-        try:
-            try_lock_exclusive(token)
-        except BlockingIOError:
-            yield False
-            return
+        if wait:
+            _lock_exclusive(token, wait=True)
+        else:
+            try:
+                try_lock_exclusive(token)
+            except BlockingIOError:
+                yield False
+                return
         try:
             yield True
         finally:
@@ -89,7 +94,7 @@ async def exclusive_at(directory, name, *, opener=_open_at, wait_while=None):
     never wait under the document lock needed by the current slot owner.
     """
     while True:
-        with try_exclusive_at(directory, name, opener=opener) as acquired:
+        with locked_at(directory, name, wait=False, opener=opener) as acquired:
             if acquired:
                 yield True
                 return

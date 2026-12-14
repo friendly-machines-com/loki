@@ -505,19 +505,16 @@ class ChatLogConflict(OSError):
 
 @contextmanager
 def guard_chat_log_revision(expected, directory, name):
-    """Serialize Loki chat publishers through the editor writer's native parent.
+    """Wait for this destination, then check its revision through replacement.
 
-    Atomic replace alone allows stale full snapshots to win. Lock one fixed
-    entry per acquired directory, so aliases of that directory share a lock
-    without rewriting path keys. Do not remove the lock entry on release;
-    closing the handle releases ownership. An already-open regular file
-    supplies the exact bytes matched before replace; None expects no file.
-    This coordinates participating writers, not external programs that ignore
-    the lock. No lock is held across prompts, hooks or model requests.
+    Use the writer's selected parent and entry, not the original symlink or
+    the data file that rename replaces. A different chat needs no wait.
+    ACP insertion and progress saves commit prepared state synchronously:
+    yielding here would allow another update to the same session before the
+    rename callback installs that state. All holders finish this local file
+    operation without awaiting another task, a tool or a network response.
     """
-    with file_locks.try_exclusive_at(directory, '.loki-chat-save.lock') as acquired:
-        if not acquired:
-            raise ChatLogConflict('another session is saving a conversation in this directory')
+    with file_locks.locked_at(directory, name + '.lock', wait=True):
         try:
             target = private_files.open_read_at(directory, name)
         except FileNotFoundError:

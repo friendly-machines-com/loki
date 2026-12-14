@@ -492,8 +492,9 @@ or other state. Reopening the chat does not run the tool again.
 
 If another Loki session saves a newer version of the same chat, an older
 session cannot overwrite it. Its unsaved work stays in memory: copy it before
-reopening the chat. Loki writers coordinate through `.loki-chat-save.lock`
-in the destination directory; this does not lock out external editors.
+reopening the chat. Loki waits for other writers of the same chat using a
+`.lock` file beside the log. Other chats can save at the same time. This
+lock does not prevent changes by external editors.
 
 Start Loki with `--resume` to open the picker. If you used `--shell-cwd`, pass
 the same workspace again. To open a particular chat, pass its saved ID with

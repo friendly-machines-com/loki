@@ -269,7 +269,7 @@ class Store:
         """
         if not self.dirty:
             return True
-        with file_locks.try_exclusive_at(self._directory(), self._name + ".lock") as acquired:
+        with file_locks.locked_at(self._directory(), self._name + ".lock", wait=False) as acquired:
             if acquired:
                 self._save_locked()
             return acquired
