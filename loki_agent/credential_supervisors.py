@@ -38,6 +38,7 @@ class CredentialSupervisor:
         self.storage = storage
         self._inventory = None
         self._startup_lock = asyncio.Lock()
+        self._routes_installed = False
         stored_openai = stored_anthropic = stored_google = None
         if storage is not None:
             # This must happen before a runtime starts.  Even an empty
@@ -111,28 +112,33 @@ class CredentialSupervisor:
             if config is not None and config.auth_spec is not None:
                 self.broker.allow_startup_destinations(
                     config.auth_spec.credential, config.credential_destinations())
+        self._inventory = inventory
+
+    async def _install_routes(self):
         # Only the supervisor's own trusted read grants startup authority.
         # Never grant a derived /models or account route, even when it shares
         # the configured host. Subscription scopes remain broker-defined.
         try:
-            configuration = settings.from_parser(
-                settings.read_ini(settings.user_path()), on_error=lambda warning: None)
+            configuration = await settings.load_settings(strict=True, on_error=lambda warning: None)
         except settings.SettingsError:
             # The frontend reports invalid settings before admitting work.
             # If repaired between reads, a changed routing digest fails closed.
             configuration = settings.Settings()
         for descriptor in configuration.named_connections.values():
             ref = descriptor.credential_ref
-            if ref is not None and ref.kind == "env" and inventory.has_ref(ref):
+            if ref is not None and ref.kind == "env" and self.inventory.has_ref(ref):
                 destinations = [descriptor.chat_url]
                 if descriptor.models_url is not None:
                     destinations.append(descriptor.models_url)
                 self.broker.allow_startup_destinations(ref, destinations)
         self.broker.routing_digest = configuration.routing_digest()
-        self._inventory = inventory
+        self._routes_installed = True
 
     async def delegate(self, allowed=None, *, manage_approvals=False, profiles=None) -> "RuntimeDelegation":
         await self.prepare_startup()
+        async with self._startup_lock:
+            if not self._routes_installed:
+                await self._install_routes()
         refs = self.inventory.credential_refs() if allowed is None else frozenset(allowed)
         return await RuntimeDelegation.create(
             self.broker, refs, manage_approvals=manage_approvals, profiles=profiles)

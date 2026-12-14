@@ -28,8 +28,13 @@ class NamedGrants(unittest.IsolatedAsyncioTestCase):
         parser = configparser.ConfigParser(interpolation=None)
         parser.read_string(text)
         store = credentials.CredentialStore({'USER_KEY': 'secret', 'OTHER_KEY': 'different'})
-        with mock.patch.object(settings, 'read_ini', return_value=parser):
-            broker = credential_supervisors.CredentialSupervisor(store).broker
+        supervisor = credential_supervisors.CredentialSupervisor(store)
+        with mock.patch.object(settings, 'load_settings', return_value=settings.from_parser(parser)) as load:
+            for _ in range(2):
+                delegation = await supervisor.delegate()
+                await delegation.close()
+            load.assert_awaited_once()
+        broker = supervisor.broker
         config = decode(text)
         config.check_routing(broker)
         with self.assertRaises(settings.SettingsError):
