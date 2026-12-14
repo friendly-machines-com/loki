@@ -707,8 +707,8 @@ def config_from_named_connection(descriptor: ConnectionDescriptor) -> RuntimeCon
         if reference.kind == "env":
             if not is_credential_name(reference.name):
                 raise ValueError("expected a credential variable ending in _KEY, _TOKEN or _PAT")
-        elif reference not in [CredentialRef.openai_subscription(), CredentialRef.anthropic_subscription(),
-                                CredentialRef.google_ai_ultra()]:
+        elif reference not in [
+                CredentialRef.openai_subscription(), CredentialRef.anthropic_subscription(), CredentialRef.google_ai_ultra()]:
             raise ValueError("expected a provider credential reference")
     if descriptor.auth_header is not None and (
             reference is None or reference.kind != "env" or descriptor.auth_scheme not in [None, "custom"]):

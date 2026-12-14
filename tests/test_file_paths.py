@@ -17,7 +17,7 @@ from config_fixtures import setUpModule as set_up_config
 from response_header_fixtures import setUpModule as set_up_response_headers
 from image_fixtures import PNG_BYTES
 
-from loki_agent import loki, private_files, savefiles, sessions, terminal_frontend
+from loki_agent import loki, private_files, savefiles, sessions, terminal_frontend, write_targets
 from loki_agent import files as file_operations
 
 
@@ -281,7 +281,7 @@ class FilePathTests(unittest.TestCase):
         target.write_text('reviewed')
         replacement.write_text('reviewed')
         loki.run_read(str(target))
-        follow = file_operations._follow_final_link
+        follow = write_targets._follow_final_link
         changed = False
 
         def replacing_selection(path):
@@ -292,7 +292,7 @@ class FilePathTests(unittest.TestCase):
                 os.replace(replacement, target)
             return selected
 
-        with mock.patch.object(file_operations, '_follow_final_link', side_effect=replacing_selection):
+        with mock.patch.object(write_targets, '_follow_final_link', side_effect=replacing_selection):
             result = asyncio.run(loki.dispatch_tool_async(
                 'Write', {'file_path': str(target), 'content': 'must not publish'}))
         self.assertTrue(changed)

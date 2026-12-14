@@ -3360,7 +3360,7 @@ def remember_routes(*, manual=False):
     mark_chat_log_dirty()
 
 
-def publish_routes(routes):
+def publish_routes(routes: selections.Routes):
     """Publish a staged change only after validation and successful save.
 
     Also recalculate main when it inherits the changed auxiliary selection.

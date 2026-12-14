@@ -232,7 +232,7 @@ class FrontendTerminalOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     stack.enter_context(mock.patch.object(frontend, 'terminal_output_mode', return_value=mode))
                     stack.enter_context(mock.patch.object(frontend, 'current_chat_log_path', return_value=None))
                     stack.enter_context(mock.patch.object(
-                        frontend, 'current_session', return_value=mock.Mock(job_manager=None)))
+                        frontend, 'current_session', return_value=mock.Mock(job_manager=None, credential_authority=None)))
                     stack.enter_context(mock.patch.object(
                         frontend, 'initialize_terminal_overlay',
                         side_effect=lambda *args: actions.append('overlay enter')))

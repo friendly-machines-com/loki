@@ -287,8 +287,9 @@ class CredentialClient(_CapabilityConnection):
         client = cls(reader, writer)
         try:
             description = await client._request("describe", {})
-            if (not isinstance(description, dict) or description.keys() != {"refs", "mcp_profiles", "routing_digest"}
-                    or not isinstance(description["routing_digest"], str | None)
+            if (not isinstance(description, dict)
+                    or description.keys() not in [{"refs", "mcp_profiles"}, {"refs", "mcp_profiles", "routing_digest"}]
+                    or not isinstance(description.get("routing_digest"), str | None)
                     or not isinstance(description["refs"], list)
                     or not isinstance(description["mcp_profiles"], list)
                     or len(description["mcp_profiles"]) > mcp_profiles.MAX_PROFILES):
@@ -296,7 +297,7 @@ class CredentialClient(_CapabilityConnection):
             # Only inference/account credentials are available to the existing
             # inventory and to downstream relays. An MCP client learns its ref
             # from the supervisor's route, never from provider configuration.
-            client.routing_digest = description["routing_digest"]
+            client.routing_digest = description.get("routing_digest")
             client._available = frozenset(CredentialRef.decode(value) for value in description["refs"])
             if any(ref.kind == MCP_HTTP_CREDENTIAL_KIND for ref in client._available):
                 raise CapabilityError("MCP credentials cannot be offered as provider credentials")
@@ -580,11 +581,13 @@ class CredentialCapabilityServer(_CapabilityConnection):
 
     async def _dispatch(self, method, params):
         if method == "describe":
-            return {
+            description = {
                 "refs": [credential.encode() for credential in sorted(self.allowed)],
-                "routing_digest": self.authority.routing_digest if isinstance(self.authority, CredentialBroker) else None,
                 "mcp_profiles": [profile.to_metadata() for profile in self._profiles.values()],
             }
+            if isinstance(self.authority, CredentialBroker) and self.authority.routing_digest is not None:
+                description["routing_digest"] = self.authority.routing_digest
+            return description
         if not isinstance(params, dict):
             raise CapabilityError("unsupported credential capability request")
         if method == "mcp.admit":

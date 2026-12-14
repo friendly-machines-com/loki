@@ -20,6 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
+from .write_targets import _follow_final_link, write_destination
 from . import attachments, executables, private_files, process_outputs, tool_contracts, tool_runtime
 
 
@@ -27,7 +28,6 @@ READ_CHAR_CAP = 10 * 1024 * 1024
 READ_PATHS_LIMIT = 1000
 GLOB_MAX_RESULTS = 100
 GREP_DEFAULT_HEAD_LIMIT = 250
-_MAX_LINK_DEPTH = 8
 _UMASK = os.umask(0)          # probe: sets umask to 0 momentarily, returns the previous value
 os.umask(_UMASK)             # restore immediately; no concurrent code runs at startup
 
@@ -83,84 +83,6 @@ def resolve_path(path: str, base_dir: str | None = None) -> str:
     if base_dir is None:
         raise ValueError("relative paths require a working directory")
     return os.path.join(base_dir, path)
-
-
-def _follow_final_link(file_path: str) -> str:
-    """The name to replace: an existing final symlink's target, else the name.
-
-    Following a final symlink is the one thing a write must do with a name:
-    editors' atomic saves replace the link's target and leave the link, and
-    replacing the link instead breaks pnpm-style links, shared configuration
-    and git's view of the file (a typechange from symlink to regular file).
-    Loki still never normalises or resolves a *path*: this reads the link
-    itself with ``readlink`` and joins at most ``_MAX_LINK_DEPTH`` of them, so
-    no ancestor of the operand is opened and no other component is rewritten.
-    """
-    target = file_path
-    for _ in range(_MAX_LINK_DEPTH):
-        try:
-            link = os.readlink(target)
-        except FileNotFoundError:
-            return target
-        except OSError as error:
-            if error.errno == errno.EINVAL:
-                return target  # The selected entry is not a symbolic link.
-            raise
-        if os.path.isabs(link):
-            target = link
-        else:
-            # readlink's relative operand starts at this link's directory,
-            # not the process cwd. Keep its dotdot components for the kernel.
-            directory, _name = os.path.split(target)
-            target = os.path.join(directory, link)
-    raise OSError(f"too many levels of symbolic links: {file_path}")
-
-
-def existing_target(file_path: str, observed_stat) -> str:
-    """Reject an object replaced while this operation selects its destination.
-
-    This is a best-effort check inside one selection, not a lock or an identity
-    requirement between separate Read and Write/Edit calls.
-    """
-    target = _follow_final_link(file_path)
-    if not os.path.samestat(observed_stat, os.stat(target)):
-        raise OSError('path changed during target selection')
-    return target
-
-
-def _write_destination(file_path: str, *, recheck=True) -> str:
-    """Follow final links without discarding native dot-component traversal.
-
-    Editors reject replacement during selection. Settings instead read and
-    validate the latest file under the destination lock. They still need the
-    same parent checks before creating any missing directories.
-    """
-    try:
-        observed = os.stat(file_path)
-    except FileNotFoundError:
-        directory, name = os.path.split(file_path)
-        if name in ['', '.', '..']:
-            raise
-        parent = _write_destination(directory or '.')
-        try:
-            parent_stat = os.stat(parent)
-        except FileNotFoundError:
-            pass
-        else:
-            if not stat.S_ISDIR(parent_stat.st_mode):
-                raise NotADirectoryError(parent)
-            parent = existing_target(parent, parent_stat)
-        target = os.path.join(parent, name)
-        try:
-            link = os.readlink(target)
-        except FileNotFoundError:
-            return target
-        except OSError as error:
-            if error.errno == errno.EINVAL:
-                return target
-            raise
-        return _write_destination(os.path.join(parent, link), recheck=recheck)
-    return existing_target(file_path, observed) if recheck else _follow_final_link(file_path)
 
 
 def atomic_write_text(file_path: str, content: str, *, on_published=None, write_guard=None):
@@ -439,7 +361,7 @@ def run_write(file_path: str, content: str, *, cwd, observations) -> str:
     # The overwrite guard records the caller's spelling, not a final symlink's
     # target name. Reading that target separately does not satisfy this guard.
     file_key = operand
-    file_path = _write_destination(operand)
+    file_path = write_destination(operand)
     if os.path.exists(operand) and file_key not in observations:
         raise ValueError(f'You must Read {file_path} before overwriting it. '
                          'Read it first, then retry the Write.')
@@ -460,7 +382,7 @@ def run_edit(file_path: str, old_string: str, new_string: str, replace_all: bool
     operand = resolve_path(file_path, cwd)
     # The read-before-edit guard is per spelling, as for Write.
     file_key = operand
-    file_path = _write_destination(operand)
+    file_path = write_destination(operand)
     if file_key not in observations:
         raise ValueError(f'You must Read {file_path} before editing it.')
     try:

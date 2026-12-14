@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from process_lifecycle_fixtures import observe_fixture
-from loki_agent import file_locks, files, paths, private_files, settings
+from loki_agent import file_locks, paths, private_files, settings, write_targets
 
 
 class SettingsTests(unittest.IsolatedAsyncioTestCase):
@@ -224,14 +224,14 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         await self.update({'terminal.show_read_stdout': False})
         with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as other:
             other.write(b'[terminal]\nshow_read_stdout = true\n')
-        follow = files._follow_final_link
+        follow = write_targets._follow_final_link
 
         def publish(path):
             target = follow(path)
             os.replace(other.name, self.file)
             return target
 
-        with mock.patch.object(files, '_follow_final_link', publish):
+        with mock.patch.object(write_targets, '_follow_final_link', publish):
             await self.update({'terminal.show_bash_stdout': True})
         saved = await self.load()
         self.assertTrue(saved.terminal.show_read_stdout)
@@ -407,7 +407,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             stack.enter_context(mock.patch.object(
                 loki, "_tool_process_creator", return_value=mock.AsyncMock()))
             stack.enter_context(mock.patch.object(frontend, "async_main", new=run))
-            stack.enter_context(mock.patch.object(frontend, "current_session", return_value=mock.Mock(job_manager=None)))
+            stack.enter_context(mock.patch.object(frontend, "current_session", return_value=mock.Mock(job_manager=None, credential_authority=None)))
             stack.enter_context(mock.patch.object(frontend, "current_chat_log_path", return_value=None))
             stack.enter_context(mock.patch.object(frontend, "terminal_output_mode", return_value=contextlib.nullcontext()))
             stack.enter_context(mock.patch.object(frontend, "initialize_terminal_overlay"))
@@ -505,7 +505,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         original = target.read_bytes()
         for number in [errno.EACCES, errno.EIO, errno.ELOOP]:
             with self.subTest(errno=number), mock.patch.object(
-                    files.os, 'readlink', side_effect=OSError(number, 'link lookup refused')):
+                    write_targets.os, 'readlink', side_effect=OSError(number, 'link lookup refused')):
                 with self.assertRaisesRegex(settings.SettingsError, 'link lookup refused'):
                     await self.update({"terminal.show_bash_stdout": True})
             self.assertEqual(target.read_bytes(), original)

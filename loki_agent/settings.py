@@ -23,7 +23,7 @@ import os
 import re
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
 
-from . import authentications, connections, file_locks, paths, private_files
+from . import authentications, connections, file_locks, paths, private_files, write_targets
 
 
 @dataclass(frozen=True)
@@ -502,17 +502,12 @@ async def update_user_settings(changes, *, file=None) -> Settings:
     selected = user_path() if file is None else os.fspath(file)
     if not changes:
         return from_parser(read_ini(selected), file=selected)
-    # Only updates need the editor's final-symlink selection. Import that
-    # writer dependency here: files imports tool_runtime, whose HookSettings
-    # annotation must not become a cycle when settings is imported first.
-    from . import files
-
     # User-managed final symlinks must survive atomic saves. Their selected
     # target may have a different parent, so only after that selection do we
     # obtain the parent/entry pair needed by retained locking and publication.
     # Ancestor lookup belongs to the native directory open, not a normalizer.
     try:
-        target = files._write_destination(selected, recheck=False)
+        target = write_targets.write_destination(selected, recheck=False)
         directory, name = os.path.split(target)
         if name in ['', '.', '..']:
             raise SettingsError(f'Settings destination must name a file: {selected}')

@@ -515,8 +515,8 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
             with self.subTest(stream=stream):
                 first = await self.serve([{'status': 503, 'body': {'error': 'busy'}}], stream=stream)
                 original = connections.connection_descriptor_from_config(self.session.runtime_config)
-                second = await self.serve([{'body': {'choices': [{'message': {'role': 'assistant', 'content': 'ok'},
-                                                                'finish_reason': 'stop'}]}}])
+                reply = {'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}
+                second = await self.serve([{'body': {'choices': [reply]}}])
                 endpoint = self.session.runtime_config.chat_provider.chat_url.removesuffix('/responses')
                 other = connections.make_runtime_config(endpoint, protocols.OPENAI_CHAT, model='backup')
                 config = settings.Settings(named_connections={
