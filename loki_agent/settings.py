@@ -378,7 +378,7 @@ async def update_user_settings(changes, *, file=None) -> Settings:
     # obtain the parent/entry pair needed by retained locking and publication.
     # Ancestor lookup belongs to the native directory open, not a normalizer.
     try:
-        target = files._write_destination(selected)
+        target = files._write_destination(selected, recheck=False)
         directory, name = os.path.split(target)
         if name in ['', '.', '..']:
             raise SettingsError(f'Settings destination must name a file: {selected}')

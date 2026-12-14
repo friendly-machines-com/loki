@@ -220,6 +220,23 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         await self.update({'terminal.show_bash_stdout': False})
         self.assertFalse((await self.load()).terminal.show_bash_stdout)
 
+    async def test_writer_publishing_during_destination_selection_is_merged(self):
+        await self.update({'terminal.show_read_stdout': False})
+        with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as other:
+            other.write(b'[terminal]\nshow_read_stdout = true\n')
+        follow = files._follow_final_link
+
+        def publish(path):
+            target = follow(path)
+            os.replace(other.name, self.file)
+            return target
+
+        with mock.patch.object(files, '_follow_final_link', publish):
+            await self.update({'terminal.show_bash_stdout': True})
+        saved = await self.load()
+        self.assertTrue(saved.terminal.show_read_stdout)
+        self.assertTrue(saved.terminal.show_bash_stdout)
+
     async def test_lock_contention_waits_for_the_holder_without_a_duration(self):
         # Another writer's completion has no guaranteed wall time, so the
         # update waits for the lock instead of an arbitrary grace budget;

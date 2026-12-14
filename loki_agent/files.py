@@ -128,11 +128,12 @@ def existing_target(file_path: str, observed_stat) -> str:
     return target
 
 
-def _write_destination(file_path: str) -> str:
+def _write_destination(file_path: str, *, recheck=True) -> str:
     """Follow final links without discarding native dot-component traversal.
 
-    Missing parents may be created later. Existing targets are rechecked so a
-    replacement during selection is refused; names remain unlocked afterward.
+    Editors reject replacement during selection. Settings instead read and
+    validate the latest file under the destination lock. They still need the
+    same parent checks before creating any missing directories.
     """
     try:
         observed = os.stat(file_path)
@@ -158,8 +159,8 @@ def _write_destination(file_path: str) -> str:
             if error.errno == errno.EINVAL:
                 return target
             raise
-        return _write_destination(os.path.join(parent, link))
-    return existing_target(file_path, observed)
+        return _write_destination(os.path.join(parent, link), recheck=recheck)
+    return existing_target(file_path, observed) if recheck else _follow_final_link(file_path)
 
 
 def atomic_write_text(file_path: str, content: str, *, on_published=None, write_guard=None):
