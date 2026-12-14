@@ -190,8 +190,9 @@ def set_reasoning_effort(value: str | None):
 # -- thinking controls ------------------------------------------------------
 
 
-def _thinking_connection():
-    config = current_config()
+def _thinking_connection(config=None):
+    if config is None:
+        config = current_config()
     if config is None:
         return None
     return {
@@ -201,7 +202,7 @@ def _thinking_connection():
     }
 
 
-def effective_thinking_settings():
+def effective_thinking_settings(config=None):
     """Mode, allowance, and retention that apply to the current connection.
 
     Saved preferences that do not apply here stay dormant (and surface as
@@ -209,7 +210,8 @@ def effective_thinking_settings():
     connection where they apply restores them.
     """
     session = current_session()
-    config = current_config()
+    if config is None:
+        config = current_config()
     if config is None or not config.model:
         return None, None, "default"
     provider = config.chat_provider
@@ -229,7 +231,7 @@ def effective_thinking_settings():
     return mode, budget, retention
 
 
-def capture_turn_settings() -> model_requests.TurnThinkingSettings:
+def capture_turn_settings(config=None) -> model_requests.TurnThinkingSettings:
     """Project the saved thinking controls into this turn's settings.
 
     This is the turn-admission projection and the single point that
@@ -241,16 +243,25 @@ def capture_turn_settings() -> model_requests.TurnThinkingSettings:
     dropped from the projection, not from the session.
     """
     session = current_session()
-    config = current_config()
+    if config is None:
+        config = session.runtime_config
     if config is None or not config.model:
         return model_requests.TurnThinkingSettings(traces=session.reasoning_traces)
     provider = config.chat_provider
     model = config.model
+    effort = session.reasoning_effort_preference
+    profile = config.reasoning_effort_profile
+    if profile is None or not profile.supports(effort):
+        effort = None
+    if config is session.runtime_config:
+        mode, budget, retention = session.thinking_mode, session.thinking_budget, session.reasoning_retention
+    else:
+        mode, budget, retention = effective_thinking_settings(config)
     settings = model_requests.TurnThinkingSettings(
-        effort=effective_reasoning_effort(),
-        mode=session.thinking_mode,
-        budget=session.thinking_budget,
-        retention=session.reasoning_retention,
+        effort=effort,
+        mode=mode,
+        budget=budget,
+        retention=retention,
         traces=session.reasoning_traces,
     )
     if settings.mode == "off":
@@ -2112,6 +2123,22 @@ async def run_tool_loop_async(
                 return assistant_text
 
 
+def _purpose_config(purpose):
+    session = current_session()
+    routes = session.routes
+    if not routes.source.named_connections:
+        return session.runtime_config
+    if purpose in routes.choices:
+        return routes.resolve(purpose, session.runtime_config)
+    # Resolve lazily. Failed resolution must not leave a partial chain in
+    # the session, and no global provider is changed for a helper request.
+    staged = routes.copy()
+    config = staged.resolve(purpose, session.runtime_config)
+    session.routes = staged
+    remember_routes()
+    return config
+
+
 async def run_toolless_completion_async(
         transcript_items: list, cancel_check=None,
         reasoning_effort=_UNSET,
@@ -2120,12 +2147,18 @@ async def run_toolless_completion_async(
     # this completion is a distinct logical turn and therefore owns a
     # distinct routing token passed explicitly to the request path.
     codex_turn_state = model_requests.CodexTurnState()
-    if thinking is None:
+    config = _purpose_config('webfetch')
+    if config is not current_config():
+        thinking = capture_turn_settings(config)
+        reasoning_effort = thinking.effort
+    elif thinking is None:
         thinking = capture_turn_settings()
     thinking = replace(thinking, traces="off")
     if reasoning_effort is _UNSET:
         reasoning_effort = thinking.effort
     kwargs = {}
+    if config is not current_config():
+        kwargs['context'] = replace(_model_request_context(), config=config)
     if cancel_check is not None:
         kwargs['cancel_check'] = cancel_check
     # WebFetch's processing request is part of that tool operation. Returning
@@ -2167,7 +2200,7 @@ def _format_subagent_result(agent_type: str, description: str, status: str,
     return "\n".join(parts)
 
 
-def _subagent_env(reasoning_effort=_UNSET, *, environ=None,
+def _subagent_env(reasoning_effort=_UNSET, *, environ=None, config=None,
                   thinking: model_requests.TurnThinkingSettings | None = None) -> dict:
     source_environ = os.environ if environ is None else environ
     # LOKI_DUMMY_TOOL_CALL makes the DUMMY provider emit a tool call instead of
@@ -2183,24 +2216,25 @@ def _subagent_env(reasoning_effort=_UNSET, *, environ=None,
     # Subagents receive only non-secret provider configuration. The request
     # credential travels through a fresh capability socket, never through
     # argv or the process environment.
-    if current_config():
+    if config is None:
+        config = current_config()
+    if config is not None:
         if thinking is None:
-            thinking = capture_turn_settings()
+            thinking = capture_turn_settings(config)
         if reasoning_effort is _UNSET:
             reasoning_effort = thinking.effort
-        config = current_config()
         provider = config.chat_provider
         auth_spec = config.auth_spec
         env['LOKI_PROVIDER'] = provider.kind
         env['LOKI_API_BASE'] = provider.input_url
-        env['LOKI_MODEL'] = current_model()
+        env['LOKI_MODEL'] = config.model
         env.pop('LOKI_API_KEY', None)
         env['LOKI_STREAM'] = '1' if config.stream else '0'
         env['LOKI_PROMPT_CACHE'] = (
             '1' if provider.prompt_cache else '0')
         capabilities = config.reasoning_capabilities
         env["LOKI_TURN_THINKING"] = json.dumps({
-            "connection": _thinking_connection(),
+            "connection": _thinking_connection(config),
             "settings": {"effort": reasoning_effort, "mode": thinking.mode,
                          "budget": thinking.budget, "retention": thinking.retention},
             "capabilities": capabilities.to_dict() if capabilities is not None else None,
@@ -2309,8 +2343,7 @@ def delegated_turn_settings(credentials) -> model_requests.TurnThinkingSettings:
         effort=effort, mode=values["mode"], budget=values["budget"], retention=values["retention"], traces="off")
 
 
-def _subagent_credential_refs():
-    config = current_config()
+def _subagent_credential_refs(config):
     if config is None or config.auth_spec is None:
         return frozenset()
     return frozenset({config.auth_spec.credential})
@@ -2369,20 +2402,22 @@ async def run_agent_async(description: str, prompt: str, run_in_background: bool
     if agent_type != 'Explore':
         raise ValueError(f"unknown subagent_type {agent_type!r} (only 'Explore' is supported)")
     argv = _subagent_argv(agent_type, prompt)
-    if thinking is None:
+    config = _purpose_config('explore')
+    if config is not current_config():
+        thinking = capture_turn_settings(config)
+        reasoning_effort = thinking.effort
+    elif thinking is None:
         thinking = capture_turn_settings()
     manager = current_job_manager()
-    environment = _subagent_env(reasoning_effort, thinking=thinking)
-    references = _subagent_credential_refs()
+    environment = _subagent_env(reasoning_effort, thinking=thinking, config=config)
+    references = _subagent_credential_refs(config)
     authority = current_session().credential_authority
     destinations = None
     if references:
         # The child uses this captured environment, not whatever
         # connection the parent may select after an await. Explore
         # only needs inference, never account/discovery authority.
-        chat_url, _models_url = protocols.endpoint_urls(
-            environment["LOKI_API_BASE"], environment["LOKI_PROVIDER"])
-        destinations = [chat_url]
+        destinations = [config.chat_provider.chat_url]
     if run_in_background:
         job = await manager.run_background_exec(
             argv,
@@ -2577,13 +2612,14 @@ async def async_chat_completion(
         show_timing: bool = False, on_text_delta=None, on_reasoning_delta=None,
         cancel_check=None, codex_turn_state=None, reasoning_effort=_UNSET,
         thinking: model_requests.TurnThinkingSettings | None = None,
-        recovery: recoveries.TurnRecovery | None = None) -> formats.DecodedTurn:
+        recovery: recoveries.TurnRecovery | None = None, *, context=None) -> formats.DecodedTurn:
     # This facade supplies session authority/settings, not another retry owner.
     # Preserve the frontend's TurnRecovery identity through model_requests;
     # it must remain the object also borrowed by run_tool_loop_async.
     if cancel_check and cancel_check():
         raise recoveries.Cancelled()
-    context = _model_request_context()
+    if context is None:
+        context = _model_request_context()
     if context.config is None:
         return formats.DecodedTurn([])
     # Innermost default: a caller that owns a logical turn passes its

@@ -427,7 +427,7 @@ TOOLS = [
         "function": {
             "name": "WebFetch",
             "description": "\n".join([
-                "Fetches a URL, converts the page to markdown, and answers `prompt` against it using a small fast model.",
+                "Fetches a URL and answers `prompt` from the extracted page text using the configured WebFetch model.",
                 "",
                 "- Fails on authenticated/private URLs -- use an authenticated MCP tool or `gh` for those instead.",
                 "- HTTP is upgraded to HTTPS. Cross-host redirects are returned to you rather than followed; call again with the redirect URL.",

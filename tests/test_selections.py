@@ -34,6 +34,30 @@ def routes(text=POLICY):
     return selections.Routes(settings.from_parser(parser))
 
 
+class HelperTests(unittest.IsolatedAsyncioTestCase):
+    async def test_helper_snapshot_is_distinct_from_main_and_shared_by_purpose(self):
+        selected = routes()
+        main = selected.resolve('main')
+        session = sessions.Session(runtime_config=main, routes=selected)
+        self.enterContext(mock.patch.object(loki, '_DEFAULT_SESSION', session))
+        with mock.patch.object(loki.model_requests, 'async_chat_completion', return_value=None) as request:
+            await loki.run_toolless_completion_async([])
+        helper = request.await_args.kwargs['context'].config
+        self.assertEqual(helper.model, 'two')
+        self.assertEqual(helper.chat_provider.kind, 'anthropic_messages')
+        self.assertIs(loki.current_config(), main)
+        manager = mock.Mock()
+        manager.run_background_exec = mock.AsyncMock()
+        with mock.patch.object(loki, 'current_job_manager', return_value=manager):
+            await loki.run_agent_async('task', 'prompt', run_in_background=True)
+        launch = manager.run_background_exec.await_args.kwargs
+        self.assertEqual(launch['env']['LOKI_API_BASE'], helper.chat_provider.chat_url)
+        self.assertEqual(launch['env']['LOKI_MODEL'], helper.model)
+        self.assertFalse(launch['credential_refs'])
+        self.assertIs(session.routes.resolve('explore', main), helper)
+        self.assertIs(loki.current_config(), main)
+
+
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         self.routes = routes()
