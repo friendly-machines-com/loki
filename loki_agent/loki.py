@@ -1954,6 +1954,8 @@ async def run_tool_loop_async(
         if advertised_tools is not None:
             # Persist the exact declarations offered by this sampler.
             _remember_session_toolset(advertised_tools)
+        if transcript_items is session.transcript_items:
+            session.latest_usage_attribution = turn.usage_attribution
         if not append_progress(progress):
             finish_live_text(False, "error")
             return ""
@@ -2813,6 +2815,7 @@ def new_chat_log(filename):
     session.conversation_id = conversation_id_for_path(filename)
     session.file_observations.clear()
     session.transcript_items = initial_transcript_items()
+    session.latest_usage_attribution = None
     session.session_todos = []
     session.session_toolsets = []
     session.last_instructed_agent_mode = None
@@ -3067,6 +3070,7 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
 
     def install():
         archive.append(record)
+        session.latest_usage_attribution = None
         session.context_snapshot(live=True)
         session.context_usage.compaction_finished(automatic=automatic, published=True)
 

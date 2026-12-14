@@ -96,6 +96,10 @@ class Session:
     file_observations: dict = field(default_factory=dict)
     transcript_items: list = field(default_factory=list)
     context_usage: ContextTracker = field(default_factory=ContextTracker)
+    # Per-item diagnostics for the latest ordinary reply, not the aggregate
+    # counts reconstructed by ContextTracker. Retain the decoded table read-only
+    # until another reply or a new context replaces it, never across resume.
+    latest_usage_attribution: dict | None = field(default=None, init=False, repr=False)
     session_todos: list = field(default_factory=list)
     session_toolsets: list = field(default_factory=list)
 
@@ -222,6 +226,7 @@ class Session:
             self.mcp_connections.disconnect_all()
         self.file_observations.clear()
         self.transcript_items = transcript
+        self.latest_usage_attribution = None
         self.session_todos = todos
         self.session_toolsets = toolsets
         self.session_state = dict(state)

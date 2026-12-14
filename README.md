@@ -712,6 +712,11 @@ precise estimate of your next prompt. `*` marks an older/incomplete measurement;
 positive capacity override for this display, not a larger limit at the service.
 For long conversations, see [context compaction](#context-compaction).
 
+OpenAI Responses can report token counts for every item in the context on
+each reply. Loki keeps only the latest reply's `usage.attribution` table in
+memory. Saving an older chat removes these tables from the log but keeps the
+aggregate counts, messages and tool results.
+
 ## Settings
 
 Most users can use Loki without a configuration file. When needed, edit the

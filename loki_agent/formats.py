@@ -307,6 +307,23 @@ def compaction_item(value):
     return _copy(value)
 
 
+def _copy_transcript_event(event):
+    """Copy a new response or validated archive event without per-item accounting.
+
+    Responses can report the entire input's attribution again on every reply.
+    Remove it BEFORE copying, including in older logs and their flat replacement
+    windows. Keep all other usage fields for context tracking and replay. Only
+    the live DecodedTurn supplies attribution, never a saved conversation.
+    """
+    if event["type"] == "context_replace":
+        return {"type": "context_replace", "events": [_copy_transcript_event(e) for e in event["events"]]}
+    if event["type"] == "model_response" and event["protocol"] == OPENAI_RESPONSES:
+        usage = event.get("usage")
+        if isinstance(usage, dict) and "attribution" in usage:
+            event = {**event, "usage": {k: v for k, v in usage.items() if k != "attribution"}}
+    return _copy(event)
+
+
 def model_response_event(protocol, items, *, provider=None, endpoint=None,
                          model=None, requested_model=None,
                          status="completed", stop_reason=None, usage=None,
@@ -314,19 +331,18 @@ def model_response_event(protocol, items, *, provider=None, endpoint=None,
     event = {
         "type": "model_response",
         "protocol": protocol,
-        "items": _copy(items),
+        "items": items,
         "status": status or "completed",
     }
-    _put_optional(event, "provider", provider)
-    _put_optional(event, "endpoint", endpoint)
-    _put_optional(event, "model", model)
-    _put_optional(event, "requested_model", requested_model)
-    _put_optional(event, "stop_reason", stop_reason)
-    _put_optional(event, "usage", usage)
-    _put_optional(event, "end_turn", end_turn)
+    optional = {
+        "provider": provider, "endpoint": endpoint, "model": model,
+        "requested_model": requested_model, "stop_reason": stop_reason,
+        "usage": usage, "end_turn": end_turn,
+    }
+    event.update({key: value for key, value in optional.items() if value is not None})
     if protocol_data:
-        event["protocol_data"] = _copy(protocol_data)
-    return event
+        event["protocol_data"] = protocol_data
+    return _copy_transcript_event(event)
 
 
 @dataclass
@@ -353,6 +369,14 @@ class DecodedTurn:
 
     def __bool__(self):
         return bool(self.items)
+
+    @property
+    def usage_attribution(self) -> dict | None:
+        usage = self.metadata.get("usage")
+        if self.metadata.get("protocol") != OPENAI_RESPONSES or not isinstance(usage, dict):
+            return None
+        attribution = usage.get("attribution")
+        return attribution if isinstance(attribution, dict) else None
 
     def to_event(self):
         status = self.metadata.get("status")
@@ -875,7 +899,7 @@ def context_replace_event(events):
     requires v5; ordinary logs remain v4 with the same existing item shapes.
     """
     validate_replacement(events)
-    return {"type": "context_replace", "events": _copy(events)}
+    return _copy_transcript_event({"type": "context_replace", "events": events})
 
 
 def active_events(events):
@@ -955,7 +979,7 @@ def new_log_blob(events, session_todos, toolsets=None):
     return {
         "schema": (REPLACEMENT_SCHEMA if any(event.get("type") == "context_replace" for event in events)
                    else TRANSCRIPT_SCHEMA),
-        "events": _copy(events),
+        "events": [_copy_transcript_event(event) for event in events],
         "toolsets": _copy(toolsets),
         "session_todos": _copy(session_todos),
     }
@@ -976,7 +1000,7 @@ def load_log_blob(blob):
     if (not isinstance(toolsets, list)
             or any(not isinstance(toolset, list) for toolset in toolsets)):
         raise TranscriptFormatError("chat log toolsets must be a list of lists")
-    return _copy(events), _copy(todos)
+    return [_copy_transcript_event(event) for event in events], _copy(todos)
 
 
 def log_toolsets(blob):

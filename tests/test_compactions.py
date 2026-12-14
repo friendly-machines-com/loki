@@ -939,6 +939,8 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved, self.session.transcript_items)
 
     async def test_failed_save_and_post_publication_cancel_boundary(self):
+        attribution = {"items": {"msg_before": {"input_tokens": 30}}}
+        self.session.latest_usage_attribution = attribution
         writer = loki.files.atomic_write_text
         calls = []
 
@@ -954,6 +956,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
                 await loki.compact_context_async(cancel_event=self.event)
         self.assertIs(self.session.transcript_items, self.before_archive)
         self.assertEqual(self.session.transcript_items, self.before)
+        self.assertEqual(self.session.latest_usage_attribution, attribution)
         calls.clear()
 
         def committed(path, content, **kwargs):
@@ -965,6 +968,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(loki.files, "atomic_write_text", side_effect=committed):
             self.assertIn("Context compacted", await loki.compact_context_async(cancel_event=self.event))
         self.assertEqual(self.session.transcript_items[-1]["type"], "context_replace")
+        self.assertIsNone(self.session.latest_usage_attribution)
         self.assertTrue(self.event.is_set())
 
     async def test_precompact_policy_is_strict_once_and_uses_saved_log_metadata(self):

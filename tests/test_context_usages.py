@@ -9,7 +9,7 @@ from dataclasses import replace
 from unittest import mock
 
 from loki_agent import acp_events, formats, loki, models, protocols, sse
-from loki_agent import terminal_frontend, usages
+from loki_agent import savefiles, terminal_frontend, usages
 from loki_agent.authentications import CredentialRef
 from loki_agent.connections import ConnectionDescriptor, ConnectionDescriptorError
 from loki_agent.credentials import CredentialInventory
@@ -140,6 +140,64 @@ class NormalizationTests(unittest.TestCase):
         turn = provider.parse_chat_response(accumulator.finish())
         self.assertEqual(usages.normalize_usage(
             provider.kind, turn.metadata["usage"]).used, 370)
+
+
+class AttributionTests(unittest.TestCase):
+    def test_only_latest_conversation_response_supplies_live_attribution(self):
+        session = Session()
+        self.addCleanup(session.response_headers.close)
+        totals = {"input_tokens": 300, "output_tokens": 70, "input_tokens_details": {"cached_tokens": 200}}
+
+        def reply(items):
+            usage = dict(totals)
+            if items is not None:
+                usage["attribution"] = {"items": items}
+            return formats.openai_responses_response_to_items({
+                "object": "response", "output": [], "usage": usage})
+
+        def run(turn, *, helper=False):
+            asyncio.run(loki.run_tool_loop_async(
+                [] if helper else session.transcript_items, chat_fn=mock.AsyncMock(return_value=turn)))
+
+        with mock.patch.object(loki, "_DEFAULT_SESSION", session):
+            for key in ["msg_a", "msg_b"]:
+                items = {key: {"input_tokens": 300}}
+                turn = reply(items)
+                run(turn)
+                self.assertEqual(session.latest_usage_attribution, {"items": items})
+                self.assertEqual(turn.metadata["usage"]["attribution"], {"items": items})
+                self.assertEqual(session.transcript_items[-1]["usage"], totals)
+            run(reply({"helper": {}}), helper=True)
+            self.assertEqual(session.latest_usage_attribution, {"items": {"msg_b": {"input_tokens": 300}}})
+            run(reply(None))
+            self.assertIsNone(session.latest_usage_attribution)
+            run(reply({"last": {}}))
+            session.replace_transcript([], [], [], {}, "reloaded")
+            self.assertIsNone(session.latest_usage_attribution)
+
+    def test_old_log_attribution_is_not_copied_into_history_or_resaved(self):
+        totals = {"input_tokens": 300, "output_tokens": 70, "output_tokens_details": {"reasoning_tokens": 20}}
+        raw = {**totals, "attribution": {"items": {"msg_old": {"input_tokens": 300}}}}
+        event = {"type": "model_response", "protocol": formats.OPENAI_RESPONSES, "items": [], "usage": raw}
+        replacement = {"type": "context_replace", "events": [event]}
+        for schema, events in [(formats.TRANSCRIPT_SCHEMA, [event]), (formats.REPLACEMENT_SCHEMA, [event, replacement])]:
+            with self.subTest(schema=schema):
+                old = json.dumps({"schema": schema, "events": events})
+                loaded, *_ = savefiles.read_chat_log(io.StringIO(old))
+                saved = json.loads(savefiles.serialize_chat_log(events, [], {}))
+                self.assertEqual(saved["schema"], schema)
+                self.assertEqual(saved["events"], loaded)
+                self.assertEqual(loaded[0]["usage"], totals)
+                self.assertEqual(formats.active_events(loaded)[0]["usage"], totals)
+                self.assertIn("attribution", raw)
+
+    def test_attribution_filter_is_specific_to_responses_usage(self):
+        data = {"attribution": {"items": {}}}
+        event = formats.model_response_event(formats.OPENAI_CHAT, [], usage=data)
+        response = formats.model_response_event(formats.OPENAI_RESPONSES, [], usage=data, protocol_data=data)
+        self.assertEqual(response["usage"], {})
+        self.assertEqual(response["protocol_data"], data)
+        self.assertEqual(event["usage"], data)
 
 
 class SessionSnapshotTests(unittest.TestCase):
