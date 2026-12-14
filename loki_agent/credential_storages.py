@@ -30,6 +30,7 @@ from .lifetimes import wait_with_cancel
 
 FORMAT_VERSION = 1
 MAX_CREDENTIAL_FILE_BYTES = 1024 * 1024
+OPENAI_REFRESH_LOCK = "openai-refresh.lock"
 OPENAI_RECORD_TYPE = "openai-chatgpt-oauth"
 OPENAI_CREDENTIAL_KEY = (
     authentications.CredentialRef.openai_subscription().encode())
@@ -37,31 +38,18 @@ ANTHROPIC_RECORD_TYPE = "anthropic-subscription-oauth"
 ANTHROPIC_REFRESH_LOCK = "anthropic-refresh.lock"
 ANTHROPIC_CREDENTIAL_KEY = (
     authentications.CredentialRef.anthropic_subscription().encode())
-
-
-@dataclass(frozen=True)
-class StoredOpenAICredential:
-    state: str
-    revision: int
-    tokens: authentications.OpenAITokenSet | None = None
-
-
 GOOGLE_AI_RECORD_TYPE = "google-ai-ultra-oauth"
 GOOGLE_AI_REFRESH_LOCK = "google-ai-ultra-refresh.lock"
 GOOGLE_AI_CREDENTIAL_KEY = authentications.CredentialRef.google_ai_ultra().encode()
 
 
 @dataclass(frozen=True)
-class StoredBoundSubscription:
-    """Anthropic and Ultra refresh a specific grant without holding the document lock.
-
-    Unlike OpenAI's locked exchange, their refresh finalizer needs a revision
-    to prove a later login or logout did not replace its token-free marker.
-    """
+class StoredSubscription:
+    """The revision identifies the exact refresh marker a writer can replace."""
 
     state: str
     revision: int
-    tokens: authentications.AnthropicTokenSet | authentications.GoogleAITokenSet | None = None
+    tokens: authentications.OpenAITokenSet | authentications.AnthropicTokenSet | authentications.GoogleAITokenSet | None = None
 
 
 @dataclass(frozen=True)
@@ -198,23 +186,6 @@ def _provider_record(document, key, label):
     return record
 
 
-def _openai_record(document):
-    record = _provider_record(document, OPENAI_CREDENTIAL_KEY, "OpenAI")
-    if record is None:
-        return None
-    if record.get("type") != OPENAI_RECORD_TYPE:
-        raise CredentialStorageError(
-            "OpenAI subscription record has an unsupported type")
-    state = record.get("state")
-    if state not in ["active", "refreshing", "reauth-required"]:
-        raise CredentialStorageError(
-            "OpenAI subscription record has an invalid state")
-    revision = _integer(
-        record.get("revision"), "OpenAI record revision")
-    tokens = _tokens_from_record(record) if state == "active" else None
-    return StoredOpenAICredential(state, revision, tokens)
-
-
 def _anthropic_tokens_from_record(record):
     try:
         account = None
@@ -260,7 +231,11 @@ def _bound_record(document, key, record_type, label, decode):
     if state not in ["active", "refreshing", "reauth-required"]:
         raise CredentialStorageError(f"{label} subscription record has an invalid state")
     revision = _integer(record.get("revision"), f"{label} record revision")
-    return StoredBoundSubscription(state, revision, decode(record) if state == "active" else None)
+    return StoredSubscription(state, revision, decode(record) if state == "active" else None)
+
+
+def _openai_record(document):
+    return _bound_record(document, OPENAI_CREDENTIAL_KEY, OPENAI_RECORD_TYPE, "OpenAI", _tokens_from_record)
 
 
 def _anthropic_record(document):
@@ -285,7 +260,7 @@ def _google_ai_record(document):
                          google_subscriptions.PROVIDER_NAME, _google_ai_tokens_from_record)
 
 
-def _active_record(tokens, revision):
+def _active_openai_record(tokens, revision):
     tokens = tokens.normalized()
     return {
         "type": OPENAI_RECORD_TYPE,
@@ -299,17 +274,6 @@ def _active_record(tokens, revision):
         "expires_at": tokens.expires_at,
         "last_refresh": tokens.last_refresh,
     }
-
-
-def _inactive_record(state, revision, attempt_id=None):
-    record = {
-        "type": OPENAI_RECORD_TYPE,
-        "state": state,
-        "revision": revision,
-    }
-    if attempt_id is not None:
-        record["attempt_id"] = attempt_id
-    return record
 
 
 def _active_anthropic_record(tokens, revision):
@@ -979,26 +943,10 @@ class JsonCredentialStorage:
             return selected
 
     async def store_openai_login(self, tokens):
-        normalized = tokens.normalized()
-        async with self._locked_document() as (
-                directory_fd, document):
-            revision = self._next_revision(document)
-            document["credentials"][OPENAI_CREDENTIAL_KEY] = (
-                _active_record(normalized, revision))
-            self._write_document_at(directory_fd, document)
-        return StoredOpenAICredential(
-            "active", revision, normalized)
+        return await self._store_login(tokens, OPENAI_CREDENTIAL_KEY, _active_openai_record)
 
     async def remove_openai_subscription(self):
-        async with self._locked_document() as (
-                directory_fd, document):
-            existed = (
-                OPENAI_CREDENTIAL_KEY in document["credentials"])
-            if existed:
-                self._next_revision(document)
-                del document["credentials"][OPENAI_CREDENTIAL_KEY]
-                self._write_document_at(directory_fd, document)
-            return existed
+        return await self._remove_subscription(OPENAI_CREDENTIAL_KEY)
 
     async def rotate_openai_subscription(
             self,
@@ -1008,94 +956,15 @@ class JsonCredentialStorage:
                 Awaitable[authentications.RefreshResult],
             ] = authentications.request_openai_token_refresh,
             clock=None):
-        """Refresh once under a cross-process, crash-safe transaction."""
-        async with self._locked_document() as (
-                directory_fd, document):
-            now = (clock or time.time)()
-            stored = _openai_record(document)
-            if stored is None:
-                raise authentications.RefreshPermanentError(
-                    "OpenAI subscription was logged out")
-            if stored.state != "active" or stored.tokens is None:
-                raise authentications.RefreshPermanentError(
-                    "an interrupted OpenAI refresh requires login")
-            if stored.tokens != current:
-                # Another supervisor completed a login or refresh first.
-                # Its durable state wins without using our stale token.
-                return stored.tokens
+        async def rotate(tokens):
+            result = await refresh(tokens.refresh_token)
+            return authentications.refreshed_openai_tokens(tokens, result, (clock or time.time)())
 
-            attempt_id = secrets.token_urlsafe(24)
-            refreshing_revision = self._next_revision(document)
-            document["credentials"][OPENAI_CREDENTIAL_KEY] = (
-                _inactive_record(
-                    "refreshing",
-                    refreshing_revision,
-                    attempt_id,
-                ))
-            self._write_document_at(directory_fd, document)
-
-            try:
-                result = await refresh(current.refresh_token)
-                refreshed = authentications.refreshed_openai_tokens(
-                    current, result, now)
-            except asyncio.CancelledError:
-                self._record_reauth_required(
-                    directory_fd, document)
-                raise
-            except authentications.RefreshTransientError as error:
-                if not error.request_may_have_been_sent:
-                    self._restore_after_unsent_failure(
-                        directory_fd, document, current)
-                else:
-                    self._record_reauth_required(
-                        directory_fd, document)
-                raise
-            except authentications.RefreshPermanentError:
-                self._record_reauth_required(
-                    directory_fd, document)
-                raise
-            except BaseException as error:
-                self._record_reauth_required(
-                    directory_fd, document)
-                raise authentications.RefreshIndeterminateError(
-                    "OpenAI refresh failed after its durable attempt "
-                    "record was created") from error
-
-            try:
-                revision = self._next_revision(document)
-                document["credentials"][OPENAI_CREDENTIAL_KEY] = (
-                    _active_record(refreshed, revision))
-                self._write_document_at(directory_fd, document)
-            except CredentialStorageError as error:
-                # The already-durable refreshing record omits the old refresh
-                # token. Even if the final write fails, another process will
-                # fail closed instead of replaying it.
-                raise authentications.RefreshIndeterminateError(
-                    "OpenAI returned refreshed tokens but Loki could not "
-                    "persist them; login is required") from error
-            return refreshed
-
-    def _restore_after_unsent_failure(
-            self, directory_fd, document, tokens):
-        try:
-            revision = self._next_revision(document)
-            document["credentials"][OPENAI_CREDENTIAL_KEY] = (
-                _active_record(tokens, revision))
-            self._write_document_at(directory_fd, document)
-        except CredentialStorageError as error:
-            raise authentications.RefreshIndeterminateError(
-                "OpenAI refresh was not sent, but Loki could not restore "
-                "the active credential record") from error
-
-    def _record_reauth_required(self, directory_fd, document):
-        try:
-            revision = self._next_revision(document)
-            document["credentials"][OPENAI_CREDENTIAL_KEY] = (
-                _inactive_record("reauth-required", revision))
-            self._write_document_at(directory_fd, document)
-        except CredentialStorageError:
-            # The previously fsynced refreshing record is already fail-closed.
-            pass
+        return await self._rotate_subscription(
+            current, rotate, label="OpenAI", lock=OPENAI_REFRESH_LOCK,
+            key=OPENAI_CREDENTIAL_KEY, record_type=OPENAI_RECORD_TYPE,
+            read=_openai_record, active=_active_openai_record,
+        )
 
     def load_anthropic_subscription(self, *, strict=True):
         return self._load_bound_subscription(_anthropic_record, strict)
@@ -1135,26 +1004,28 @@ class JsonCredentialStorage:
         return stored
 
     async def store_anthropic_login(self, tokens):
-        return await self._store_bound_login(tokens, ANTHROPIC_CREDENTIAL_KEY, _active_anthropic_record)
+        return await self._store_login(tokens, ANTHROPIC_CREDENTIAL_KEY, _active_anthropic_record)
 
     async def store_google_ai_login(self, tokens):
-        return await self._store_bound_login(tokens, GOOGLE_AI_CREDENTIAL_KEY, _active_google_ai_record)
+        return await self._store_login(tokens, GOOGLE_AI_CREDENTIAL_KEY, _active_google_ai_record)
 
-    async def _store_bound_login(self, tokens, key, active):
-        normalized = replace(tokens, grant_id=secrets.token_urlsafe(24)).normalized()
+    async def _store_login(self, tokens, key, active):
+        if key != OPENAI_CREDENTIAL_KEY:
+            tokens = replace(tokens, grant_id=secrets.token_urlsafe(24))
+        normalized = tokens.normalized()
         async with self._locked_document() as [directory_fd, document]:
             revision = self._next_revision(document)
             document["credentials"][key] = active(normalized, revision)
             self._write_document_at(directory_fd, document)
-        return StoredBoundSubscription("active", revision, normalized)
+        return StoredSubscription("active", revision, normalized)
 
     async def remove_anthropic_subscription(self):
-        return await self._remove_bound_subscription(ANTHROPIC_CREDENTIAL_KEY)
+        return await self._remove_subscription(ANTHROPIC_CREDENTIAL_KEY)
 
     async def remove_google_ai_subscription(self):
-        return await self._remove_bound_subscription(GOOGLE_AI_CREDENTIAL_KEY)
+        return await self._remove_subscription(GOOGLE_AI_CREDENTIAL_KEY)
 
-    async def _remove_bound_subscription(self, key):
+    async def _remove_subscription(self, key):
         async with self._locked_document() as [directory_fd, document]:
             if key not in document["credentials"]:
                 return False
@@ -1173,27 +1044,31 @@ class JsonCredentialStorage:
             result = await refresh(tokens)
             return authentications.refreshed_anthropic_tokens(tokens, result, (clock or time.time)())
 
-        return await self._rotate_bound_subscription(
+        return await self._rotate_subscription(
             current, rotate, label="Anthropic", lock=ANTHROPIC_REFRESH_LOCK,
             key=ANTHROPIC_CREDENTIAL_KEY, record_type=ANTHROPIC_RECORD_TYPE,
-            read=_anthropic_record, finish=self._finish_anthropic_attempt,
+            read=_anthropic_record, active=_active_anthropic_record,
         )
 
     async def rotate_google_ai_subscription(self, current, rotate=authentications.rotate_google_ai_tokens):
-        return await self._rotate_bound_subscription(
+        return await self._rotate_subscription(
             current, rotate, label=google_subscriptions.PROVIDER_NAME, lock=GOOGLE_AI_REFRESH_LOCK,
             key=GOOGLE_AI_CREDENTIAL_KEY, record_type=GOOGLE_AI_RECORD_TYPE,
-            read=_google_ai_record, finish=self._finish_google_ai_attempt,
+            read=_google_ai_record, active=_active_google_ai_record,
         )
 
-    async def _rotate_bound_subscription(self, current, rotate, *, label, lock, key, record_type, read, finish):
-        """Rotate the durable grant without holding the document lock over HTTP.
+    async def _rotate_subscription(self, current, rotate, *, label, lock, key, record_type, read, active):
+        """Only the supervisor holding this provider's lock can send its token.
 
-        Google must keep its proof key with the exact refresh grant. The
-        Anthropic transaction already protects that lifetime: serialize one
-        issuer's refresh, remove all secrets from its marker before delivery,
-        and refuse publication if a concurrent login or logout replaced it.
+        Lock the document only to publish the token-free marker and to settle
+        that same revision. Other providers and logout can write during HTTP.
+        A crash leaves no reusable token. Cancellation before the marker is
+        definitely unsent; after it, only the transport can establish that.
         """
+        async def finish(attempt, tokens):
+            await self._finish_bound_attempt(attempt, tokens, label=label, key=key, record_type=record_type,
+                                             read=read, active=active)
+
         attempt = None
         try:
             async with self._locked_file(lock):
@@ -1203,7 +1078,9 @@ class JsonCredentialStorage:
                         raise authentications.RefreshPermanentError(f"{label} subscription was logged out")
                     if stored.state != "active" or stored.tokens is None:
                         raise authentications.RefreshPermanentError(f"An interrupted {label} refresh requires login")
-                    if stored.tokens.grant_id != current.grant_id:
+                    # OpenAI has no local grant ID. Preserve its existing adoption
+                    # of the active tokens when another supervisor refreshes first.
+                    if key != OPENAI_CREDENTIAL_KEY and stored.tokens.grant_id != current.grant_id:
                         raise authentications.RefreshPermanentError(f"{label} login changed; restart Loki")
                     if stored.tokens != current:
                         return stored.tokens  # Another supervisor refreshed this grant.
@@ -1252,16 +1129,6 @@ class JsonCredentialStorage:
         except Exception as error:
             await invalidate()
             raise authentications.RefreshIndeterminateError(f"{label} refresh did not complete; log in again") from error
-
-    async def _finish_anthropic_attempt(self, attempt, tokens):
-        await self._finish_bound_attempt(attempt, tokens, label="Anthropic", key=ANTHROPIC_CREDENTIAL_KEY,
-                                         record_type=ANTHROPIC_RECORD_TYPE, read=_anthropic_record,
-                                         active=_active_anthropic_record)
-
-    async def _finish_google_ai_attempt(self, attempt, tokens):
-        await self._finish_bound_attempt(attempt, tokens, label=google_subscriptions.PROVIDER_NAME,
-                                         key=GOOGLE_AI_CREDENTIAL_KEY, record_type=GOOGLE_AI_RECORD_TYPE,
-                                         read=_google_ai_record, active=_active_google_ai_record)
 
     async def _finish_bound_attempt(self, attempt, tokens, *, label, key, record_type, read, active):
         async with self._locked_document() as [directory_fd, document]:

@@ -325,45 +325,27 @@ class EndpointAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(auth.CredentialUnavailable):
             await self.broker.lease(self.reference, "https://example.test/v1/chat/completions")
 
-    async def test_approval_waits_for_refresh_and_preserves_the_completed_tokens(self):
+    async def test_approval_during_openai_refresh_preserves_both_updates(self):
         tokens = auth.OpenAITokenSet(
             "sample-access", "sample-refresh", expires_at=10**12, last_refresh=1)
         await self.storage.store_openai_login(tokens)
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        waiting = asyncio.Event()
+        original = file_locks.try_lock_exclusive
+
+        def require_available(token):
+            try:
+                original(token)
+            except BlockingIOError:
+                self.fail('OpenAI held the document lock over HTTP')
 
         async def refresh(value):
             self.assertEqual(value, "sample-refresh")
-            entered.set()
-            await release.wait()
+            with mock.patch.object(file_locks, 'try_lock_exclusive', require_available):
+                await self.broker.approve_destinations(self.reference, [URL])
             return auth.RefreshResult("next-access", "next-refresh")
 
-        real_lock = file_locks.try_lock_exclusive
-
-        def observe(token):
-            try:
-                return real_lock(token)
-            except BlockingIOError:
-                waiting.set()
-                raise
-
-        async with AsyncExitStack() as actors:
-            rotation = await actors.enter_async_context(running_fixture_task(self.storage.rotate_openai_subscription(
-                tokens.normalized(), refresh=refresh)))
-            try:
-                await observe_fixture(entered.wait(), rotation)
-                with mock.patch.object(file_locks, "try_lock_exclusive", observe):
-                    saving = await actors.enter_async_context(running_fixture_task(self.broker.approve_destinations(
-                        self.reference, [URL])))
-                    await observe_fixture(waiting.wait(), saving, rotation)
-                    release.set()
-                    await asyncio.gather(rotation, saving)
-                self.assertEqual(self.storage.load_openai_subscription().tokens.refresh_token,
-                                 "next-refresh")
-                self.assertEqual(self.storage.approved_destinations(self.reference), frozenset({URL}))
-            finally:
-                release.set()
+        await self.storage.rotate_openai_subscription(tokens.normalized(), refresh=refresh)
+        self.assertEqual(self.storage.load_openai_subscription().tokens.refresh_token, "next-refresh")
+        self.assertEqual(self.storage.approved_destinations(self.reference), frozenset({URL}))
 
     async def test_controller_without_approval_permission_cannot_change_the_store(self):
         server, endpoint = await capabilities.CredentialCapabilityServer.create(

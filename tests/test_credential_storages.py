@@ -447,6 +447,36 @@ print('relative private store validated')
         self.assertEqual(stored.state, "active")
         self.assertEqual(stored.tokens, current.normalized())
 
+    async def test_cancelling_a_lock_wait_does_not_disable_future_leases(self):
+        current = (await self.storage.store_openai_login(tokens())).tokens
+        refresh = mock.AsyncMock(return_value=authentications.RefreshResult('access-b', 'refresh-b'))
+
+        async def rotate(previous):
+            return await self.storage.rotate_openai_subscription(previous, refresh=refresh)
+
+        credential = authentications.OpenAIChatGPTCredential(current, rotate=rotate)
+        waiting = asyncio.Event()
+        original = file_locks.try_lock_exclusive
+
+        def observe(token):
+            try:
+                original(token)
+            except BlockingIOError:
+                waiting.set()
+                raise
+
+        async with self.storage._locked_document():
+            with mock.patch.object(file_locks, 'try_lock_exclusive', observe):
+                async with running_fixture_task(credential.lease(rejected_generation=0)) as task:
+                    await observe_fixture(waiting.wait(), task)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+        refresh.assert_not_awaited()
+        self.assertEqual(self.storage.load_openai_subscription().tokens, current)
+        self.assertEqual((await credential.lease(rejected_generation=0)).value, 'access-b')
+        refresh.assert_awaited_once_with('refresh-a')
+
     async def test_cancelled_rotation_is_durably_fail_closed(self):
         current = tokens()
         await self.storage.store_openai_login(current)
@@ -483,6 +513,22 @@ print('relative private store validated')
             self.storage.load_openai_subscription().state,
             "reauth-required",
         )
+
+    async def test_openai_refresh_cannot_undo_logout_or_overwrite_a_new_login(self):
+        other = self.enterContext(closing(credential_storages.JsonCredentialStorage(self.directory)))
+        for replacement in [None, tokens('new-login', 'new-grant').normalized()]:
+            current = (await self.storage.store_openai_login(tokens())).tokens
+
+            async def refresh(_value):
+                await other.remove_openai_subscription()
+                if replacement is not None:
+                    await other.store_openai_login(replacement)
+                return authentications.RefreshResult('obsolete', 'obsolete-refresh')
+
+            with self.assertRaises(authentications.RefreshPermanentError):
+                await self.storage.rotate_openai_subscription(current, refresh=refresh)
+            saved = other.load_openai_subscription()
+            self.assertEqual(saved.tokens if saved else None, replacement)
 
     async def test_invalid_grant_is_durably_fail_closed(self):
         current = tokens()

@@ -710,7 +710,7 @@ class AnthropicStorageTests(unittest.IsolatedAsyncioTestCase):
     async def test_startup_leaves_an_orphaned_refresh_unavailable(self):
         stored = await self.storage.store_anthropic_login(anthropic_tokens())
         refresh = mock.AsyncMock(return_value=authentications.AnthropicRefreshResult("new-access", "new-refresh"))
-        with mock.patch.object(self.storage, "_finish_anthropic_attempt",
+        with mock.patch.object(self.storage, "_finish_bound_attempt",
                                side_effect=credential_storages.CredentialStorageError("could not write")):
             with self.assertRaises(authentications.RefreshIndeterminateError):
                 await self.storage.rotate_anthropic_subscription(stored.tokens, refresh)
