@@ -61,6 +61,11 @@ class GateTests(unittest.TestCase):
                 runtime.configured_workspace([])
         verify.assert_not_called()
 
+    def test_unreadable_ledger_refuses_launch(self):
+        with mock.patch.object(runtime.state, 'load_ledger', side_effect=PermissionError('read denied')), \
+                self.assertRaisesRegex(RuntimeIsolationError, 'read denied'):
+            runtime.configured_workspace([])
+
     def test_recorded_workspace_is_checked(self):
         workspace = os.getcwd()
         entry = {'profile': runtime.state.profile_name_for(workspace),

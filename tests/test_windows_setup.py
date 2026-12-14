@@ -617,15 +617,17 @@ class LedgerTests(unittest.TestCase):
             self.assertTrue(facts.owned_by_current_user)
             self.assertFalse(facts.group_or_other_access)
 
-    def test_missing_or_corrupt_ledger_is_empty(self):
+    def test_missing_ledger_is_empty_but_corrupt_ledger_is_refused(self):
         with tempfile.TemporaryDirectory() as root, mock.patch.object(
                 windows_state.paths, 'loki_state_dir', return_value=root):
             self.assertEqual(windows_setup.load_ledger()['workspaces'], {})
-            windows_setup.save_ledger({'workspaces': 'not a mapping'})
-            self.assertEqual(windows_setup.load_ledger()['workspaces'], {})
+            windows_setup.save_ledger({'version': windows_state.LEDGER_VERSION, 'workspaces': 'not a mapping'})
+            with self.assertRaises(ValueError):
+                windows_setup.load_ledger()
             with open(windows_state.ledger_path(), 'w', encoding='utf-8') as stream:
                 stream.write('{invalid')
-            self.assertEqual(windows_setup.load_ledger()['workspaces'], {})
+            with self.assertRaises(ValueError):
+                windows_setup.load_ledger()
 
     def test_publication_keeps_the_selected_directory_after_rename_and_replacement(self):
         with tempfile.TemporaryDirectory() as root:

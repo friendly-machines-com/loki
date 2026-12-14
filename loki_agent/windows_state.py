@@ -362,17 +362,26 @@ def ledger_path() -> str:
 
 
 def load_ledger() -> dict:
-    """Load the configured setup ledger, empty when absent or unreadable."""
+    """Only a missing ledger means first use.
+
+    Setup reloads under the mutex before editing grants. Treating a failed
+    read as an empty installation would discard other workspaces and their
+    recovery records on the next save.
+    """
     location = ledger_path()
     try:
-        with open(location, "r", encoding="utf-8") as stream:
+        stream = open(location, "r", encoding="utf-8")
+    except FileNotFoundError:
+        return {"version": LEDGER_VERSION, "workspaces": {}}
+    with stream:
+        try:
             blob = json.load(stream)
-    except (OSError, ValueError):
-        return {"version": LEDGER_VERSION, "workspaces": {}}
-    if not isinstance(blob, dict) or not isinstance(
-            blob.get("workspaces"), dict):
-        return {"version": LEDGER_VERSION, "workspaces": {}}
-    blob.setdefault("version", LEDGER_VERSION)
+        except (ValueError, RecursionError) as error:
+            raise ValueError('Invalid Windows workspace ledger') from error
+    if (not isinstance(blob, dict) or blob.get('version') != LEDGER_VERSION
+            or not isinstance(blob.get('workspaces'), dict)
+            or not all(isinstance(entry, dict) for entry in blob['workspaces'].values())):
+        raise ValueError('Invalid Windows workspace ledger')
     return blob
 
 

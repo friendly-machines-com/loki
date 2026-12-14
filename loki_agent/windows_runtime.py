@@ -113,7 +113,10 @@ def required_workspace(path):
     except api.WindowsApiError as error:
         raise RuntimeIsolationError(
             f"Cannot identify the workspace {path!r}: {error}") from error
-    ledger = state.load_ledger()
+    try:
+        ledger = state.load_ledger()
+    except (OSError, ValueError) as error:
+        raise RuntimeIsolationError(f'Cannot read the Windows workspace ledger: {error}') from error
     entry = ledger.get("workspaces", {}).get(key)
     if not isinstance(entry, dict) or not entry.get("grants"):
         raise RuntimeIsolationError(

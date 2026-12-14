@@ -82,6 +82,23 @@ class SetupTransactionTests(unittest.TestCase):
         delete.assert_called_once_with('profile')
         self.assertEqual(list(ledger['workspaces']), ['unrequested'])
 
+    def test_failed_reload_preserves_recovery_records_and_stops_mutation(self):
+        ledger = {'version': 1, 'workspaces': {'first': {'pending': True}}}
+        backend = setup.WindowsBackend(ledger)
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(state.paths, 'loki_state_dir', return_value=root):
+            state.save_ledger(ledger)
+            with mock.patch.object(api, 'current_user_sid', return_value='S-1-5-21-1-2-3-1001'), \
+                    mock.patch.object(api, 'named_mutex', side_effect=lambda *args, **kwargs: nullcontext()), \
+                    mock.patch.object(state.json, 'load', side_effect=PermissionError('read denied')), \
+                    mock.patch.object(backend, '_apply') as apply, mock.patch.object(backend, '_uninstall') as remove:
+                for checks in [backend.apply(None, None), backend.uninstall(ledger)]:
+                    self.assertEqual([check.status for check in checks], ['fail'])
+                    self.assertIn('read denied', checks[0].detail)
+                apply.assert_not_called()
+                remove.assert_not_called()
+            self.assertEqual(ledger, state.load_ledger())
+            self.assertTrue(ledger['workspaces']['first']['pending'])
+
     def test_coordination_failure_does_not_enter_mutation(self):
         backend = setup.WindowsBackend({})
         with mock.patch.object(api, 'current_user_sid', return_value='S-1-5-21-1-2-3-1001'), \

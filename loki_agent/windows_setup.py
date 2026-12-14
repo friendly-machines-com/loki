@@ -787,7 +787,7 @@ def register_explorer_hook(executable: str) -> str:
     return EXPLORER_KEY
 
 
-def first_run() -> int:
+def first_run(ledger: dict) -> int:
     """No arguments: install the Explorer entry, explain it, then edit.
 
     Windows has no shebang and no shell entry for this tool, so the first run
@@ -809,7 +809,6 @@ def first_run() -> int:
         "choose that entry. The editor then chooses which directories that "
         "workspace shares with the model connected to Loki.")
     root.destroy()
-    ledger = load_ledger()
     return run_editor(os.path.expanduser("~"), ledger, backend_for(ledger))
 
 
@@ -844,10 +843,14 @@ def main(argv: list[str] | None = None) -> int:
     if arguments and arguments[0] in ["-h", "--help"]:
         print(USAGE, end="")
         return 0
+    try:
+        ledger = load_ledger()
+    except (OSError, ValueError) as error:
+        print(f'loki-setup: cannot read the workspace ledger: {error}', file=sys.stderr)
+        return 1
     if not arguments:
-        return first_run()
+        return first_run(ledger)
     mode, rest = arguments[0], arguments[1:]
-    ledger = load_ledger()
     if mode == "--list":
         return list_workspaces(ledger)
     backend = backend_for(ledger)
