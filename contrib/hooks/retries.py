@@ -4,8 +4,8 @@ A configured user turn uses this policy INSTEAD OF the fixed LLM request retry
 policy. Loki supplies one retry_count shared by prepared-request replay and
 history continuation; it retains request identity and owns cancellable waits.
 Native context-window overflow finishes: replaying unchanged input cannot make
-it fit. Other formal turn_error failures remain retryable, including connection/
-DNS failures before generation starts. Only --max-retries imposes a count limit.
+it fit. Insufficient balance switches to an available fallback or stops.
+Other failures, including DNS errors, use backoff unless --fallback is set.
 Native overload facts select a slower initial delay using the same turn-wide
 count, not a second budget. This script neither imports Loki nor retains state
 or locates any other file. Provider retry-delay minimums are enforced by Loki,
@@ -61,12 +61,17 @@ def main():
     # from prose, and do not use the built-in quick-retry flag: a user-selected
     # hook owns long-wait recovery, including overloads that flag excludes.
     context_overflow = code == "context_length_exceeded" or category == "context_window"
-    switches = payload.get('switch_count', 0) if args.fallback else 0
+    # Waiting cannot refill a prepaid account. Use an authorized fallback
+    # immediately, or stop rather than retrying the same empty account forever.
+    insufficient_balance = (payload.get("http_status") == 402
+                            or code == "insufficient_balance_error"
+                            or provider_type == "insufficient_balance_error")
+    switches = payload.get('switch_count', 0)
     if type(switches) is not int or switches < 0:
         parser.error('switch_count must be a nonnegative integer')
     if payload.get("event") == "turn_error" and not context_overflow and (
             args.max_retries is None or count + switches < args.max_retries):
-        if args.fallback:
+        if args.fallback or insufficient_balance:
             if payload.get('fallback_available') is True:
                 result = {'action': 'fallback'}
             print(json.dumps(result))

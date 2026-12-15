@@ -406,6 +406,20 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
         }, cancel_event=asyncio.Event())
         self.assertEqual(decision, recoveries.RetryDecision(1800))
 
+    async def test_shipped_script_does_not_wait_for_account_credit(self):
+        payload = {'event': 'turn_error', 'cwd': self.session.shell_cwd, 'retry_count': 0}
+        pipeline = self.policy([])
+        for facts in [{'http_status': 402}, {'provider_code': 'insufficient_balance_error'},
+                      {'provider_error_type': 'insufficient_balance_error'}]:
+            for available in [True, False]:
+                decision = await pipeline.recover_turn(
+                    payload | facts | {'fallback_available': available}, cancel_event=asyncio.Event())
+                self.assertEqual(decision, recoveries.RetryDecision(None, fallback=available))
+        decision = await self.policy(['--max-retries', '1']).recover_turn(
+            payload | {'http_status': 402, 'fallback_available': True, 'switch_count': 1},
+            cancel_event=asyncio.Event())
+        self.assertEqual(decision, recoveries.RetryDecision(None))
+
     async def test_shipped_script_overload_backoff_keeps_retrying(self):
         failure = model_requests.failure_event(protocols.ResponseApiError(
             "Our servers are currently overloaded. Please try again later.",

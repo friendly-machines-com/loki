@@ -1423,6 +1423,9 @@ cwd = /an/existing/directory
 
 After restarting Loki/the ACP agent, the defaults are:
 
+- HTTP 402 or `insufficient_balance_error` switches immediately to the next
+  available connection, even without `--fallback`. If none is available, the
+  hook stops. Waiting cannot refill a prepaid account.
 - Ordinary failures wait **5 seconds** before the first retry.
 - Recognized server overload waits **10 minutes** before the first retry.
 - Waits double, up to **30 minutes**.
