@@ -481,6 +481,12 @@ def _response_retry_after(code, message):
 # inherit the quick-retry decision as its own eligibility rule.
 _RESPONSE_ERROR_CLASSES = {
     "context_length_exceeded": ("context_window", False),
+    "audio_too_large": ("audio_input", False),
+    "audio_too_short": ("audio_input", False),
+    "invalid_audio": ("audio_input", False),
+    "invalid_audio_data": ("audio_input", False),
+    "invalid_audio_format": ("audio_input", False),
+    "missing_audio_sample_rate": ("audio_input", False),
     "insufficient_quota": ("quota", False),
     "usage_not_included": ("subscription", False),
     "cyber_policy": ("cyber_policy", False),
@@ -560,6 +566,12 @@ class Provider:
     # arrives in. Display metadata only; never a request fact.
     reasoning_field: str | None = None
     input_modalities: frozenset[str] = frozenset()
+
+    @property
+    def audio_formats(self):
+        # Admission and replay must agree. A provider can advertise sound even
+        # where the selected protocol cannot transport a recording.
+        return formats.supported_audio_formats(self.kind) if "audio" in self.input_modalities else frozenset()
 
     @property
     def responses_lite(self):
@@ -815,7 +827,7 @@ class Provider:
             payload = {
                 "model": model,
                 "messages": formats.items_to_openai_chat_messages(
-                    items, target=target),
+                    items, target=target, allowed_audio=self.audio_formats),
             }
             if tools is not None:
                 payload["tools"] = tools
@@ -861,8 +873,8 @@ class Provider:
             # Keep the established instruction-prefix contract. Compaction must
             # not invent a subscription-wide translation for legitimate later
             # instructions; empty startup compaction is a local no-op instead.
-            instructions, input_items = (
-                formats.items_to_openai_responses_parts(items, target=target))
+            instructions, input_items = formats.items_to_openai_responses_parts(
+                items, target=target, allowed_audio=self.audio_formats)
             payload = {
                 "model": model,
                 "input": input_items,
@@ -954,7 +966,8 @@ class Provider:
             return payload
         if self.kind == google_subscriptions.PROTOCOL:
             from . import google_interactions
-            return google_interactions.request_payload(items, tools, model, self.max_tokens, target)
+            return google_interactions.request_payload(
+                formats.project_media(items, self.kind), tools, model, self.max_tokens, target)
         if self.kind == DUMMY:
             # Never sent over the wire; async_chat_completion short-circuits on
             # this kind before any HTTP happens.

@@ -272,6 +272,9 @@ def format_error(error: BaseException, *, include_streaming_hint: bool = True) -
     inference and always-streamed compaction need the same details; only the
     former can offer the HTTP streaming opt-out. Frontends own the output sink.
     """
+    if isinstance(error, ApiError | protocols.ResponseApiError) and error.category == "audio_input":
+        message = error.error_message if isinstance(error, ApiError) else str(error)
+        return f"{message}\nStart a new chat with fewer, shorter or re-encoded recordings."
     if isinstance(error, ApiError):
         return error.formatted(include_streaming_hint=include_streaming_hint)
     if isinstance(error, protocols.ResponseApiError):
@@ -307,6 +310,8 @@ def failure_event(error) -> dict | None:
         native = native.get(formats.OPENAI_RESPONSES) if isinstance(native, dict) else None
         if status == "failed" and isinstance(native, dict):
             failure["error"] = protocols.response_failed_error({"response": native})
+            if failure["error"].category == "audio_input":
+                failure["retry_forbidden"] = True
         return failure
     if isinstance(error, ApiError | protocols.ResponseApiError):
         kind = "api_error"
@@ -319,7 +324,9 @@ def failure_event(error) -> dict | None:
     else:
         return None
     failure = {"type": kind, "error": error}
-    if getattr(error, "retry_forbidden", False):
+    # The rejected recording is part of the saved request. Neither backoff
+    # nor a fresh idempotency key can change its duration or decoded size.
+    if getattr(error, "retry_forbidden", False) or getattr(error, "category", None) == "audio_input":
         failure["retry_forbidden"] = True
     return failure
 

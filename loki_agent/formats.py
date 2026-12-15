@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 
 from .diagnostics import debug_json
-from . import google_subscriptions, openai_models, process_outputs
+from . import audio_formats, google_subscriptions, openai_models, process_outputs
 
 
 logger = logging.getLogger(__name__)
@@ -106,7 +106,7 @@ def media_block(kind, value):
     return {"type": kind, "value": _copy(value)}
 
 
-def _image_source_from_url(value):
+def _media_source_from_url(value):
     if not isinstance(value, str):
         return {"type": "url", "url": value}
     if value.startswith("data:"):
@@ -1060,7 +1060,7 @@ def _chat_content_block(part):
         image = part.get("image_url", {})
         block = {
             "type": "image",
-            "source": _image_source_from_url(
+            "source": _media_source_from_url(
                 image.get("url") if isinstance(image, dict)
                 else image),
         }
@@ -1551,7 +1551,7 @@ def _responses_content_block(block):
                     "file_id": block.get("file_id"),
                 }
             else:
-                source = _image_source_from_url(
+                source = _media_source_from_url(
                     block.get("image_url", block.get("url")))
             result = {"type": "image", "source": source}
             _put_optional(result, "detail", block.get("detail"))
@@ -1577,6 +1577,11 @@ def _responses_content_block(block):
             _put_optional(result, "filename", block.get("filename"))
             known = [
                 "type", "file_id", "file_url", "file_data", "filename"]
+        elif block_type == "input_audio" and "audio_url" in block:
+            source = _media_source_from_url(block["audio_url"])
+            source["format"] = audio_formats.format_for_media_type(source.pop("media_type", None))
+            result = {"type": "audio", "source": source}
+            known = ["type", "audio_url"]
         else:
             audio = block.get("input_audio", block.get("audio", {}))
             if not isinstance(audio, dict):
@@ -1888,6 +1893,17 @@ def _provider_operation_call(item):
     )
 
 
+def _audio_fields(block):
+    # Saved histories can bypass the local attachment loader. Check the two
+    # fields both OpenAI encoders need before building either wire shape.
+    source = block.get("source")
+    if (not isinstance(source, dict) or source.get("type") != "base64"
+            or not isinstance(source.get("data"), str) or not source["data"]
+            or not isinstance(source.get("format"), str) or not source["format"]):
+        raise ProjectionError("cannot encode this audio source")
+    return {"data": source["data"], "format": source["format"]}
+
+
 def _chat_block(block, same_protocol):
     block_type = block.get("type")
     native = _protocol_fields(block, OPENAI_CHAT)
@@ -1936,16 +1952,7 @@ def _chat_block(block, same_protocol):
             })
         return result
     if block_type == "audio":
-        source = block.get("source", {})
-        if (source.get("type") != "base64"
-                or not source.get("data")
-                or not source.get("format")):
-            raise ProjectionError(
-                "OpenAI Chat cannot encode this audio source")
-        audio = {
-            "data": source["data"],
-            "format": source["format"],
-        }
+        audio = _audio_fields(block)
         if same_protocol:
             audio.update(_copy(native.get("audio_fields", {})))
         result = {"type": "input_audio", "input_audio": audio}
@@ -2203,13 +2210,66 @@ def _chat_response_messages(event, call_info, target=None):
     return [message] + provider_results + raw_messages
 
 
-def items_to_openai_chat_messages(events, target=None):
-    events = active_events(events)
+def supported_audio_formats(protocol):
+    if protocol == OPENAI_RESPONSES:
+        return frozenset(audio_formats.MEDIA_TYPES)
+    if protocol == OPENAI_CHAT:
+        return frozenset(["wav", "mp3"])
+    return frozenset()
+
+
+def project_media(events, protocol, allowed_audio=None):
+    """Adapt active input to the selected connection without changing the log.
+
+    Both OpenAI APIs require user messages for audio; Chat also requires them
+    for images. A user message between two parallel replies breaks the batch.
+    Keep the call IDs and emit one linked message after the last result only.
+    Re-evaluate old recordings on every request: fallback and summary routes
+    need not have the main connection's capabilities.
+    """
+    if allowed_audio is None:
+        allowed_audio = supported_audio_formats(protocol)
+    linked = []
+    result = []
+    calls = {}
+    for event in active_events(events):
+        tool = event.get("type") == "tool_result"
+        if not tool and linked:
+            result.append(message_item("user", linked))
+            linked = []
+        if event.get("type") == "model_response":
+            calls = {tool_call_id(call): call for call in response_tool_calls(event)}
+        if not tool and not (event.get("type") == "message" and event.get("role") == "user"):
+            result.append(event)
+            continue
+        content = []
+        media = []
+        for block in event.get("content", []):
+            kind = block.get("type") if isinstance(block, dict) else None
+            if kind == "audio" and (not allowed_audio or _audio_fields(block)["format"] not in allowed_audio):
+                content.append(text_block("[Audio omitted: this connection cannot accept the recording.]"))
+                continue
+            if tool and (kind == "audio" or (kind == "image" and protocol == OPENAI_CHAT)):
+                media.append(block)
+            else:
+                content.append(block)
+        result.append({**event, "content": content})
+        if media:
+            call_id = event.get("call_id")
+            name = event.get("name") or calls.get(call_id, {}).get("name") or "tool"
+            kinds = {block["type"] for block in media}
+            label = "Images" if kinds == {"image"} else "Audio" if kinds == {"audio"} else "Media"
+            linked.append(text_block(f"{label} returned by {name} (call {call_id}):"))
+            linked.extend(media)
+    if linked:
+        result.append(message_item("user", linked))
+    return result
+
+
+def items_to_openai_chat_messages(events, target=None, *, allowed_audio=None):
     messages = []
     call_info = {}
-    index = 0
-    while index < len(events):
-        event = events[index]
+    for event in project_media(events, OPENAI_CHAT, allowed_audio):
         event_type = event.get("type")
         if event_type == "message":
             role = event.get("role")
@@ -2226,49 +2286,19 @@ def items_to_openai_chat_messages(events, target=None):
             messages.extend(_chat_response_messages(
                 event, call_info, target=target))
         elif event_type == "tool_result":
-            # Chat tool/function replies accept text, unlike Anthropic/Responses
-            # tool results. Project images into a linked user message only on
-            # the wire, after the WHOLE reply batch: inserting it between two
-            # replies would interrupt the assistant's parallel tool calls.
-            # Canonical history retains the original result for save/resume and
-            # provider switches; projection neither stages nor duplicates it.
-            image_content = []
-            while index < len(events) and events[index].get("type") == "tool_result":
-                result = events[index]
-                call = call_info.get(result.get("call_id"), {})
-                native_call = _protocol_fields(call, OPENAI_CHAT)
-                text_blocks = []
-                images = []
-                for block in result.get("content", []):
-                    if isinstance(block, dict) and block.get("type") == "image":
-                        images.append(_chat_block(block, False))
-                    else:
-                        text_blocks.append(block)
-                content = _plain_content(text_blocks, "OpenAI Chat")
-                name = result.get("name") or call.get("name")
-                if native_call.get("legacy"):
-                    messages.append({
-                        "role": "function", "name": name, "content": content,
-                    })
-                else:
-                    messages.append({
-                        "role": "tool", "tool_call_id": result.get("call_id"),
-                        "content": content,
-                    })
-                if images:
-                    image_content.append({
-                        "type": "text",
-                        "text": f"Images returned by {name or 'tool'} (call {result.get('call_id')}):",
-                    })
-                    image_content.extend(images)
-                index += 1
-            if image_content:
-                messages.append({"role": "user", "content": image_content})
-            index -= 1
+            call = call_info.get(event.get("call_id"), {})
+            content = _plain_content(event.get("content", []), "OpenAI Chat")
+            if _protocol_fields(call, OPENAI_CHAT).get("legacy"):
+                messages.append({
+                    "role": "function", "name": event.get("name") or call.get("name"), "content": content,
+                })
+            else:
+                messages.append({
+                    "role": "tool", "tool_call_id": event.get("call_id"), "content": content,
+                })
         else:
             raise ProjectionError(
                 f"cannot project event {event_type!r} to OpenAI Chat")
-        index += 1
     return messages
 
 
@@ -2444,7 +2474,7 @@ def _anthropic_direct_content(event):
 
 
 def items_to_anthropic_parts(events, target=None):
-    events = active_events(events)
+    events = project_media(events, ANTHROPIC_MESSAGES)
     system = []
     messages = []
     index = 0
@@ -2568,19 +2598,14 @@ def _responses_block(block, role, same_protocol):
                 raise ProjectionError(
                     "OpenAI Responses cannot encode this file source")
             _put_optional(result, "filename", block.get("filename"))
+        elif same_protocol and wire_type in ["output_audio", "audio"]:
+            result = {"type": wire_type, "input_audio": _audio_fields(block)}
         else:
-            if (source.get("type") != "base64"
-                    or not source.get("data")
-                    or not source.get("format")):
-                raise ProjectionError(
-                    "OpenAI Responses cannot encode this audio source")
-            result = {
-                "type": wire_type,
-                "input_audio": {
-                    "data": source["data"],
-                    "format": source["format"],
-                },
-            }
+            audio = _audio_fields(block)
+            mime = audio_formats.MEDIA_TYPES.get(audio["format"])
+            if role != "user" or not mime:
+                raise ProjectionError("OpenAI Responses cannot encode this audio source")
+            result = {"type": "input_audio", "audio_url": f"data:{mime};base64,{audio['data']}"}
         if same_protocol:
             result.update({
                 key: _copy(value) for key, value in native.items()
@@ -2722,14 +2747,14 @@ def _responses_tool_output(blocks):
     return rendered
 
 
-def items_to_openai_responses_parts(events, target=None):
+def items_to_openai_responses_parts(events, target=None, *, allowed_audio=None):
     """Extract the instruction prefix without inventing later role translations.
 
     The selected Provider packs that prefix for its qualified wire profile.
     Later instruction events retain their original role and position; a compaction
     checkpoint is not permission to rewrite their authority or hoist them.
     """
-    events = active_events(events)
+    events = project_media(events, OPENAI_RESPONSES, allowed_audio)
     instructions = []
     input_items = []
     instruction_prefix_open = True
