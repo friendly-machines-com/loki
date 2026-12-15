@@ -96,6 +96,21 @@ class SelectionTests(unittest.TestCase):
         changed = selected.fallback('main', selected.effective_config('main'))
         self.assertIsNone(changed.fallback('main', changed.effective_config('main')))
 
+    def test_resume_main_after_adding_helper_checks_saved_destination(self):
+        original = routes(POLICY.split('[selection.auxiliary]')[0])
+        descriptor = connections.connection_descriptor_from_config(original.effective_config('main'))
+        state = {'connection': descriptor.to_dict(), 'model_selections': original.snapshot()}
+        resumed = routes()
+        resumed.restore(state)
+        self.assertEqual(resumed.restored_main(descriptor), self.main)
+        with self.assertRaises(ValueError):
+            routes(POLICY.replace('one.example', 'different.example')).restore(state)
+
+        resumed.effective_config('auxiliary', self.main)
+        state['model_selections'] = resumed.snapshot()
+        with self.assertRaises(ValueError):
+            routes(POLICY.replace('two.example', 'different.example')).restore(state)
+
     def test_fallback_resume_and_tampering(self):
         changed = self.routes.fallback('main', self.main)
         target = changed.effective_config('main')

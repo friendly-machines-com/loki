@@ -201,7 +201,7 @@ class Routes:
         saved = state.get('model_selections')
         if saved is None:
             return
-        if not isinstance(saved, dict) or saved.get('policy') != self.source.routing_digest():
+        if not isinstance(saved, dict) or not isinstance(saved.get('policy'), str):
             raise ValueError('Saved model selection settings have changed; select a connection again')
         choices = saved.get('choices')
         pins = saved.get('pins')
@@ -218,6 +218,13 @@ class Routes:
             elif (not isinstance(name, str) or name not in self.source.named_connections
                   or (name not in policy.candidates and not (purpose == 'main' and purpose in pins))):
                 raise ValueError('Saved connection is not permitted by current policy')
+        if saved['policy'] != self.source.routing_digest():
+            # Adding an unused helper changes the whole policy digest. Only
+            # main has a saved descriptor to check for reuse of its name.
+            main = choices.get('main')
+            if (len(choices) != 1 or main is None or
+                    connections.connection_descriptor_from_config(self.config(main)).to_dict() != state.get('connection')):
+                raise ValueError('Saved model selection settings have changed; select a connection again')
         self.choices = choices.copy()
         self.pins = set(pins)
 
