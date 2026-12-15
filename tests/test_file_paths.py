@@ -755,11 +755,11 @@ class FilePathTests(unittest.TestCase):
         (self.project / 'image.png').write_bytes(b'not an image')
         if os.name != 'posix':
             # Lexical `..` selects the project's non-image copy here.
-            with self.assertRaises(terminal_frontend.ImageAttachmentError):
-                terminal_frontend.load_image_attachment(
+            with self.assertRaises(terminal_frontend.AttachmentError):
+                terminal_frontend.load_attachment(
                     'link/../image.png', base_dir=str(self.project))
         else:
-            image = terminal_frontend.load_image_attachment(
+            image = terminal_frontend.load_attachment(
                 'link/../image.png', base_dir=str(self.project))
             self.assertEqual(image.byte_size, len(correct))
             self.assertEqual(image.media_type, 'image/png')
@@ -770,8 +770,8 @@ class FilePathTests(unittest.TestCase):
             self.assertEqual(base64.b64decode(image.encoded_data), correct)
         for path in ['missing/../image.png', 'image.png/']:
             with self.subTest(path=path):
-                with self.assertRaises(terminal_frontend.ImageAttachmentError):
-                    terminal_frontend.load_image_attachment(
+                with self.assertRaises(terminal_frontend.AttachmentError):
+                    terminal_frontend.load_attachment(
                         path, base_dir=str(self.project))
 
     @unittest.skipUnless(os.name == 'posix', 'native FIFO and regular-file symlink lookup')

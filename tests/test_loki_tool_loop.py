@@ -287,7 +287,7 @@ class TerminalImageCommandTests(unittest.TestCase):
             with open(path, 'wb') as stream:
                 stream.write(data)
 
-            image = terminal_frontend.load_image_attachment(
+            image = terminal_frontend.load_attachment(
                 "picture.dat", base_dir=tmpdir)
             with open(path, 'wb') as stream:
                 stream.write(b'changed later')
@@ -327,30 +327,31 @@ class TerminalImageCommandTests(unittest.TestCase):
             large_path.write_bytes(b"\x89PNG\r\n\x1a\npayload")
 
             with self.assertRaisesRegex(
-                    terminal_frontend.ImageAttachmentError,
+                    terminal_frontend.AttachmentError,
                     "cannot read"):
-                terminal_frontend.load_image_attachment(
+                terminal_frontend.load_attachment(
                     "missing.png", base_dir=tmpdir)
             with self.assertRaisesRegex(
-                    terminal_frontend.ImageAttachmentError,
+                    terminal_frontend.AttachmentError,
                     "unsupported image data"):
-                terminal_frontend.load_image_attachment(
+                terminal_frontend.load_attachment(
                     str(text_path), base_dir=tmpdir)
             # A directory is refused on both platforms; Windows reports it
             # through the denied open, so only the contract is asserted here.
-            with self.assertRaises(terminal_frontend.ImageAttachmentError):
-                terminal_frontend.load_image_attachment(
+            with self.assertRaises(terminal_frontend.AttachmentError):
+                terminal_frontend.load_attachment(
                     tmpdir, base_dir=tmpdir)
             with self.assertRaisesRegex(
-                    terminal_frontend.ImageAttachmentError,
+                    terminal_frontend.AttachmentError,
                     "maximum"):
-                terminal_frontend.load_image_attachment(
+                terminal_frontend.load_attachment(
                     str(large_path), base_dir=tmpdir, max_bytes=8)
 
     def test_image_path_is_the_literal_rest_of_the_command(self):
         for path in ["foo bar", r"C:\work\screen shot.png", ' "screen shot.png" ', "'quote", " "]:
             with self.subTest(path=path):
-                self.assertEqual(attachments.image_argument_path(f"/image {path}"), path)
+                for kind in ['image', 'audio']:
+                    self.assertEqual(attachments.parse_command(f"/{kind} {path}"), (kind, path))
 
     def _run_terminal(self, messages, tmpdir, turn_runner=None):
         loki.CREDENTIALS = CredentialStore({
@@ -493,6 +494,34 @@ class TerminalImageCommandTests(unittest.TestCase):
         self.assertTrue(staged, status_updates)
         self.assertTrue(any(
             ",img:0}" in text for text in status_updates[staged[0] + 1:]), status_updates)
+
+    def test_audio_is_opt_in_and_staged_in_one_ordered_media_queue(self):
+        from audio_fixtures import wav_bytes
+        from image_fixtures import PNG_BYTES
+        captured = []
+
+        async def change_connection(items, **kwargs):
+            captured.append(copy.deepcopy(items[-1]['content']))
+            loki.apply_runtime_config(connections.make_runtime_config(
+                'https://provider.test/v1', protocols.OPENAI_CHAT, model='sound', input_modalities=['text', 'audio']))
+            return ''
+
+        with tempfile.TemporaryDirectory() as directory:
+            with tempfile.NamedTemporaryFile(dir=directory, suffix=' voice file.wav', delete=False) as audio:
+                audio.write(wav_bytes())
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as image:
+                image.write(PNG_BYTES)
+            with mock.patch.object(terminal_frontend, '_queued_inputs', terminal_frontend._QueuedInputs()):
+                status, _, stdout, stderr = self._run_terminal([
+                    '/audio ' + audio.name, 'switch', '/image ' + image.name, '/audio ' + audio.name,
+                    '/queue media move 2 before 1', '/audio ' + audio.name, '/queue audio delete 3',
+                    'compare', '/audio ' + audio.name, '', 'new prompt', '/quit'], directory, change_connection)
+        self.assertEqual(status, 0)
+        self.assertIn('audio input', stderr)
+        self.assertIn('audio/wav', stdout)
+        self.assertEqual([[block['type'] for block in content] for content in captured],
+                         [['text'], ['text', 'audio', 'image'], ['audio'], ['text']])
+        self.assertEqual(base64.b64decode(captured[2][0]['source']['data']), wav_bytes())
 
     def test_stale_image_delete_after_real_consumption_preserves_new_image(self):
         for collection in ["images", "img"]:

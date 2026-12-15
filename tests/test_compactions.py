@@ -1423,10 +1423,10 @@ print(json.dumps(result))
         self.event = worker.cancel_event
         self.event.set()
         staged = object()
-        worker._pending_images.append(staged)
+        worker._pending_media.append(staged)
         self.assertEqual(await worker.prompt(self.params("/compact")), {"stopReason": "end_turn"})
         self.assertFalse(self.event.is_set())
-        self.assertEqual(worker._pending_images, [staged])
+        self.assertEqual(worker._pending_media, [staged])
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.session.transcript_items[-1]["type"], "context_replace")
         self.assertNotIn('"text": "/compact"', json.dumps(self.session.transcript_items))
@@ -1434,7 +1434,7 @@ print(json.dumps(result))
             self.assertEqual(json.load(stream)["schema"], "day-agent.session.v5")
         self.assertIn("Context compacted", json.dumps(messages))
         self.assertFalse(any(message.get("params", {}).get("update", {}).get("sessionUpdate") == "usage_update" for message in messages))
-        worker._pending_images.clear()
+        worker._pending_media.clear()
         self.assertEqual(await worker.prompt(self.params("ordinary after compact")), {"stopReason": "end_turn"})
         self.assertEqual(len(self.sent), 2)
 
@@ -1969,7 +1969,7 @@ print(json.dumps(result))
             try:
                 await observe_fixture(sampling_ready.wait(), owner)
                 staged = object()
-                worker._pending_images.append(staged)
+                worker._pending_media.append(staged)
                 for request_id in [2, 3]:
                     await worker.handle({"id": request_id, "method": "session/prompt", "params": self.params("/compact")}, concurrent=True)
                 shared = worker.compaction_requests.pending
@@ -1991,7 +1991,7 @@ print(json.dumps(result))
                     self.assertFalse(any(message.get("id") == 1 for message in messages))
                     self.assertEqual([message["result"] for message in messages if message.get("id") in [2, 3, 5]],
                                      [{"stopReason": "end_turn"}] * 3)
-                    self.assertEqual(worker._pending_images, [staged])
+                    self.assertEqual(worker._pending_media, [staged])
                     self.assertEqual(self.pipeline.finish_turn.await_count, 0)
                     final_release.set()
                 await owner
@@ -2023,7 +2023,7 @@ print(json.dumps(result))
         self.assertTrue(all("summary" not in update for update in updates))
         self.assertIsNone(worker.compaction_requests.pending)
         self.assertNotIn('"text": "/compact"', json.dumps(self.session.transcript_items))
-        worker._pending_images.clear()
+        worker._pending_media.clear()
 
     async def _tool_less_request(self, follow_up):
         self.idle_routing = False

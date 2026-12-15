@@ -3859,8 +3859,8 @@ class LocalCommandJourneyTests(_ACPFrontFixture, unittest.IsolatedAsyncioTestCas
 
     def _advertisement(self, commands):
         names = [command["name"] for command in commands]
-        self.assertEqual(set(names), {"status", "account", "compact", "pwd", "cd", "image", "thinking", "trace"})
-        self.assertEqual(len(names), 8)
+        self.assertEqual(set(names), {"status", "account", "compact", "pwd", "cd", "image", "audio", "thinking", "trace"})
+        self.assertEqual(len(names), len(set(names)))
         self.assertNotIn("ps", names)
         self.assertNotIn("todo", names)
         self.assertTrue(all(command["description"] for command in commands))
@@ -4341,7 +4341,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                             previous = list(worker.session.transcript_items)
                         else:
                             loki.load_chat_log(path)
-                        worker._pending_images.append(image)
+                        worker._pending_media.append(image)
                         params = self._params(text)
                         reply = await channel.request('session/prompt', params)
                         await worker._prompt_task

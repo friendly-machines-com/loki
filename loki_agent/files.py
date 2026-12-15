@@ -304,9 +304,9 @@ def run_read(file_path: str, offset: int | None = None, limit: int | None = None
         if _stat_identity(os.fstat(source.fileno())) != _stat_identity(facts):
             raise OSError('file changed while it was being read')
         if image or attachments.image_media_type(source.buffer.peek(12)):
-            maximum = attachments.IMAGE_ATTACHMENT_MAX_BYTES
+            maximum = attachments.ATTACHMENT_MAX_BYTES
             if facts.st_size > maximum:
-                raise attachments.ImageAttachmentError(
+                raise attachments.AttachmentError(
                     f"image is {facts.st_size} bytes; maximum is {maximum} bytes")
             data = source.buffer.read(maximum + 1)
             snapshot = attachments.image_attachment_from_bytes(file_path, data)

@@ -11,7 +11,7 @@ import sys
 import uuid
 from dataclasses import dataclass
 
-from . import compactions, connections, model_requests, paths, savefiles
+from . import attachments, compactions, connections, model_requests, paths, process_outputs, savefiles
 from . import (
     acp_commands,
     acps,
@@ -112,8 +112,9 @@ class Worker:
         # and option changes can execute/write logs without leasing credentials.
         # Prompt/config admission therefore checks this existing approval owner.
         self._pending_open: PendingSessionOpen | None = None
-        # Images staged by /image, attached to the next real-turn prompt.
-        self._pending_images: list = []
+        # Local /image and /audio snapshots belong to the next real prompt,
+        # not to the ACP client or the command that staged them.
+        self._pending_media: list = []
 
     def write(self, message):
         if self.protocol_version == 2 and message.get("method") == "session/update":
@@ -1155,6 +1156,10 @@ class Worker:
                 self.write(acps.notification('session/update', {'sessionId': self.session_id, 'update': {
                     'sessionUpdate': 'user_message', 'messageId': message_id, 'content': []}}))
                 for block in content:
+                    # Even a saved message without its original ACP presentation
+                    # must not put local recordings or images into a replay frame.
+                    if block.get('type') in ['audio', 'image']:
+                        block = formats.text_block(process_outputs.MEDIA_PLACEHOLDERS[block['type']])
                     self.write(acps.notification('session/update', {'sessionId': self.session_id, 'update': {
                         'sessionUpdate': 'user_message_chunk', 'messageId': message_id, 'content': block}}))
                 previous_kind = 'user'
@@ -1401,8 +1406,8 @@ class Worker:
                     "session/update",
                     acp_events.agent_message_chunk(
                         self.session_id, outcome.text)))
-            if outcome.image is not None:
-                self._pending_images.append(outcome.image)
+            if outcome.attachment is not None:
+                self._pending_media.append(outcome.attachment)
             if outcome.model_text is None:
                 return {"stopReason": "end_turn"}
             user_text = outcome.model_text
@@ -1410,9 +1415,13 @@ class Worker:
         user_content = []
         if user_text:
             user_content.append(formats.text_block(user_text))
-        user_content.extend(
-            image.content_block() for image in self._pending_images)
-        self._pending_images.clear()
+        config = self.session.runtime_config
+        allowed = config.chat_provider.audio_formats if config else frozenset()
+        try:
+            user_content.extend(item.content_block(allowed_audio=allowed) for item in self._pending_media)
+        except attachments.AttachmentError as error:
+            raise TurnFailure(f"{error} Select a compatible model to send the staged audio.") from error
+        self._pending_media.clear()
         user_event = formats.message_item("user", user_content)
         if acp_message is not None:
             # ACP insertion identity must survive retained-user replay. Keep

@@ -24,16 +24,16 @@ class Outcome:
     """What one command produced.
 
     ``text`` is streamed to the client.  ``model_text`` replaces the prompt
-    text and runs a normal turn (used by ``!command``).  ``image`` is staged
-    for the next prompt.
+    text and runs a normal turn (used by ``!command``). ``attachment`` is
+    staged for the next prompt.
     """
 
-    __slots__ = ["text", "model_text", "image"]
+    __slots__ = ["text", "model_text", "attachment"]
 
-    def __init__(self, text=None, model_text=None, image=None):
+    def __init__(self, text=None, model_text=None, attachment=None):
         self.text = text
         self.model_text = model_text
-        self.image = image
+        self.attachment = attachment
 
 
 # Model selection is native ACP configuration; commands also express atomic
@@ -45,6 +45,7 @@ LOCAL_COMMANDS = [
     ("pwd", "Show the shell working directory"),
     ("cd", "Change the shell working directory"),
     ("image", "Stage a local image for the next prompt"),
+    ("audio", "Stage a local recording for the next prompt"),
     ("thinking", "Choose effort, thinking mode, token allowance, or retention"),
     ("trace", "Show or hide thinking: /trace thinking on|off"),
 ]
@@ -74,12 +75,13 @@ def parse(text: str):
     compact = command_deliveries.compact_argument(stripped)
     if compact is not None:
         return "compact", compact
+    attachment = attachments.parse_command(text)
+    if attachment is not None:
+        return attachment
     head, _separator, argument = stripped.partition(" ")
     name = head[1:]
     if name not in _LOCAL_NAMES:
         return None
-    if name == "image":
-        return name, attachments.image_argument_path(text)
     return name, argument.strip()
 
 
@@ -91,6 +93,8 @@ async def run(text: str, session, *, cancel_event=None):
     name, argument = parsed
     if name == "!":
         return await _bang(argument, cancel_event)
+    if name in ["image", "audio"]:
+        return _stage(name, argument, session)
     if name == "status" and argument == "save":
         return await _status_save(argument, session)
     handler = _HANDLERS[name]
@@ -184,16 +188,18 @@ async def _cd(argument: str, session) -> Outcome:
     return Outcome(text="cd: " + ("\n".join(captured) or "failed"))
 
 
-async def _image(argument: str, session) -> Outcome:
+def _stage(name, argument, session) -> Outcome:
     try:
-        image = attachments.load_image_attachment(argument, base_dir=session.shell_cwd)
-    except attachments.ImageAttachmentError as error:
-        return Outcome(text=f"image: {error}")
+        config = session.runtime_config
+        item = attachments.load_attachment(
+            argument, name, base_dir=session.shell_cwd,
+            allowed_audio=config.chat_provider.audio_formats if config else frozenset())
+    except attachments.AttachmentError as error:
+        return Outcome(text=f"{name}: {error}")
     return Outcome(
-        text=(
-            f"Attached image for next prompt: {loki.display_path(image.path)} "
-            f"({image.media_type}, {image.byte_size} bytes)"),
-        image=image,
+        text=(f"Attached {name} for next prompt: {loki.display_path(item.path)} "
+              f"({item.media_type}, {item.byte_size} bytes)"),
+        attachment=item,
     )
 
 
@@ -214,5 +220,4 @@ _HANDLERS = {
     "account": _account,
     "pwd": _pwd,
     "cd": _cd,
-    "image": _image,
 }

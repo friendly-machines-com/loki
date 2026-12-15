@@ -102,12 +102,12 @@ class ImageReadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(diagnostic, result["content"])
                 self.assertNotIn(path, self.session.file_observations)
         path = self.make_file()
-        with mock.patch.object(attachments, "IMAGE_ATTACHMENT_MAX_BYTES", len(PNG_BYTES) - 1):
+        with mock.patch.object(attachments, "ATTACHMENT_MAX_BYTES", len(PNG_BYTES) - 1):
             _, result, _ = await self.execute(path)
         self.assertFalse(result["ok"], result)
         self.assertIn("maximum", result["content"])
         self.assertNotIn(path, self.session.file_observations)
-        with mock.patch.object(attachments, "IMAGE_ATTACHMENT_MAX_BYTES", len(PNG_BYTES)):
+        with mock.patch.object(attachments, "ATTACHMENT_MAX_BYTES", len(PNG_BYTES)):
             _, result, _ = await self.execute(path)
         self.assertTrue(result["ok"], result)
 

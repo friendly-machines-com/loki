@@ -24,7 +24,7 @@ from .jobs import ManualShellError
 from . import command_deliveries
 from . import compactions
 from . import formats, google_subscriptions
-from .attachments import ImageAttachmentError, load_image_attachment
+from .attachments import AttachmentError, load_attachment
 from . import authentications
 from . import credential_capabilities
 from . import credential_runtimes
@@ -118,13 +118,13 @@ def _redraw_status():
 
 
 @dataclass(frozen=True)
-class _QueuedImage:
+class _QueuedAttachment:
     id: int
-    image: attachments.StagedImage
+    attachment: attachments.StagedAttachment
 
 
 class _QueuedInputs:
-    """What /queue reports on and edits: the input FIFO and staged images.
+    """What /queue edits: the input FIFO and one ordered media queue.
 
     Both lifetimes belong to the running frontend; async_main registers its
     input session here so the immediate /queue handler can snapshot and edit
@@ -133,18 +133,24 @@ class _QueuedInputs:
 
     def __init__(self):
         self.session = None
-        self.staged_images = []
-        self._next_image_id = 1
+        self.staged_media = []
+        self._next_attachment_id = 1
 
     def reset(self, session):
-        """Bind SESSION's queue view and return the fresh staged-images list."""
+        """Bind SESSION's queue view and return the fresh staged-media list."""
         self.session = session
-        self.staged_images.clear()
-        return self.staged_images
+        self.staged_media.clear()
+        return self.staged_media
 
-    def stage_image(self, image):
-        self.staged_images.append(_QueuedImage(self._next_image_id, image))
-        self._next_image_id += 1
+    def stage_media(self, item):
+        self.staged_media.append(_QueuedAttachment(self._next_attachment_id, item))
+        self._next_attachment_id += 1
+
+    def entries(self, collection):
+        if collection == 'media':
+            return list(self.staged_media)
+        prefix = 'image/' if collection == 'images' else 'audio/'
+        return [entry for entry in self.staged_media if entry.attachment.media_type.startswith(prefix)]
 
     def pending_entries(self) -> list:
         if self.session is None:
@@ -246,7 +252,7 @@ def _immediate_account_read(argument: str):
 
 
 def _queue_usage():
-    print("usage: /queue [texts | txt | images | img] "
+    print("usage: /queue [texts | txt | images | img | audio | media] "
           "[delete ID | move ID before OTHER_ID | move ID end | edit ID TEXT]")
 
 
@@ -264,20 +270,19 @@ def _print_queued_texts():
           "/queue texts edit ID TEXT - replace")
 
 
-def _print_staged_images():
-    entries = list(_queued_inputs.staged_images)
+def _print_staged_media(collection):
+    entries = _queued_inputs.entries(collection)
     if not entries:
-        print("No staged images.")
+        print(f"No staged {collection}.")
         return
-    print("Staged images (sent with the next prompt):")
+    print(f"Staged {collection} (sent with the next prompt):")
     for entry in entries:
-        image = entry.image
+        item = entry.attachment
         _print_text_line(
             f"[id {entry.id}] ",
-            f"{display_path(image.path)} "
-            f"({image.media_type}, {image.byte_size} bytes)")
-    print("/queue images delete ID - remove; "
-          "/queue images move ID before OTHER_ID | move ID end - reorder")
+            f"{display_path(item.path)} ({item.media_type}, {item.byte_size} bytes)")
+    print(f"/queue {collection} delete ID - remove; "
+          f"/queue {collection} move ID before OTHER_ID | move ID end - reorder")
 
 
 def _queue_entry(word, entries, label):
@@ -304,21 +309,26 @@ def _immediate_queue(argument: str):
     words = argument.split()
     if not words:
         print(f"Queued texts: {len(_queued_inputs.pending_entries())}; "
-              f"staged images: {len(_queued_inputs.staged_images)}.")
-        print("Subcommands: /queue texts (or txt), /queue images (or img).")
+              f"staged images: {len(_queued_inputs.entries('images'))}; "
+              f"staged audio: {len(_queued_inputs.entries('audio'))}.")
+        print("Subcommands: /queue texts (or txt), /queue images (or img), /queue audio, /queue media.")
         return
     words[0] = {"txt": "texts", "img": "images"}.get(words[0], words[0])
     if words == ["texts"]:
         _print_queued_texts()
         return
-    if words == ["images"]:
-        _print_staged_images()
+    collection = words[0]
+    media = collection in ["images", "audio", "media"]
+    if media and len(words) == 1:
+        _print_staged_media(collection)
         return
-    if words[:2] == ["images", "edit"]:
-        print("A staged image cannot be edited; delete it and stage "
-              "another with /image PATH.")
+    if media and words[1] == "edit":
+        if collection == "images":
+            print("A staged image cannot be edited; delete it and stage another with /image PATH.")
+        else:
+            print("Delete the attachment and stage another with /audio PATH or /image PATH.")
         return
-    if len(words) < 3 or words[0] not in ["texts", "images"]:
+    if len(words) < 3 or not (media or collection == "texts"):
         _queue_usage()
         return
     operation = words[1]
@@ -339,10 +349,9 @@ def _immediate_queue(argument: str):
     else:
         _queue_usage()
         return
-    is_text = words[0] == "texts"
-    entries = (_queued_inputs.pending_entries() if is_text
-               else list(_queued_inputs.staged_images))
-    label = "Queued text" if is_text else "Staged image"
+    is_text = collection == "texts"
+    entries = _queued_inputs.pending_entries() if is_text else _queued_inputs.entries(collection)
+    label = "Queued text" if is_text else "Staged image" if collection == "images" else "Staged attachment"
     entry = _queue_entry(words[2], entries, label)
     if entry is None:
         return
@@ -360,15 +369,15 @@ def _immediate_queue(argument: str):
             queue.move_text(entry.id, before.id if before else None)
         _print_queued_texts()
     else:
-        images = _queued_inputs.staged_images
+        staged = _queued_inputs.staged_media
         if operation == "delete":
-            images.remove(entry)
+            staged.remove(entry)
         elif entry != before:
-            images.remove(entry)
-            target = images.index(before) if before else len(images)
-            images.insert(target, entry)
-        _terminal_activity.set_queued_images(len(images))
-        _print_staged_images()
+            staged.remove(entry)
+            target = staged.index(before) if before else len(staged)
+            staged.insert(target, entry)
+        _terminal_activity.update_media_counts()
+        _print_staged_media(collection)
 
 
 def _emit_immediate_output(command, text, *, is_error=False):
@@ -491,6 +500,7 @@ class TerminalActivityStatus:
     compaction_running: bool = False
     queued_prompts: int = 0
     queued_images: int = 0
+    queued_audio: int = 0
 
     def _set(self, field_name: str, value):
         if getattr(self, field_name) == value:
@@ -510,11 +520,17 @@ class TerminalActivityStatus:
     def set_queued_images(self, count: int):
         self._set("queued_images", max(0, int(count)))
 
+    def update_media_counts(self):
+        images = len(_queued_inputs.entries('images'))
+        self.set_queued_images(images)
+        self._set("queued_audio", len(_queued_inputs.staged_media) - images)
+
     def reset(self):
         self.turn_running = False
         self.compaction_running = False
         self.queued_prompts = 0
         self.queued_images = 0
+        self.queued_audio = 0
 
 
 _terminal_activity = TerminalActivityStatus()
@@ -913,6 +929,8 @@ def _status_fields(activity):
         "todos_total": len(todos),
         "queued_prompts": activity.queued_prompts,
         "queued_images": activity.queued_images,
+        "audio_count": f",audio:{activity.queued_audio}" if activity.queued_audio else "",
+        "audio_command": ", /audio PATH" if current_config() and current_config().chat_provider.audio_formats else "",
         "mode": current_agent_mode(),
         "cwd": display_path(current_shell_cwd()),
     }
@@ -929,8 +947,8 @@ def status_text(activity: TerminalActivityStatus | None = None) -> str:
     return (
         remote + '\n'
         'Local: CWD: {}, turn: {}, mode: {}; '
-        '/todo:{}/{}, /queue{{txt:{},img:{}}}, '
-        '/pwd, /cd DIR, /ps, /image PATH, !foo, /quit'
+        '/todo:{}/{}, /queue{{txt:{},img:{}{}}}, '
+        '/pwd, /cd DIR, /ps, /image PATH{}, !foo, /quit'
     ).format(
         fields["cwd"],
         fields["turn"],
@@ -938,7 +956,7 @@ def status_text(activity: TerminalActivityStatus | None = None) -> str:
         fields["todos_completed"],
         fields["todos_total"],
         fields["queued_prompts"],
-        fields["queued_images"])
+        fields["queued_images"], fields["audio_count"], fields["audio_command"])
 
 
 def _write_status_text():
@@ -1000,7 +1018,7 @@ def _write_status_text_lines():
     has_running_jobs = manager is not None and any(
         job.status == "running" and job.group_active
         for job in manager.jobs.values())
-    print("}, /pwd, /cd DIR, ", end="")
+    print(fields["audio_count"] + "}, /pwd, /cd DIR, ", end="")
     # /ps is available immediately, including during a turn; this label is
     # only a job-state snapshot, never an instruction to queue the command.
     if has_running_jobs:
@@ -1008,7 +1026,7 @@ def _write_status_text_lines():
     print("/ps", end="")
     if has_running_jobs:
         print(terminals.BOLD_OFF, end="")
-    print(", /image PATH, !foo, /quit", end="")
+    print(", /image PATH" + fields["audio_command"] + ", !foo, /quit", end="")
 
 
 terminals.set_status_text_provider(_write_status_text)
@@ -1690,9 +1708,9 @@ async def async_main(args, configuration: settings.Settings) -> int:
             if config is not None and routes.choices:
                 _core.remember_routes()
 
-        # The staged-images list is shared with the immediate /queue command
+        # The staged-media list is shared with the immediate /queue command
         # (see _QueuedInputs); the loop keeps using this local name.
-        pending_images = _queued_inputs.reset(session)
+        pending_media = _queued_inputs.reset(session)
 
         def present_compaction(event):
             _terminal_agent_event(event, ui_settings=ui_settings)
@@ -1755,8 +1773,8 @@ async def async_main(args, configuration: settings.Settings) -> int:
             if user_in is terminals.CONTROL_WAKE:
                 continue
 
-            # An empty prompt submits staged images without inventing text.
-            if not user_in and not pending_images:
+            # An empty prompt submits staged attachments without inventing text.
+            if not user_in and not pending_media:
                 continue
 
             print()
@@ -1953,32 +1971,27 @@ async def async_main(args, configuration: settings.Settings) -> int:
                         command_text[3:].strip(),
                         text_writer=terminal.write_text)
                     continue
-                case _ if (command_text == '/image'
-                           or (len(command_text) > len('/image')
-                               and command_text.startswith('/image')
-                               and command_text[len('/image')].isspace())):
+                case _ if (attachment := attachments.parse_command(user_in)) is not None:
+                    kind, path = attachment
+                    config = current_config()
                     try:
-                        image_path = attachments.image_argument_path(user_in)
-                        image = load_image_attachment(image_path, base_dir=current_shell_cwd())
-                    except ImageAttachmentError as error:
+                        item = load_attachment(
+                            path, kind, base_dir=current_shell_cwd(),
+                            allowed_audio=config.chat_provider.audio_formats if config else frozenset())
+                    except AttachmentError as error:
                         sys.stdout.flush()
-                        print("image: ", end="", file=sys.stderr)
+                        print(f"{kind}: ", end="", file=sys.stderr)
                         terminal.write_text(
                             str(error), file=sys.stderr)
                         print(file=sys.stderr)
                         sys.stderr.flush()
                         continue
-                    _queued_inputs.stage_image(image)
-                    _terminal_activity.set_queued_images(
-                        len(pending_images))
+                    _queued_inputs.stage_media(item)
+                    _terminal_activity.update_media_counts()
                     sys.stdout.flush()
-                    print("Attached image for next prompt: ",
-                          end="", file=sys.stderr)
-                    terminal.write_text(
-                        display_path(image.path), file=sys.stderr)
-                    print(
-                        f" ({image.media_type}, {image.byte_size} bytes)",
-                        file=sys.stderr)
+                    print(f"Attached {kind} for next prompt: ", end="", file=sys.stderr)
+                    terminal.write_text(display_path(item.path), file=sys.stderr)
+                    print(f" ({item.media_type}, {item.byte_size} bytes)", file=sys.stderr)
                     sys.stderr.flush()
                     continue
                 case _:
@@ -2015,16 +2028,20 @@ async def async_main(args, configuration: settings.Settings) -> int:
                 sys.stderr.flush()
                 continue
 
-            record_agent_mode_instruction()
             user_content = []
             if user_in:
                 user_content.append(formats.text_block(user_in))
-            user_content.extend(
-                entry.image.content_block() for entry in pending_images)
+            try:
+                allowed = current_config().chat_provider.audio_formats
+                user_content.extend(entry.attachment.content_block(allowed_audio=allowed) for entry in pending_media)
+            except AttachmentError as error:
+                print(f"{error} Select a compatible model or remove the recording with /queue audio.", file=sys.stderr)
+                continue
+            record_agent_mode_instruction()
             current_transcript().append(
                 formats.message_item("user", user_content))
-            pending_images.clear()
-            _terminal_activity.set_queued_images(0)
+            pending_media.clear()
+            _terminal_activity.update_media_counts()
             mark_chat_log_dirty()
 
             dummy_turn = current_config().chat_provider.kind == protocols.DUMMY
@@ -2069,8 +2086,8 @@ async def async_main(args, configuration: settings.Settings) -> int:
                       flush=True)
                 dummy_model_hint_shown = True
 
-        pending_images.clear()
-        _terminal_activity.set_queued_images(0)
+        pending_media.clear()
+        _terminal_activity.update_media_counts()
 
     return 0
 
