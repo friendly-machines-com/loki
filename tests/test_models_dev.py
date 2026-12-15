@@ -610,6 +610,26 @@ class CatalogNormalizationTests(unittest.TestCase):
 
         self.assertNotIn("openai-subscription", normalized)
 
+    def test_subscription_audio_follows_the_authenticated_model_on_resume(self):
+        def catalog(inputs):
+            return models.add_openai_subscription_catalog({}, {
+                'models': [_subscription_model('voice', input_modalities=inputs)]})
+
+        provider = catalog(['text', 'audio'])['openai-subscription']
+        leaf = provider['models']['voice']
+        self.assertIn('audio', models.feature_names(models.feature_bits(leaf)))
+        descriptor = connections.ConnectionDescriptor(
+            provider_id='openai-subscription', provider_name=None, model='voice',
+            protocol=protocols.OPENAI_RESPONSES, chat_url=provider['api'], models_url=None,
+            credential_ref=authentications.CredentialRef.openai_subscription(),
+            openai_request_profile=models.openai_request_profile(provider, leaf))
+        refreshed = connections.reconcile_connection_descriptor(descriptor, catalog(['text', 'audio']))
+        self.assertEqual(refreshed.input_modalities, {'text', 'audio'})
+        offline = connections.reconcile_connection_descriptor(refreshed, {})
+        self.assertEqual(offline.input_modalities, refreshed.input_modalities)
+        changed = connections.reconcile_connection_descriptor(offline, catalog(['text', 'image']))
+        self.assertNotIn('audio', changed.input_modalities)
+
     def test_subscription_uses_only_visible_text_models(self):
         response = {
             "models": [
@@ -950,14 +970,22 @@ class GroupingTests(unittest.TestCase):
         members = _groups()["GLM-5.2"]
         bits = models.minimal_feature_bits(members)
         # reasoning/tool_call/struct/temp on both; attachment on only openrouter.
-        self.assertEqual(bits, [True, True, True, True, False, False])
         self.assertEqual(models.feature_names(bits), "reasoning, tools, struct, temp")
 
     def test_union_features_or_across_providers(self):
         members = _groups()["GLM-5.2"]
         bits = models.union_feature_bits(members)
         # attachment is on openrouter but not zhipuai, so the union includes it.
-        self.assertEqual(bits, [True, True, True, True, True, False])
+        self.assertEqual(models.feature_names(bits), "reasoning, tools, struct, temp, attach")
+
+    def test_audio_depends_on_this_provider_input_not_other_flags(self):
+        members = [
+            ("a", {}, {"modalities": {"input": ["text", "audio"], "output": ["text"]}}),
+            ("b", {}, {"modalities": {"input": ["text", "video"], "output": ["audio"]}}),
+        ]
+        self.assertIn("audio", models.feature_names(models.union_feature_bits(members)))
+        self.assertNotIn("audio", models.feature_names(models.minimal_feature_bits(members)))
+        self.assertNotIn("audio", models.feature_names(models.feature_bits({"audio": True, "attachment": True})))
 
 
 class ProtocolAndKeyTests(unittest.TestCase):

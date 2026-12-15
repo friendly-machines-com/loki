@@ -27,6 +27,7 @@ DISPLAYED_CONNECTION_FIELDS = frozenset({
     "provider_id",
     "provider_name",
     "model",
+    "input_modalities",
     "chat_url",
     "models_url",
     "protocol",
@@ -69,6 +70,8 @@ def connection_display_fields(
         ("Model", descriptor.model),
         ("Chat endpoint", descriptor.chat_url),
     ]
+    if descriptor.input_modalities:
+        fields.append(("Model inputs", ", ".join(sorted(descriptor.input_modalities))))
     if descriptor.models_url:
         fields.append(("Models endpoint", descriptor.models_url))
     fields.append(("Protocol", descriptor.protocol))
@@ -137,7 +140,13 @@ class ConnectionDescriptor:
     reasoning_capabilities: (
         models.ReasoningCapabilities | None) = None
 
+    input_modalities: frozenset[str] = frozenset()
+
     def __post_init__(self):
+        try:
+            object.__setattr__(self, "input_modalities", models.parse_input_modalities(self.input_modalities))
+        except ValueError as error:
+            raise ConnectionDescriptorError(str(error)) from error
         if (self.context_capacity is not None
                 and not isinstance(self.context_capacity, ContextCapacity)):
             raise ConnectionDescriptorError(
@@ -182,6 +191,7 @@ class ConnectionDescriptor:
             "provider_id": self.provider_id,
             "provider_name": self.provider_name,
             "model": self.model,
+            **({"input_modalities": sorted(self.input_modalities)} if self.input_modalities else {}),
             "chat_url": self.chat_url,
             "models_url": self.models_url,
             "protocol": self.protocol,
@@ -292,6 +302,7 @@ class ConnectionDescriptor:
             provider_id=_optional_string(value.get("provider_id"), "provider_id"),
             provider_name=_optional_string(value.get("provider_name"), "provider_name"),
             model=_required_string(value.get("model"), "model"),
+            input_modalities=value.get("input_modalities", []),
             chat_url=_required_string(value.get("chat_url"), "chat_url"),
             models_url=_optional_string(value.get("models_url"), "models_url"),
             protocol=_required_string(value.get("protocol"), "protocol"),
@@ -427,7 +438,7 @@ def make_runtime_config(
         provider_name=None, credential_ref=None, model_status=None,
         stream=False, prompt_cache=False, openai_request_profile=None,
         reasoning_effort_profile=None, context_capacity=None,
-        reasoning_capabilities=None):
+        reasoning_capabilities=None, input_modalities=frozenset()):
     """Build a RuntimeConfig (and its Provider) from explicit parameters.
 
     The single place a production Provider is constructed. Startup reads the
@@ -453,6 +464,7 @@ def make_runtime_config(
     chat_provider = protocols.make_provider(
         url,
         provider=provider_kind,
+        input_modalities=models.parse_input_modalities(input_modalities),
         models_url=models_url,
         max_tokens=max_tokens,
         anthropic_version=anthropic_version,
@@ -732,6 +744,7 @@ def config_from_named_connection(descriptor: ConnectionDescriptor) -> RuntimeCon
         openai_request_profile=descriptor.openai_request_profile,
         reasoning_effort_profile=descriptor.reasoning_effort_profile,
         reasoning_capabilities=descriptor.reasoning_capabilities,
+        input_modalities=descriptor.input_modalities,
         context_capacity=descriptor.context_capacity)
     if config.chat_provider.chat_url != descriptor.chat_url:
         raise ValueError("chat_url must be the exact request endpoint for the selected protocol")
@@ -813,6 +826,9 @@ def config_from_connection_descriptor(
         prompt_cache=prompt_cache,
         openai_request_profile=openai_request_profile,
         reasoning_effort_profile=reasoning_effort_profile,
+        input_modalities=(descriptor.input_modalities
+                          if config_model == descriptor.model and resolved_provider_kind == descriptor.protocol
+                          else frozenset()),
         context_capacity=_context_capacity_setting(
             credentials,
             descriptor.context_capacity
@@ -857,6 +873,8 @@ def reconcile_connection_descriptor(descriptor, catalog):
         openai_request_profile=profile,
         reasoning_effort_profile=reasoning_effort_profile,
         context_capacity=capacity,
+        input_modalities=(models.input_modalities(provider["models"][descriptor.model])
+                          if provider is not None else descriptor.input_modalities),
     )
 
 
@@ -883,6 +901,7 @@ def config_from_modelsdev_selection(
         access.api_url,
         access.protocol,
         model=selected_model,
+        input_modalities=models.input_modalities(model_entry),
         models_url=access.models_url,
         max_tokens=_int_setting("LOKI_MAX_TOKENS", 4096, credentials),
         anthropic_version=credentials.get(
@@ -930,6 +949,7 @@ def connection_descriptor_from_config(
         provider_id=provider.provider_id,
         provider_name=provider.provider_name,
         model=config.model,
+        input_modalities=provider.input_modalities,
         chat_url=provider.chat_url,
         models_url=provider.models_url,
         protocol=provider.kind,

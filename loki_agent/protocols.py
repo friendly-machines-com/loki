@@ -559,6 +559,7 @@ class Provider:
     # Catalog hint naming the response field interleaved reasoning
     # arrives in. Display metadata only; never a request fact.
     reasoning_field: str | None = None
+    input_modalities: frozenset[str] = frozenset()
 
     @property
     def responses_lite(self):
@@ -2039,7 +2040,7 @@ def make_provider(input_url, provider=AUTO, models_url=None,
                   max_tokens=4096, anthropic_version="2023-06-01",
                   provider_id=None, provider_name=None, prompt_cache=False,
                   openai_request_profile=None, reasoning_field=None,
-                  model_discovery=True):
+                  model_discovery=True, input_modalities=frozenset()):
     protocol = resolve_protocol(input_url, provider)
     if (openai_request_profile is not None
             and not isinstance(
@@ -2100,4 +2101,5 @@ def make_provider(input_url, provider=AUTO, models_url=None,
         prompt_cache=prompt_cache,
         openai_request_profile=openai_request_profile,
         reasoning_field=reasoning_field,
+        input_modalities=frozenset(input_modalities),
     )

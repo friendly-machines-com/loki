@@ -75,6 +75,7 @@ FEATURE_KEYS = (
     "structured_output",
     "temperature",
     "attachment",
+    "audio",
     "open_weights",
 )
 
@@ -84,6 +85,7 @@ FEATURE_LABELS = {
     "structured_output": "struct",
     "temperature": "temp",
     "attachment": "attach",
+    "audio": "audio",
     "open_weights": "open",
 }
 
@@ -511,6 +513,7 @@ def _openai_subscription_model_entries(
             "tool_call": True,
             "temperature": False,
             "attachment": "image" in modalities,
+            "modalities": {"input": modalities.copy()},
             "structured_output": False,
             "open_weights": False,
             # Keep only validated request profiles and display-only capacity;
@@ -925,8 +928,30 @@ async def ensure_index(
 # Feature helpers
 # --------------------------------------------------------------------------
 
+def parse_input_modalities(values):
+    """Only short modality names cross into saved and delegated connections."""
+    if (not isinstance(values, (list, frozenset)) or len(values) > 32
+            or not all(isinstance(item, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item)
+                       for item in values)):
+        raise ValueError("expected a list of input modality names")
+    return frozenset(values)
+
+
+def input_modalities(model_entry):
+    # The generic attachment flag can mean PDF or images alone. Do not infer
+    # sound support from it, from a model name or from another provider's leaf.
+    modalities = model_entry.get("modalities")
+    if isinstance(modalities, dict):
+        try:
+            return parse_input_modalities(modalities.get("input"))
+        except ValueError:
+            pass
+    return frozenset()
+
+
 def feature_bits(model_entry):
-    return list(bool(model_entry.get(k)) for k in FEATURE_KEYS)
+    return ["audio" in input_modalities(model_entry) if k == "audio"
+            else bool(model_entry.get(k)) for k in FEATURE_KEYS]
 
 
 def feature_names(bits):
@@ -1403,6 +1428,8 @@ def flattened_config_option_choices(
             model_id = model_entry.get("id") or model_entry.get("name")
             label = provider_display_name(provider_id, provider_entry)
             description = provider_description(provider_entry)
+            if "audio" in input_modalities(model_entry):
+                description += "; audio input"
             choices.append(({
                 "value": f"{provider_id}/{model_id}",
                 "name": f"{model_id} ({label})",

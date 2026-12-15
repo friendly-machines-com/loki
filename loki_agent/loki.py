@@ -714,6 +714,8 @@ def reinstall_provider(*, model=None, url=None, provider_kind=None,
             if prompt_cache is not None
             else current_provider.prompt_cache),
         openai_request_profile=new_openai_request_profile,
+        input_modalities=(current_provider.input_modalities
+                          if same_catalog_entry and not auth_identity_changed else frozenset()),
         reasoning_effort_profile=new_reasoning_effort_profile,
         context_capacity=(
             (current.context_capacity if same_catalog_entry else None)
@@ -2277,6 +2279,7 @@ def _subagent_env(reasoning_effort=_UNSET, *, environ=None, config=None,
         capabilities = config.reasoning_capabilities
         env["LOKI_TURN_THINKING"] = json.dumps({
             "connection": _thinking_connection(config),
+            "input_modalities": sorted(provider.input_modalities),
             "settings": {"effort": reasoning_effort, "mode": thinking.mode,
                          "budget": thinking.budget, "retention": thinking.retention},
             "capabilities": capabilities.to_dict() if capabilities is not None else None,
@@ -2355,7 +2358,8 @@ def delegated_turn_settings(credentials) -> model_requests.TurnThinkingSettings:
     if not encoded:
         return replace(capture_turn_settings(), traces="off")
     envelope = json.loads(encoded)
-    if not isinstance(envelope, dict) or set(envelope) != {"connection", "settings", "capabilities"}:
+    if not isinstance(envelope, dict) or set(envelope) != {
+            "connection", "settings", "capabilities", "input_modalities"}:
         raise ValueError("invalid delegated thinking envelope")
     if envelope["connection"] != _thinking_connection():
         raise ValueError("delegated thinking settings do not match the connection")
@@ -2380,7 +2384,9 @@ def delegated_turn_settings(credentials) -> model_requests.TurnThinkingSettings:
     # established launch/capability protocol; only model hints are imported.
     apply_runtime_config(replace(
         config, reasoning_capabilities=capabilities,
-        chat_provider=replace(provider, reasoning_field=capabilities.interleaved_field if capabilities else None)))
+        chat_provider=replace(
+            provider, input_modalities=modelsdev.parse_input_modalities(envelope["input_modalities"]),
+            reasoning_field=capabilities.interleaved_field if capabilities else None)))
     return model_requests.TurnThinkingSettings(
         effort=effort, mode=values["mode"], budget=values["budget"], retention=values["retention"], traces="off")
 

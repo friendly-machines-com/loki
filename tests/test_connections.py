@@ -49,6 +49,7 @@ class ApprovalCoverageTests(unittest.TestCase):
             ("provider_name", {"provider_name": "MARK-provider-name"},
              "MARK-provider-name"),
             ("model", {"model": "MARK-model"}, "MARK-model"),
+            ("input_modalities", {"input_modalities": frozenset(["text", "audio"])}, "audio, text"),
             ("chat_url", {"chat_url": "https://MARK-chat.invalid/v1"},
              "MARK-chat.invalid"),
             ("models_url", {"models_url": "https://MARK-models.invalid/v1"},

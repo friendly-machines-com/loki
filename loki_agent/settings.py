@@ -358,6 +358,8 @@ def _named_connection(parser, section):
                 values[key] = parser.getboolean(section, key)
             elif key == "max_tokens":
                 values[key] = int(value)
+            elif key == "input_modalities":
+                values[key] = json.loads(value)
             elif key == "context_capacity":
                 values[key] = {"tokens": int(value), "source": "configured"}
             elif key in ["openai_request_profile", "reasoning_effort_profile", "reasoning_capabilities"]:
