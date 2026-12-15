@@ -422,6 +422,37 @@ image. Image type is detected from file signatures. Read's line offset/limit
 apply only to text. Loki does not capture the terminal framebuffer or perform
 local OCR, resizing, or pixel decoding.
 
+### Audio input
+
+Select a model marked `audio` in `/model`. Stage a recording in the terminal
+or editor, then send your question:
+
+```text
+/audio rehearsal take 2.wav
+Which instrument comes in after the piano?
+```
+
+As with `/image`, enter the filename without quotes. On POSIX, relative paths
+use the directory shown by `/pwd`. On Windows, use an absolute path for `/audio`.
+You can stage recordings and images in any order. In the terminal, send an
+empty prompt to submit just the attachments. Each file must be at most
+**20 MiB**. Read can send a recording during a turn without another prompt.
+
+- OpenAI Chat Completions: WAV and MP3.
+- OpenAI Responses (including Codex): WAV, MP3, and audio-only M4A, Ogg and
+  WebM. Loki rejects containers when it cannot identify the audio tracks.
+
+The model must advertise audio **input** on that connection. A generic
+attachment flag is not enough. For a manually configured named connection,
+set `input_modalities = ["text", "audio"]` only if the endpoint supports it.
+Loki does not transcribe, convert or split files. Provider limits on duration
+and total decoded audio can apply even to small compressed files.
+
+The saved conversation contains the recording itself. The terminal and editor
+show a placeholder. If you switch to a connection that cannot accept the
+recording, Loki sends an omission notice instead. Switching back restores
+access to recordings still in the active context.
+
 ### Background jobs
 
 Ask for work to run in the background when appropriate, then inspect it with:
@@ -451,6 +482,8 @@ send order; monitor commands can answer immediately.
 /queue
 /queue texts
 /queue images
+/queue audio
+/queue media
 /queue texts delete ID
 /queue texts edit ID REPLACEMENT TEXT
 /queue texts move ID before OTHER_ID
@@ -464,8 +497,9 @@ send order; monitor commands can answer immediately.
 positions: they survive edits/moves, are not reused after removal, and differ
 even for identical submissions. Both entries in a move must still be pending;
 stale IDs cannot accidentally modify a replacement entry. Successful edits
-re-list the queue. A staged image cannot be repointed to another file: delete it
-and stage the new file with `/image`.
+re-list the queue. The same `delete` and `move` commands work with `audio`
+and `media`. Use `/queue media` to reorder images and recordings together.
+To replace an attachment, delete it and stage the new file.
 
 `/todo`, `/ps`, `/queue`, `/status` (including `--json`, `all`, and `save`), and
 read-only `/account CONTROL` requests answer while a turn is running. Delayed
@@ -529,7 +563,7 @@ results with it. You normally configure **the `loki-acp` launcher**, not
 `loki.py`. Model selection, tools, saved chats and compaction are the same agent
 features, presented through the editor's interface.
 
-Loki saves your message and any staged images before it asks the model for a
+Loki saves your message and any staged attachments before it asks the model for a
 reply. If that save fails, Loki reports the error and does not send the message
 to the model. A local `!` command may already have run at that point.
 
@@ -538,8 +572,8 @@ acknowledges a prompt, even when another turn is busy. If you cancel or the
 worker stops, the editor can replay messages that never reached the model.
 Loki does not run them on restart or include them in later model requests.
 To submit one again, send it as a new message. For `!` commands, check for
-side effects first. Local controls such as `/compact` and `/image` stay live
-only. Loki attaches staged images when it starts the model turn.
+side effects first. Local controls such as `/compact`, `/image` and `/audio`
+stay live only. Loki sends staged attachments when it starts the model turn.
 
 On POSIX, `SIGTERM` or `SIGHUP` asks `loki-acp` to cancel all active turns.
 Each worker also handles these signals directly. It tries to save its chat
@@ -873,7 +907,7 @@ Hidden output is still captured, saved and sent to the model: these are display
 preferences, not redaction. New saved results retain stream identity for replay.
 Older combined Bash output cannot be reliably split and shows a notice when
 stdout is hidden; enable display to see it in full. Older Read results similarly
-show a notice when hidden. New Read results keep errors, empty/binary/image
+show a notice when hidden. New Read results keep errors, empty/binary/image/audio
 notices and tool notes visible in either view.
 
 Preference updates preserve hook sections, their order and unknown values, but
@@ -1362,9 +1396,10 @@ reported but cannot undo work. `on_error = continue` is available
 for pre-tool hooks if you explicitly want that behavior; post-tool hooks cannot
 use `deny`.
 
-For `post_tool_call`, image Read results in `outcome.content` include text and an
-image block with base64 `source` fields `type`, `media_type`, and `data`. A text
-note does not replace the image with text. `outcome.content` can otherwise be a
+For `post_tool_call`, media Read results in `outcome.content` include text and
+an image or audio block. Its `source` includes `type`, base64 `data`, and either
+`media_type` for images or `format` for audio. Hooks receive the full file,
+not the display placeholder. `outcome.content` can otherwise be a
 text string or a canonical content-block list.
 
 If your tool hook modifies project files, declare `workspace_side_effects` and
