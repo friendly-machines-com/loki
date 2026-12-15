@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass
 
 from .write_targets import _follow_final_link, write_destination
-from . import attachments, executables, private_files, process_outputs, tool_contracts, tool_runtime
+from . import attachments, audio_formats, executables, private_files, process_outputs, tool_contracts, tool_runtime
 
 
 READ_CHAR_CAP = 10 * 1024 * 1024
@@ -277,7 +277,8 @@ def _format_numbered_lines(lines: list[str], first_line_number: int = 1) -> str:
     return "\n".join(f"{i}\t{line}" for i, line in enumerate(lines, start=first_line_number))
 
 
-def run_read(file_path: str, offset: int | None = None, limit: int | None = None, *, structured=False, cwd, observations):
+def run_read(file_path: str, offset: int | None = None, limit: int | None = None, *, structured=False,
+             cwd, observations, allowed_audio=frozenset()):
     if not file_path:
         raise ValueError('file_path is required')
     file_path = resolve_path(file_path, cwd)
@@ -297,19 +298,23 @@ def run_read(file_path: str, offset: int | None = None, limit: int | None = None
     content = None
     snapshot = None
     # Inspect the binary buffer before the text wrapper has decoded anything.
-    # This also recognizes images with missing/misleading suffixes. A recognized
-    # image is read and hashed from this one acquired object; reopening through
-    # _file_observation could record bytes other than those sent to the model.
+    # Recognize media even with missing/misleading suffixes. Hash the acquired
+    # snapshot; reopening could record bytes other than those sent to the model.
     with _open_regular_file(file_path) as source:
         if _stat_identity(os.fstat(source.fileno())) != _stat_identity(facts):
             raise OSError('file changed while it was being read')
-        if image or attachments.image_media_type(source.buffer.peek(12)):
+        prefix = source.buffer.peek(12)
+        audio = audio_formats.candidate(prefix) if structured else None
+        if audio or image or attachments.image_media_type(prefix):
+            if audio:
+                attachments.require_audio(allowed_audio, audio)
             maximum = attachments.ATTACHMENT_MAX_BYTES
             if facts.st_size > maximum:
-                raise attachments.AttachmentError(
-                    f"image is {facts.st_size} bytes; maximum is {maximum} bytes")
+                kind = 'audio' if audio else 'image'
+                raise attachments.AttachmentError(f"{kind} is {facts.st_size} bytes; maximum is {maximum} bytes")
             data = source.buffer.read(maximum + 1)
-            snapshot = attachments.image_attachment_from_bytes(file_path, data)
+            snapshot = (attachments.audio_attachment_from_bytes(file_path, data, allowed_audio)
+                        if audio else attachments.image_attachment_from_bytes(file_path, data))
         else:
             try:
                 # The standard reader still owns UTF-8/universal newlines.
@@ -320,7 +325,8 @@ def run_read(file_path: str, offset: int | None = None, limit: int | None = None
             raise OSError('file changed while it was being read')
     if snapshot is not None:
         observation = FileObservation(hashlib.sha256(data).hexdigest(), len(data))
-        notice = f"File {file_path} is an image ({snapshot.media_type}, {snapshot.byte_size} bytes)."
+        description = 'an audio recording' if audio else 'an image'
+        notice = f"File {file_path} is {description} ({snapshot.media_type}, {snapshot.byte_size} bytes)."
         blocks = [{"type": "text", "text": notice}, snapshot.content_block()]
         return remember(observation, blocks if structured else notice)
     observation = _file_observation(file_path, expected_stat=facts)

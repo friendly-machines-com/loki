@@ -2,6 +2,8 @@
 
 import base64
 import copy
+import hashlib
+import io
 import json
 import os
 import tempfile
@@ -12,8 +14,8 @@ from audio_fixtures import wav_bytes
 from config_fixtures import setUpModule as set_up_config
 from image_fixtures import PNG_BYTES
 from response_header_fixtures import setUpModule as set_up_response_headers
-from loki_agent import acp_worker, attachments, audio_formats, connections, formats, loki
-from loki_agent import model_requests, models, openai_models, protocols
+from loki_agent import acp_events, acp_worker, attachments, audio_formats, connections, formats, loki
+from loki_agent import model_requests, models, openai_models, protocols, replays, savefiles, tool_runtime
 from loki_agent.credentials import CredentialStore
 
 
@@ -153,6 +155,53 @@ class AudioInputTests(unittest.IsolatedAsyncioTestCase):
         return connections.make_runtime_config(
             'https://example.test/v1', protocol, model='test', input_modalities=['text', 'audio'] if audio else [],
             openai_request_profile=profile, provider_id=None if lite is None else 'openai-subscription')
+
+    async def test_read_projects_after_all_results_and_preserves_original_snapshot(self):
+        call = formats.tool_call_item('clip', 'Read', {'file_path': self.path, 'limit': 1, 'offset': 200})
+        other = formats.tool_call_item('other', 'Read', {'file_path': 'another'})
+        outcome, _ = await loki.execute_tool_call_async(call, hook_pipeline=tool_runtime.ToolHookPipeline())
+        self.assertTrue(outcome['ok'], outcome)
+        self.assertEqual(self.session.file_observations[self.path].digest, hashlib.sha256(self.data).hexdigest())
+        os.unlink(self.path)
+        result = formats.tool_result_for_call(call, outcome['content'], process_output=outcome['process_output'])
+        for view in [str(replays.classify_event(result)), json.dumps(acp_events.map_event('id', result, {}))]:
+            self.assertIn('[Audio content]', view)
+            self.assertNotIn(self.encoded, view)
+        history = [formats.message_item('user', 'listen'), formats.model_response_event(
+            formats.OPENAI_RESPONSES, [call, other]), result, formats.tool_result_for_call(other, 'second')]
+        events, *_ = savefiles.read_chat_log(io.StringIO(savefiles.serialize_chat_log(history, [], {})))
+        for protocol, lite in [(protocols.OPENAI_CHAT, None), (protocols.OPENAI_RESPONSES, None),
+                               (protocols.OPENAI_RESPONSES, True), (protocols.OPENAI_RESPONSES, False)]:
+            with self.subTest(protocol=protocol, lite=lite):
+                provider = self.config(protocol, lite=lite).chat_provider
+                payload = provider.streaming_chat_payload(events, [], 'test')
+                messages = payload.get('messages', payload.get('input'))
+                self.assertEqual(messages[-1]['role'], 'user')
+                self.assertIn('clip', messages[-1]['content'][0]['text'])
+                self.assertEqual(json.dumps(payload).count(self.encoded), 1)
+                if protocol == protocols.OPENAI_CHAT:
+                    self.assertEqual([m['role'] for m in messages[-3:]], ['tool', 'tool', 'user'])
+                    self.assertEqual(messages[-1]['content'][1]['input_audio']['data'], self.encoded)
+                else:
+                    self.assertEqual([m['call_id'] for m in messages[-3:-1]], ['clip', 'other'])
+                    self.assertEqual(messages[-1]['content'][1]['audio_url'], 'data:audio/wav;base64,' + self.encoded)
+        for protocol in [protocols.OPENAI_CHAT, protocols.OPENAI_RESPONSES, protocols.ANTHROPIC_MESSAGES]:
+            provider = self.config(protocol, audio=False).chat_provider
+            request = json.dumps(provider.chat_payload(events, None, 'test'))
+            self.assertIn('Audio omitted', request)
+            self.assertNotIn(self.encoded, request)
+        self.assertEqual(events, history)
+
+    async def test_unsupported_and_oversize_reads_leave_no_observation(self):
+        with mock.patch.object(attachments, 'ATTACHMENT_MAX_BYTES', len(self.data) - 1):
+            result = await loki.dispatch_tool_async('Read', {'file_path': self.path})
+            self.assertFalse(result['ok'])
+            self.assertIn('maximum', result['content'])
+        self.session.runtime_config = self.config(audio=False)
+        result = await loki.dispatch_tool_async('Read', {'file_path': self.path})
+        self.assertFalse(result['ok'])
+        self.assertNotIn(self.path, self.session.file_observations)
+        self.assertNotIn(self.encoded, str(result))
 
     async def test_delegation_and_model_switch(self):
         env = loki._subagent_env(environ={})

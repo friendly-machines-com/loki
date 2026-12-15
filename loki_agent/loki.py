@@ -924,7 +924,9 @@ def run_job_stop(job_id: str, force: bool = False) -> str:
 
 def run_read(file_path: str, offset: int | None = None, limit: int | None = None,
              *, structured=False, cwd=None):
+    config = current_config()
     return files.run_read(file_path, offset, limit, structured=structured,
+                          allowed_audio=config.chat_provider.audio_formats if config else frozenset(),
                           cwd=cwd if cwd is not None else current_shell_cwd(), observations=current_session().file_observations)
 
 
