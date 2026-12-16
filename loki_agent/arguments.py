@@ -28,6 +28,7 @@ Options:
   -h, --help              show this help and exit
 
 Without options, loki starts the interactive TUI.
+Use loki auth --help to sign in, check your login, or sign out.
 Use /status for the current connection, /status all for all known connections.
 Add --json for JSON; /status save saves this runtime's response observations.
 Use loki status [--json] [--endpoint URL] to inspect saved response headers.

@@ -15,7 +15,7 @@ import sys
 import uuid
 from dataclasses import dataclass
 
-from . import connections, model_requests
+from . import authentications, connections, model_requests
 from . import tool_contracts
 from . import credential_capabilities
 from . import credential_runtimes
@@ -184,7 +184,7 @@ async def run_prompt_async(subagent_type: str, prompt: str,
         # An answer-only process has no such UI: dropping these existing events
         # would make a failed request indistinguishable from a valid empty answer.
         if event.get('type') in ['api_error', 'stream_error', 'transcript_error',
-                                 'provider_error', 'network_error']:
+                                 'provider_error', 'network_error', 'credential_error']:
             error = event['error']
             if isinstance(error, Exception):
                 raise error
@@ -208,7 +208,7 @@ async def run_cli_async(
     # Provider protocol errors also derive from ValueError; they are failed
     # requests, not invalid CLI configuration, so classify them first.
     except (OSError, protocols.ProtocolError, formats.TranscriptFormatError,
-            model_requests.ApiError) as error:
+            model_requests.ApiError, authentications.CredentialError) as error:
         _print_text_line('Request failed: ', model_requests.format_error(error), file=sys.stderr)
         return 1
     except ValueError as error:

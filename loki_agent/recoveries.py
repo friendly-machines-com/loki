@@ -18,7 +18,7 @@ from . import diagnostics, formats, texts
 
 # model_requests.failure_event classifies request exceptions and the decoded
 # responses preserved by the tool loop. TurnRecovery offers them to policy; final
-# turn notification also uses this set, adding its local transcript-error case.
+# turn notification also includes local transcript and credential errors.
 # Membership means "offer recovery", not "this failure is transient or safe".
 MODEL_FAILURE_TYPES = frozenset({
     "api_error", "network_error", "stream_error", "provider_error",

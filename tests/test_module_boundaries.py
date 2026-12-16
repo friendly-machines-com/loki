@@ -88,6 +88,7 @@ class ModuleBoundaryTests(unittest.TestCase):
                 capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('usage: loki', result.stdout)
+            self.assertIn('loki auth --help', result.stdout)
             self.assertEqual(result.stderr, '')
             self.assertEqual(blocked.read_text(encoding='utf-8'), 'untouched')
             self.assertEqual(list(Path(directory).iterdir()), [blocked])

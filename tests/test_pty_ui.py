@@ -457,6 +457,63 @@ class PtyWorkflowTests(unittest.TestCase):
                  'Transparent PTY emission capture; ConPTY workflow/lifecycle and pre-ConPTY emission run separately')
 class PtyUiTests(unittest.TestCase):
 
+    def test_expired_login_ends_only_the_turn_and_quit_reaps_each_session(self):
+        import asyncio
+        from loki_agent import authentications, credential_storages, formats, models, paths, protocols, savefiles
+        from test_anthropic_subscriptions import anthropic_tokens
+
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        workspace = self.enterContext(tempfile.TemporaryDirectory())
+        env = child_environment(
+            HOME=home, XDG_CONFIG_HOME=home, XDG_STATE_HOME=home, PATH=os.environ['PATH'], TERM='xterm',
+            LOKI_API_BASE=authentications.ANTHROPIC_BETA_MESSAGES_URL, LOKI_PROVIDER=protocols.ANTHROPIC_MESSAGES,
+            LOKI_PROVIDER_ID=models.ANTHROPIC_SUBSCRIPTION_PROVIDER_ID, LOKI_MODEL='claude-sonnet-4-6',
+            LOKI_CREDENTIAL_REF=authentications.CredentialRef.anthropic_subscription().encode(), LOKI_STREAM='1')
+        storage = credential_storages.JsonCredentialStorage(paths.credential_directory(env))
+        self.addCleanup(storage.close)
+        expired = anthropic_tokens(expires_at=200)
+        asyncio.run(storage.store_anthropic_login(expired))
+
+        def start():
+            handle = pty_backend.spawn_pty(loki_command(), env=env, cwd=workspace)
+            self.addCleanup(handle.close)
+            self.addCleanup(handle.terminate)
+            output = bytearray()
+            _read_until(handle, output, 'User: ')
+            self.assertNotIn(b'Configuration error', output)
+            return handle
+
+        # Both supervisors have captured the old login. Change the durable
+        # grant before each first request so neither can contact the issuer.
+        first = start()
+        second = start()
+        asyncio.run(storage.store_anthropic_login(expired))
+        first.write(b'first question\r/quit\r')
+        code, output = _read_to_exit(first)
+        self.assertEqual(code, 0, output)
+        self.assertIn(b'Restart Loki', output)
+        self.assertNotIn(b'auth login', output)
+        self.assertIsNone(second.poll())
+
+        self.assertTrue(asyncio.run(storage.remove_anthropic_subscription()))
+        second.write(b'second question\r/quit\r')
+        code, output = _read_to_exit(second)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn(b'Traceback', output)
+        self.assertEqual(output.count(b'loki auth login anthropic'), 1, output)
+        self.assertIn(b'loki --resume', output)
+        self.assertNotIn(expired.refresh_token.encode(), output)
+        logs = savefiles.chat_log_entries(paths.chat_log_dir_for(workspace))
+        self.assertEqual(len(logs), 2)
+        questions = []
+        for entry in logs:
+            with open(entry.path, encoding='utf-8') as stream:
+                transcript, _todos, _state, _toolsets = savefiles.read_chat_log(stream)
+            messages = [item for item in transcript if item.get('role') in ['user', 'assistant']]
+            self.assertEqual([item['role'] for item in messages], ['user'])
+            questions.append(formats.item_text(messages[0]))
+        self.assertCountEqual(questions, ['first question', 'second question'])
+
     def _assert_styled_output(self, output):
         # The reply must be styled, i.e. the SGR runs around the words are
         # actually written to the tty. This is the assertion the old

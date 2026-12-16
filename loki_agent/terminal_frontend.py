@@ -620,12 +620,14 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
         _redraw_status()
     elif kind == "max_loops":
         print("\n[!] [Max Loop Limit Reached - Stopping Autonomous Execution]")
-    elif kind == "api_error":
+    elif kind in ["api_error", "credential_error"]:
         terminal.set_background_color(ERROR_COLOR)
-        terminal.write_text(
-            model_requests.format_error(event["error"]), multiline=True)
+        error = event["error"]
+        terminal.write_text(model_requests.format_error(error), multiline=True)
         terminal.reset_colors_and_flags()
         print()
+        if isinstance(error, credential_capabilities.SubscriptionRestartRequired):
+            print("Use /quit to exit. To reopen a saved chat, run 'loki --resume'.")
     elif kind == "network_error":
         # Same bracketing as the other error branches: the leading blank line
         # stays uncolored, then the label and body carry the error color, and

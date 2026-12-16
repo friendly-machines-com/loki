@@ -1086,7 +1086,7 @@ class JsonCredentialStorage:
                     # OpenAI has no local grant ID. Preserve its existing adoption
                     # of the active tokens when another supervisor refreshes first.
                     if key != OPENAI_CREDENTIAL_KEY and stored.tokens.grant_id != current.grant_id:
-                        raise authentications.RefreshPermanentError(f"{label} login changed; restart Loki")
+                        raise authentications.LoginChangedError(f"{label} login changed; restart Loki")
                     if stored.tokens != current:
                         return stored.tokens  # Another supervisor refreshed this grant.
                     attempt = self._next_revision(document)
@@ -1108,9 +1108,9 @@ class JsonCredentialStorage:
 
     async def _exchange_bound_refresh(self, attempt, current, rotate, finish, label):
         async def invalidate():
-            with contextlib.suppress(CredentialStorageError, OSError, authentications.RefreshPermanentError):
-                # The token-free marker already fails closed if a subsequent
-                # write can't settle it or another login owns the record now.
+            # The token-free marker already fails closed on write failure.
+            # A concurrent login or logout supersedes the old issuer's error.
+            with contextlib.suppress(CredentialStorageError, OSError):
                 await finish(attempt, None)
 
         try:
@@ -1138,8 +1138,10 @@ class JsonCredentialStorage:
     async def _finish_bound_attempt(self, attempt, tokens, *, label, key, record_type, read, active):
         async with self._locked_document() as [directory_fd, document]:
             stored = read(document)
+            if stored is not None and stored.state == "active":
+                raise authentications.LoginChangedError(f"{label} login changed; restart Loki")
             if stored is None or stored.revision != attempt or stored.state != "refreshing":
-                raise authentications.RefreshPermanentError(f"{label} login changed; restart Loki")
+                raise authentications.RefreshPermanentError(f"{label} login changed; sign in again")
             revision = self._next_revision(document)
             document["credentials"][key] = (
                 _inactive_bound_record(record_type, "reauth-required", revision)

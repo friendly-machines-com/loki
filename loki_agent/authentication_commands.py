@@ -17,13 +17,13 @@ import sys
 import warnings
 import webbrowser
 
-from . import credential_storages, google_subscriptions, mcp_authorizations, mcp_profiles, oauth_logins
+from . import authentications, credential_storages, google_subscriptions, mcp_authorizations, mcp_profiles, oauth_logins
 
 
 def _parser(program):
     parser = argparse.ArgumentParser(prog=f"{program} auth")
     commands = parser.add_subparsers(dest="command", required=True)
-    providers = ["openai", "anthropic", google_subscriptions.PROVIDER_ID]
+    providers = authentications.LOGIN_PROVIDERS.values()
 
     login = commands.add_parser(
         "login", help="sign in to a provider")

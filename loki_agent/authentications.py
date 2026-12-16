@@ -159,6 +159,15 @@ class CredentialRef:
         return cls(kind, name)
 
 
+# The auth parser and recovery instructions must agree. A reference's name
+# need not be a login argument (Google uses "google", not "google-ai-ultra").
+LOGIN_PROVIDERS = {
+    CredentialRef.openai_subscription(): "openai",
+    CredentialRef.anthropic_subscription(): "anthropic",
+    CredentialRef.google_ai_ultra(): google_subscriptions.PROVIDER_ID,
+}
+
+
 @dataclass(frozen=True)
 class AuthSpec:
     """Non-secret rule for turning a credential lease into HTTP headers."""
@@ -452,6 +461,10 @@ class RefreshTransientError(CredentialError):
 
 class RefreshPermanentError(CredentialError):
     pass
+
+
+class LoginChangedError(RefreshPermanentError):
+    """The current session cannot refresh, but a new login is already saved."""
 
 
 class RefreshIndeterminateError(RefreshPermanentError):

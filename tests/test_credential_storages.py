@@ -525,10 +525,23 @@ print('relative private store validated')
                     await other.store_openai_login(replacement)
                 return authentications.RefreshResult('obsolete', 'obsolete-refresh')
 
-            with self.assertRaises(authentications.RefreshPermanentError):
+            with self.assertRaises(authentications.RefreshPermanentError) as failure:
                 await self.storage.rotate_openai_subscription(current, refresh=refresh)
+            self.assertEqual(isinstance(failure.exception, authentications.LoginChangedError), replacement is not None)
             saved = other.load_openai_subscription()
             self.assertEqual(saved.tokens if saved else None, replacement)
+
+    async def test_rejection_of_an_old_grant_does_not_require_replacing_the_new_login(self):
+        current = (await self.storage.store_openai_login(tokens())).tokens
+        replacement = tokens('new-login', 'new-grant').normalized()
+
+        async def refresh(_value):
+            await self.storage.store_openai_login(replacement)
+            raise authentications.RefreshPermanentError('old grant revoked')
+
+        with self.assertRaises(authentications.LoginChangedError):
+            await self.storage.rotate_openai_subscription(current, refresh=refresh)
+        self.assertEqual(self.storage.load_openai_subscription().tokens, replacement)
 
     async def test_invalid_grant_is_durably_fail_closed(self):
         current = tokens()

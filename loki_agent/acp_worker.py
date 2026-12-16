@@ -1538,7 +1538,7 @@ class Worker:
             kind = event.get("type")
             if compactions.fails_turn(event):
                 return compactions.failure_text(event["error"])
-            if kind == "api_error":
+            if kind in ["api_error", "credential_error"]:
                 return model_requests.format_error(event["error"])
             if kind in ["network_error", "stream_error", "transcript_error", "provider_error"]:
                 return f"{kind.replace('_', ' ')}: {model_requests.format_error(event['error'])}"

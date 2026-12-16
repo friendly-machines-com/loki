@@ -20,6 +20,7 @@ from . import host_ipc, mcp_profiles
 from .credential_errors import CredentialStorageError
 from .lifetimes import discard_reply, finish_cleanup
 from .authentications import (
+    LOGIN_PROVIDERS,
     MCP_HTTP_CREDENTIAL_KIND,
     CredentialAuthority,
     CredentialBroker,
@@ -27,6 +28,7 @@ from .authentications import (
     CredentialLease,
     CredentialRef,
     CredentialUnavailable,
+    LoginChangedError,
     validate_destination_url,
     RefreshIndeterminateError,
     RefreshPermanentError,
@@ -39,6 +41,14 @@ CAPABILITY_MAX_MESSAGE_BYTES = 64 * 1024
 
 class CapabilityError(CredentialError):
     pass
+
+
+class SubscriptionRestartRequired(CapabilityError):
+    """Only a new supervisor can use the replacement login.
+
+    Relays preserve this distinction so the terminal can offer to resume
+    the conversation. Other callers need only the safe recovery message.
+    """
 
 
 class McpCredentialReason(StrEnum):
@@ -74,6 +84,8 @@ def _mcp_credential_reason(error: Exception) -> McpCredentialReason | None:
 
 def _error_from_wire(message: dict) -> CapabilityError:
     text = str(message["error"])
+    if message.get("error_code") == "subscription-restart":
+        return SubscriptionRestartRequired(text)
     try:
         reason = McpCredentialReason(message.get("error_code"))
     except (TypeError, ValueError):
@@ -149,13 +161,10 @@ def _safe_error_text(error: Exception) -> str:
         return str(error)
     if isinstance(error, CredentialUnavailable):
         return str(error)
-    if isinstance(error, RefreshIndeterminateError):
-        return (
-            "credential refresh state is indeterminate; log in again")
     if isinstance(error, RefreshPermanentError):
-        return "credential refresh failed permanently; log in again"
+        return "Sign in again. Run 'loki auth --help' for instructions."
     if isinstance(error, RefreshTransientError):
-        return "credential refresh failed transiently"
+        return "Could not renew your login. Try again later."
     return "credential request failed"
 
 
@@ -570,6 +579,8 @@ class CredentialCapabilityServer(_CapabilityConnection):
                 reason = _mcp_credential_reason(error)
                 if reason is not None:
                     response["error_code"] = reason.value
+            elif isinstance(error, SubscriptionRestartRequired):
+                response["error_code"] = "subscription-restart"
         try:
             encoded = _encode(response)
             if self._closed:
@@ -634,8 +645,23 @@ class CredentialCapabilityServer(_CapabilityConnection):
                      or isinstance(rejected, bool))):
             raise CapabilityError(
                 "rejected credential generation must be an integer or null")
-        lease = await self.authority.lease(
-            credential, destination=destination, rejected_generation=rejected)
+        try:
+            lease = await self.authority.lease(
+                credential, destination=destination, rejected_generation=rejected)
+        except RefreshPermanentError as error:
+            # This is the last point with both the approved reference and the
+            # refresh decision. Neither provider prose nor a caller-supplied
+            # credential name is safe to put into a suggested shell command.
+            provider = LOGIN_PROVIDERS.get(credential)
+            if provider is None:
+                raise  # MCP has its own sign-in and revocation rules.
+            if isinstance(error, LoginChangedError):
+                raise SubscriptionRestartRequired(
+                    "Your saved login changed. Restart Loki to use it.") from None
+            detail = ("Could not confirm your login renewal." if isinstance(error, RefreshIndeterminateError)
+                      else "Could not renew your login.")
+            raise SubscriptionRestartRequired(
+                f"{detail} Run 'loki auth login {provider}' in your shell, then restart Loki.") from None
         return lease.to_wire()
 
     def _check_live(self):

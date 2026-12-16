@@ -17,8 +17,10 @@ from loki_entrypoints import child_environment, configure_container
 from process_lifecycle_fixtures import observe_fixture
 from response_header_fixtures import setUpModule  # noqa: F401 - unittest hook
 from settings_fixtures import write_user_settings
-from loki_agent import acps, connections, credential_runtimes, formats, http_client, loki, model_requests
-from loki_agent import protocols, recoveries, settings, sse, terminal_frontend, tool_runtime
+from loki_agent import acps, authentications, connections, credential_capabilities, credential_runtimes, formats
+from loki_agent import http_client, loki, model_requests, models, protocols, recoveries, settings, sse
+from loki_agent import subagents, terminal_frontend, tool_runtime
+from test_anthropic_subscriptions import anthropic_tokens, response as anthropic_response
 from loki_agent.acp_worker import Worker
 from loki_agent.sessions import Session
 
@@ -1141,6 +1143,57 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
 
     async def test_acp_wire_streamed_cancel_during_backoff_finishes_once(self):
         await self.acp_wire_recovery(stream=True, cancel=True)
+
+    async def test_failed_401_refresh_ends_acp_turn_once_without_recovery_or_replay(self):
+        url = authentications.ANTHROPIC_BETA_MESSAGES_URL
+        ref = authentications.CredentialRef.anthropic_subscription()
+        end = self.observe_end()
+        messages = []
+        worker = Worker(self.session, messages.append, 's')
+        self.addAsyncCleanup(worker.close)
+        params = {'sessionId': 's', 'prompt': [{'type': 'text', 'text': 'work'}]}
+        for streaming in [False, True]:
+            with self.subTest(streaming=streaming):
+                end.reset_mock()
+                messages.clear()
+                broker = authentications.CredentialBroker()
+                rotate = mock.AsyncMock(side_effect=authentications.RefreshPermanentError('secret issuer detail'))
+                broker.install_anthropic_subscription(anthropic_tokens(), rotate=rotate)
+                server, child = await credential_capabilities.CredentialCapabilityServer.create(broker)
+                self.addAsyncCleanup(server.close)
+                client = await credential_capabilities.CredentialClient.from_fd(child)
+                self.addAsyncCleanup(client.close)
+                self.session.credential_authority = client
+                self.session.runtime_config = connections.make_runtime_config(
+                    url, protocols.ANTHROPIC_MESSAGES, model='claude-sonnet-4-6', stream=streaming,
+                    credential_ref=ref, provider_id=models.ANTHROPIC_SUBSCRIPTION_PROVIDER_ID)
+                rejected = model_requests.StreamingApiError(url, 401, 'Unauthorized', '')
+                with mock.patch.object(model_requests, '_async_chat_stream_request_once', side_effect=rejected) as stream, \
+                        mock.patch.object(http_client, 'async_http_request', return_value=anthropic_response(url, 401, {})) as post, \
+                        mock.patch.object(self.pipeline, 'recover_turn') as retry, mock.patch.object(loki, 'save_chat_log'):
+                    await worker._answer(acps.request(7, 'session/prompt', params))
+                self.assertEqual(stream.await_count, int(streaming))
+                self.assertEqual(post.await_count, int(not streaming))
+                rotate.assert_awaited_once()
+                retry.assert_not_called()
+                replies = [message for message in messages if message.get('id') == 7]
+                self.assertEqual(len(replies), 1)
+                self.assertIn('loki auth login anthropic', replies[0]['error']['message'])
+                end.assert_awaited_once()
+                outcome = end.await_args.args[0]
+                self.assertEqual(outcome['reason'], 'error')
+                self.assertEqual(outcome['error_type'], 'credential_error')
+                self.assertNotIn('secret issuer detail', json.dumps([outcome, messages]))
+
+    async def test_headless_credential_failure_is_not_an_empty_answer_or_a_login_failure(self):
+        output = io.StringIO()
+        error = credential_capabilities.CapabilityError('approval is required for this destination')
+        with contextlib.redirect_stdout(output), mock.patch.object(loki, 'async_chat_completion', side_effect=error):
+            status = await subagents.run_cli_async('Explore', 'work')
+        self.assertEqual(status, 1)
+        self.assertEqual(output.getvalue(), '')
+        self.assertIn('approval is required', self.stderr.getvalue())
+        self.assertNotIn('auth login', self.stderr.getvalue())
 
     async def test_terminal_and_acp_use_same_owner_and_notify_final_outcome_once(self):
         end = self.observe_end()

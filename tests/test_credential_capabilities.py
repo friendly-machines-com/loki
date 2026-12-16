@@ -162,6 +162,47 @@ class CredentialCapabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ["refresh-old", "refresh-1"])
         self.assertFalse(hasattr(third, "refresh_token"))
 
+    async def test_refresh_guidance_survives_delegation_without_exposing_provider_errors(self):
+        ref = authentications.CredentialRef.openai_subscription()
+        secret = "private refresh response"
+        rotate = mock.AsyncMock(side_effect=[
+            authentications.RefreshTransientError(secret),
+            authentications.RefreshPermanentError(secret),
+        ])
+        self.broker.install_openai_subscription(
+            authentications.OpenAITokenSet("old-access", "old-refresh", expires_at=1), rotate=rotate)
+        await self.connect({ref})
+        relay, child = await credential_capabilities.CredentialCapabilityServer.create(self.client)
+        self.addAsyncCleanup(relay.close)
+        delegated = await credential_capabilities.CredentialClient.from_fd(child)
+        self.addAsyncCleanup(delegated.close)
+        url = authentications.OPENAI_CHATGPT_RESPONSES_URL
+        with self.assertRaises(credential_capabilities.CapabilityError) as temporary:
+            await delegated.lease(ref, url)
+        self.assertIn("Try again", str(temporary.exception))
+        self.assertNotIn("auth login", str(temporary.exception))
+        self.assertNotIn(secret, str(temporary.exception))
+        for client in [delegated, self.client]:
+            with self.assertRaises(credential_capabilities.CapabilityError) as permanent:
+                await client.lease(ref, url)
+            self.assertIn("loki auth login openai", str(permanent.exception))
+            self.assertNotIn(secret, str(permanent.exception))
+        self.assertEqual(rotate.await_count, 2)
+
+    async def test_uncertain_refresh_requires_login_instead_of_retrying_the_token(self):
+        ref = authentications.CredentialRef.openai_subscription()
+        rotate = mock.AsyncMock(side_effect=authentications.RefreshTransientError(
+            "sensitive detail", request_may_have_been_sent=True))
+        self.broker.install_openai_subscription(
+            authentications.OpenAITokenSet("old-access", "old-refresh", expires_at=1), rotate=rotate)
+        await self.connect({ref})
+        for _ in range(2):
+            with self.assertRaises(credential_capabilities.CapabilityError) as failure:
+                await self.client.lease(ref, authentications.OPENAI_CHATGPT_RESPONSES_URL)
+            self.assertIn("loki auth login openai", str(failure.exception))
+            self.assertNotIn("sensitive detail", str(failure.exception))
+        rotate.assert_awaited_once()
+
     async def test_concurrent_requests_are_multiplexed(self):
         await self.connect({self.first, self.second})
 

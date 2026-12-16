@@ -1957,7 +1957,7 @@ async def run_tool_loop_async(
                 "saved": False,
             })
             return ""
-        except formats.TranscriptFormatError as e:
+        except (formats.TranscriptFormatError, authentications.CredentialError) as error:
             if cancel_check():
                 finish_live_text(False, "cancelled")
                 on_event({
@@ -1966,8 +1966,11 @@ async def run_tool_loop_async(
                     "saved": False,
                 })
                 return ""
+            # Local failures end this turn. A recovery hook must not replay
+            # the request or send the conversation to another provider.
             finish_live_text(False, "error")
-            on_event({"type": "transcript_error", "error": e})
+            kind = "credential_error" if isinstance(error, authentications.CredentialError) else "transcript_error"
+            on_event({"type": kind, "error": error})
             return ""
         except (protocols.ProtocolError, model_requests.ApiError, OSError) as error:
             # None is the completed-turn branch; every caught exception
@@ -2639,7 +2642,7 @@ async def run_turn_end_hooks_async(events, text="", *, error=None):
     if not pipeline.turn_end_hooks or not current_session().active:
         return
     # Compaction failure is final notification input, never retry eligibility.
-    error_kinds = recoveries.MODEL_FAILURE_TYPES | {"transcript_error"}
+    error_kinds = recoveries.MODEL_FAILURE_TYPES | {"transcript_error", "credential_error"}
     failure = next((event for event in events
                     if event.get("type") in error_kinds or compactions.fails_turn(event)), None)
     kinds = {event.get("type") for event in events}
