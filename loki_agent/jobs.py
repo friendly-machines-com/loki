@@ -911,7 +911,6 @@ class JobManager:
         """
         if not command.strip():
             return _bash_output('', '', 0, no_output_expected=True).render()
-        timeout_ms = tool_contracts.BASH_DEFAULT_TIMEOUT_MS
         job: Job | None = None
         status = None
         failure = None
@@ -922,7 +921,7 @@ class JobManager:
             job = registered
 
         try:
-            async with self._foreground(command, command, timeout_ms, shell=True, cwd=cwd,
+            async with self._foreground(command, command, None, shell=True, cwd=cwd,
                                         cancel_event=cancel_event, on_registered=remember) as result:
                 job, status, stdout, stderr = result
                 out, err = process_outputs.tail_previews(stdout, stderr, tool_contracts.BASH_MAX_OUTPUT_CHARS)
@@ -931,8 +930,6 @@ class JobManager:
         details = []
         if job is not None:
             details.extend([f'job_id: {job.id}', f'stdout_path: {job.stdout_path}', f'stderr_path: {job.stderr_path}'])
-        if status == 'timed_out':
-            details.append(f'command timed out after {timeout_ms}ms')
         if failure is not None:
             action = 'run command' if status is None else 'read command output'
             details.append(f'Could not {action}: {diagnostics.exception_text(failure)}')

@@ -563,6 +563,7 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         commands = [f"!printf '%s' {quote(out)}; printf '%s' {quote(err)} >&2" for out, err, _, _ in cases]
 
         def check(preview, job, case):
+            self.assertIsNone(job.timeout_ms)
             out, err, out_cut, err_cut = case
             header = (f'status: completed\nexit_code: 0\njob_id: {job.id}\n'
                       f'stdout_path: {job.stdout_path}\nstderr_path: {job.stderr_path}')
