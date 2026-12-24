@@ -77,7 +77,6 @@ from .loki import (
     mark_chat_log_dirty,
     new_chat_log,
     new_chat_log_path,
-    record_agent_mode_instruction,
     reinstall_provider,
     resolve_chat_log_path,
     run_tool_loop_async,
@@ -831,7 +830,7 @@ def _status_fields(activity):
         "queued_prompts": activity.queued_prompts,
         "queued_images": activity.queued_images,
         "audio_count": f",audio:{activity.queued_audio}" if activity.queued_audio else "",
-        "audio_command": ", /audio PATH" if current_config() and current_config().chat_provider.audio_formats else "",
+        "audio_command": ", /audio PATH" if current_session().audio_formats else "",
         "mode": current_agent_mode(),
         "cwd": display_path(current_shell_cwd()),
     }
@@ -1641,7 +1640,8 @@ async def async_main(args, configuration: settings.Settings) -> int:
         # The first normal frame needs the selected provider and loaded history.
         # Startup modals retain the reader without enabling the normal producer.
         await session.start()
-        while current_session().active:
+        conversation = current_session()
+        while conversation.active:
             if compact_requests.pending is not None:
                 await idle_compaction()
                 continue
@@ -1651,7 +1651,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
             user_in = await session.user_messages.get()
             restore_output_area_after_input()
 
-            if user_in is None or not current_session().active:
+            if user_in is None or not conversation.active:
                 break
             if user_in is terminals.CONTROL_WAKE:
                 continue
@@ -1837,11 +1837,8 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     continue
                 case _ if (attachment := attachments.parse_command(user_in)) is not None:
                     kind, path = attachment
-                    config = current_config()
                     try:
-                        item = load_attachment(
-                            path, kind, base_dir=current_shell_cwd(),
-                            allowed_audio=config.chat_provider.audio_formats if config else frozenset())
+                        item = load_attachment(path, kind, base_dir=conversation.shell_cwd, allowed_audio=conversation.audio_formats)
                     except AttachmentError as error:
                         diagnostic(f"{kind}:", error)
                         continue
@@ -1865,39 +1862,31 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     if user_in is None:
                         continue
 
-            if current_config() is None:
+            if conversation.runtime_config is None:
                 sys.stdout.flush()
                 diagnostic("No provider configured; use /model to select one.")
                 continue
-            if not current_model():
+            if not conversation.model:
                 sys.stdout.flush()
                 diagnostic("No model selected; use /model or set LOKI_MODEL.")
                 continue
 
-            user_content = []
-            if user_in:
-                user_content.append(formats.text_block(user_in))
             try:
-                allowed = current_config().chat_provider.audio_formats
-                user_content.extend(entry.attachment.content_block(allowed_audio=allowed) for entry in pending_media)
+                _core.publish_user_prompt(conversation, user_in, (entry.attachment for entry in pending_media), prepare_save=None)
             except AttachmentError as error:
                 diagnostic("Audio:", f"{error} Select a compatible model or remove the recording with /queue audio.")
                 continue
-            record_agent_mode_instruction()
-            current_transcript().append(
-                formats.message_item("user", user_content))
             pending_media.clear()
             _terminal_activity.update_media_counts()
-            mark_chat_log_dirty()
 
-            dummy_turn = current_config().chat_provider.kind == protocols.DUMMY
+            dummy_turn = conversation.runtime_config.chat_provider.kind == protocols.DUMMY
             turn_events = [] if _core.TOOL_HOOK_PIPELINE.turn_end_hooks else None
             turn_text = ""
             turn_error = None
             _terminal_activity.set_turn_running(True)
             try:
                 turn_text = await run_terminal_turn_async(
-                    current_session(), cancel_event=session.reader.cancel_event, ui_settings=ui_settings,
+                    conversation, cancel_event=session.reader.cancel_event, ui_settings=ui_settings,
                     record_event=turn_events.append if turn_events is not None else None,
                     ask_user=terminal_ask_user(session), compaction_requests=compact_requests)
             except KeyboardInterrupt:

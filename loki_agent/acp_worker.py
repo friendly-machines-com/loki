@@ -1498,64 +1498,42 @@ class Worker:
             await loki.run_turn_end_hooks_async([{'type': 'response_cancelled', 'partial': False, 'saved': True}])
             return {'stopReason': 'cancelled'}
 
-        user_content = []
-        if user_text:
-            user_content.append(formats.text_block(user_text))
-        config = self.session.runtime_config
-        allowed = config.chat_provider.audio_formats if config else frozenset()
+        def prepare_save(message):
+            if acp_message is None:
+                return None
+            # V2 already acknowledged insertion. Its ID and original display
+            # blocks belong to client replay, never provider input or authority.
+            metadata = {'acp_message_id': acp_message['messageId']}
+            if acp_message['content'] != message['content']:
+                metadata['acp_content'] = acp_message['content']
+            message['protocol_data'] = {'loki': metadata}
+            if self.session.chat_log_path is None:
+                return None
+            # Consume only that ID in the same replacement. A ! command can
+            # await other insertions; cancelled ones keep their replay positions.
+            state = dict(self.session.session_state)
+            remaining = [entry for entry in state.pop('acp_unconsumed')
+                         if entry['messageId'] != acp_message['messageId']]
+            if remaining:
+                state['acp_unconsumed'] = remaining
+            return state
+
         # Files staged between failed submissions can have different sets
         # of ineligible queued messages. Publish all eligible batches at once.
         retries = [batch for batch in self._unsent_media if batch.prompt == prompt
                    and (acp_message is None or acp_message['messageId'] not in batch.queued_ids)]
         media = [item for batch in retries for item in batch.snapshots] + self._pending_media
         try:
-            user_content.extend(item.content_block(allowed_audio=allowed) for item in media)
+            saved = loki.publish_user_prompt(self.session, user_text, media, prepare_save=prepare_save)
         except attachments.AttachmentError as error:
             raise TurnFailure(f"{error} Select a compatible model to send the staged audio.") from error
-        user_event = formats.message_item("user", user_content)
-        if acp_message is not None:
-            # ACP insertion identity must survive retained-user replay. Keep
-            # original resource/command presentation only when runtime expansion
-            # differs; none of this metadata becomes provider input or authority.
-            metadata = {"acp_message_id": acp_message["messageId"]}
-            if acp_message["content"] != user_content:
-                metadata["acp_content"] = acp_message["content"]
-            user_event["protocol_data"] = {"loki": metadata}
-        # The worker may die during inference without reaching the final
-        # save. Publish the complete input here, after local commands and
-        # before model work. As with compaction, only install the candidate
-        # at replacement: a failed save must not feed a later prompt. V2
-        # already acknowledged insertion; this is consumption, not queueing.
-        archive = self.session.transcript_items
-
-        def published():
-            archive.append(user_event)
-            self._pending_media.clear()
-            for batch in retries:
-                self._unsent_media.remove(batch)
-
-        if self.session.chat_log_path is None:
-            # In-memory callers have no log. ACP session open selects one.
-            published()
-        else:
-            state = None
-            if acp_message is not None:
-                # Consume the exact saved insertion in the SAME replacement.
-                # Use current state: a ! command may have awaited other input
-                # or settings changes. Never remove by queue position: earlier
-                # cancelled messages can still belong to display history.
-                state = dict(self.session.session_state)
-                remaining = [entry for entry in state.pop('acp_unconsumed')
-                             if entry['messageId'] != acp_message['messageId']]
-                if remaining:
-                    state['acp_unconsumed'] = remaining
-            try:
-                saved = loki.save_chat_log(
-                    events=archive + [user_event], session_state=state, on_published=published)
-            except (OSError, ValueError) as error:
-                raise TurnFailure(self._save_failure(prompt, error, retries=retries)) from error
-            if not saved:
-                raise TurnFailure(self._save_failure(prompt, retries=retries))
+        except (OSError, ValueError) as error:
+            raise TurnFailure(self._save_failure(prompt, error, retries=retries)) from error
+        if not saved:
+            raise TurnFailure(self._save_failure(prompt, retries=retries))
+        self._pending_media.clear()
+        for batch in retries:
+            self._unsent_media.remove(batch)
 
         events = []
         mapper_state: dict = {}

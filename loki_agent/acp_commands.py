@@ -173,10 +173,7 @@ async def _cd(argument: str, session) -> Outcome:
 
 def _stage(name, argument, session) -> Outcome:
     try:
-        config = session.runtime_config
-        item = attachments.load_attachment(
-            argument, name, base_dir=session.shell_cwd,
-            allowed_audio=config.chat_provider.audio_formats if config else frozenset())
+        item = attachments.load_attachment(argument, name, base_dir=session.shell_cwd, allowed_audio=session.audio_formats)
     except attachments.AttachmentError as error:
         raise ValueError(f"{name}: {error}") from error
     return Outcome(

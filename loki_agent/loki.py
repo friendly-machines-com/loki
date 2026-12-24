@@ -59,10 +59,7 @@ from .sessions import (
 )
 
 
-# Conversation state lives in a sessions.Session.  current_session() returns
-# the process-wide session used by the terminal and headless front-ends; a
-# front-end hosting several conversations passes its own Session instead.
-
+# Each terminal, ACP worker or answer-only process has its own Session.
 _DEFAULT_SESSION: Session | None = None
 
 
@@ -71,6 +68,13 @@ def current_session() -> Session:
     if _DEFAULT_SESSION is None:
         _DEFAULT_SESSION = default_session()
     return _DEFAULT_SESSION
+
+
+def _require_runtime_owner(session):
+    # Publication and sampling use the installed log, tool handlers and
+    # credential client. A shared history list cannot confer that authority.
+    if session is not current_session():
+        raise ValueError('The conversation does not belong to this runtime.')
 
 
 def current_shell_cwd() -> str:
@@ -892,6 +896,32 @@ async def prepare_prompt_text(text: str, *, cancel_event: asyncio.Event, show_ou
     return f"I ran the local command `{command}`.\nOutput:\n```\n{output}\n```"
 
 
+def publish_user_prompt(session: Session, text: str, media, *, prepare_save) -> bool:
+    """Validate the entire prompt before changing mode history or accepting input.
+
+    The terminal accepts in memory and retries failed autosaves. An ACP
+    worker can die during inference: it supplies replay metadata and saved
+    state, and the message becomes model input only at log replacement.
+    Callers release their staged snapshots only on success, before yielding.
+    """
+    _require_runtime_owner(session)
+    allowed = session.audio_formats
+    content = [formats.text_block(text)] if text else []
+    content.extend(item.content_block(allowed_audio=allowed) for item in media)
+    message = formats.message_item('user', content)
+    archive = session.transcript_items
+    publish = partial(archive.append, message)
+    if prepare_save is None:
+        record_agent_mode_instruction()
+        mark_chat_log_dirty()
+    else:
+        state = prepare_save(message)
+        if session.chat_log_path is not None:
+            return save_chat_log(events=archive + [message], session_state=state, on_published=publish)
+    publish()
+    return True
+
+
 def run_jobs() -> str:
     return current_job_manager().list_jobs()
 
@@ -934,10 +964,9 @@ def run_job_stop(job_id: str, force: bool = False) -> str:
 
 def run_read(file_path: str, offset: int | None = None, limit: int | None = None,
              *, structured=False, cwd=None):
-    config = current_config()
-    return files.run_read(file_path, offset, limit, structured=structured,
-                          allowed_audio=config.chat_provider.audio_formats if config else frozenset(),
-                          cwd=cwd if cwd is not None else current_shell_cwd(), observations=current_session().file_observations)
+    session = current_session()
+    return files.run_read(file_path, offset, limit, structured=structured, allowed_audio=session.audio_formats,
+                          cwd=cwd if cwd is not None else session.shell_cwd, observations=session.file_observations)
 
 
 def run_write(file_path: str, content: str, *, cwd=None) -> str:
@@ -1637,12 +1666,7 @@ async def run_tool_loop_async(
     that owner's chat_fn request path. It owns one policy/counter across replay
     and continuation; this loop retains canonical history and response limits.
     """
-    # Each terminal, ACP worker or answer-only process has its own Session.
-    # The installed tool handlers and credential client belong to that runtime;
-    # a caller cannot borrow them for a different conversation. Only the owner
-    # supplies a log, recovery policy or compaction intake, never a history list.
-    if session is not current_session():
-        raise ValueError('The conversation does not belong to this runtime.')
+    _require_runtime_owner(session)
     transcript_items = session.transcript_items
     codex_turn_state = model_requests.CodexTurnState()
     # One snapshot for the whole logical turn: tool continuations use the

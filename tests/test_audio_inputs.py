@@ -212,6 +212,19 @@ class AudioInputTests(unittest.IsolatedAsyncioTestCase):
         loki.reinstall_provider(model='other')
         self.assertFalse(loki.current_config().chat_provider.audio_formats)
 
+    async def test_rejected_recording_does_not_publish_a_mode_change_or_partial_prompt(self):
+        clip = attachments.audio_attachment_from_bytes(self.path, self.data, self.session.audio_formats)
+        self.session.agent_mode = 'plan'
+        self.session.runtime_config = self.config(audio=False)
+        with self.assertRaises(attachments.AttachmentError):
+            loki.publish_user_prompt(self.session, 'rejected', [clip], prepare_save=None)
+        self.assertEqual(self.session.transcript_items, [])
+        self.session.runtime_config = self.config()
+        loki.publish_user_prompt(self.session, 'listen', [clip], prepare_save=None)
+        instruction, prompt = self.session.transcript_items
+        self.assertIn('Plan mode', formats.item_text(instruction))
+        self.assertEqual(prompt['content'], [formats.text_block('listen'), clip.content_block()])
+
     async def test_acp_stages_mixed_snapshots_without_raw_frames(self):
         updates = []
         worker = acp_worker.Worker(self.session, updates.append)
@@ -230,7 +243,12 @@ class AudioInputTests(unittest.IsolatedAsyncioTestCase):
             with open(self.path, 'wb') as stream:
                 stream.write(PNG_BYTES)
             await prompt('/image ' + self.path)
+            self.session.runtime_config = self.config(audio=False)
+            with self.assertRaisesRegex(acp_worker.TurnFailure, 'compatible model'):
+                await prompt('rejected')
             self.assertFalse(captured)
+            self.assertEqual(self.session.transcript_items, [])
+            self.session.runtime_config = self.config()
             await prompt('compare')
             await prompt('next')
         self.assertEqual([block['type'] for block in captured[0]['content']], ['text', 'audio', 'image'])

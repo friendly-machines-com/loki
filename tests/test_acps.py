@@ -4681,6 +4681,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 completion.assert_not_awaited()
                 saved = savefiles.read_chat_log_snapshot(path)
                 self.assertEqual(formats.user_prompt_history(saved.events), [])
+                self.assertEqual(formats.user_prompt_history(worker.session.transcript_items), [])
                 self.assertEqual(saved.state['acp_unconsumed'], worker.session.session_state['acp_unconsumed'])
             updates = [m['params']['update'] for m in messages if m.get('method') == 'session/update']
             self.assertEqual([u['stopReason'] for u in updates if 'stopReason' in u], ['error'])

@@ -214,6 +214,13 @@ class Session:
             return ""
         return self.runtime_config.model
 
+    @property
+    def audio_formats(self):
+        # Staging, submission and Read must each consult the live selection:
+        # a recording can outlast the connection that accepted it.
+        config = self.runtime_config
+        return config.chat_provider.audio_formats if config else frozenset()
+
     def context_snapshot(self, *, live=False):
         config = self.runtime_config
         if config is None:
