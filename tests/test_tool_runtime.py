@@ -403,11 +403,8 @@ class HookPipelineTests(unittest.TestCase):
 
         pipeline.add_post("broken.post", broken)
         invocation = self.invocation({"values": []})
-        outcome = tool_runtime.ToolOutcome(
-            "success", True, True, "actual result")
-
-        invocation, outcome = asyncio.run(
-            pipeline.finish(invocation, outcome))
+        outcome = tool_runtime.ToolOutcome("success", "actual result")
+        asyncio.run(pipeline.finish(invocation, outcome))
 
         self.assertTrue(outcome.ok)
         self.assertEqual(outcome.content, "actual result")
@@ -706,10 +703,8 @@ class ExternalHookTests(unittest.TestCase):
                         schema=ARRAY_SCHEMA,
                         cwd=directory,
                     )
-                    outcome = tool_runtime.ToolOutcome(
-                        "success", True, True, copy.deepcopy(content))
-                    invocation, outcome = asyncio.run(
-                        pipeline.finish(invocation, outcome))
+                    outcome = tool_runtime.ToolOutcome("success", copy.deepcopy(content))
+                    asyncio.run(pipeline.finish(invocation, outcome))
                     self.assertEqual(outcome.content, content)
                     self.assertEqual(invocation.notes, ["post note"])
 
@@ -1124,6 +1119,22 @@ class LokiToolRuntimeIntegrationTests(unittest.TestCase):
         self.assertIn("already executed", result["content"])
         self.assertEqual(
             execution["hooks"][0]["status"], "error")
+
+    def test_hook_and_history_agree_on_validation_and_execution(self):
+        for name, status in [('Read', 'invalid'), ('TodoRead', 'success')]:
+            with self.subTest(name=name):
+                hook = mock.Mock(return_value=None)
+                pipeline = tool_runtime.ToolHookPipeline()
+                pipeline.add_post('observe', hook)
+                result, record, dispatched, _ = self.execute_with_fake_dispatch(
+                    formats.tool_call_item('c', name, {}), pipeline)
+                self.assertEqual(record['status'], status)
+                self.assertEqual(record['executed'], bool(dispatched))
+                self.assertEqual(result['ok'], status == 'success')
+                payload = hook.call_args.args[1].to_hook_dict()
+                self.assertEqual(payload['status'], status)
+                self.assertEqual(payload['executed'], bool(dispatched))
+                self.assertEqual(payload['ok'], result['ok'])
 
     def test_pre_hook_denial_skips_dispatch_and_reaches_post_hook(self):
         pipeline = tool_runtime.ToolHookPipeline()

@@ -516,7 +516,7 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
                             await pipeline.recover_turn({"event": phase, "cwd": self.session.shell_cwd},
                                                         cancel_event=asyncio.Event())
                         elif phase == "post_tool_call":
-                            await pipeline.finish(invocation, tool_runtime.ToolOutcome("success", True, True, "done"))
+                            await pipeline.finish(invocation, tool_runtime.ToolOutcome("success", "done"))
                         else:
                             await pipeline.prepare(invocation)
                     with open(record, encoding="utf-8") as source:

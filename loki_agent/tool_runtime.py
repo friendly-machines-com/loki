@@ -6,7 +6,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from . import diagnostics, host_process, process_outputs, recoveries
 from .lifetimes import finish_cleanup
@@ -513,11 +513,19 @@ class PostHookDecision:
 
 @dataclass
 class ToolOutcome:
-    status: str
-    executed: bool
-    ok: bool
+    # Hooks and saved execution records need the same facts. A handler error
+    # differs from rejection even when the two have identical diagnostic text.
+    status: Literal['rejected', 'invalid', 'success', 'tool_error']
     content: str | list[dict]
     process_output: dict | None = None
+
+    @property
+    def executed(self):
+        return self.status in ['success', 'tool_error']
+
+    @property
+    def ok(self):
+        return self.status == 'success'
 
     def to_hook_dict(self):
         return {
@@ -849,7 +857,6 @@ class ToolHookPipeline:
                 invocation.notes.append(
                     f"Post-tool hook {registered.hook_id!r} failed "
                     f"{timing}: {message}")
-        return invocation, outcome
 
 
 async def _read_stream_limited(stream, limit):

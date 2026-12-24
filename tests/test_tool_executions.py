@@ -469,7 +469,7 @@ print(json.dumps(result), file=sys.stderr, flush=True)
                                                  {'type': 'object'}, cwd=self.state)
         prepared = await pipeline.prepare(invocation)
         self.assertIsNone(prepared.denied_reason)
-        await pipeline.finish(prepared, tool_runtime.ToolOutcome('ok', True, True, 'ok'))
+        await pipeline.finish(prepared, tool_runtime.ToolOutcome('success', 'ok'))
         await pipeline.finish_turn({'event': 'turn_end', 'cwd': self.state})
         decision = await pipeline.recover_turn(
             {'event': 'turn_error', 'cwd': self.state}, cancel_event=asyncio.Event())

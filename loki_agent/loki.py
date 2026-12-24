@@ -1385,23 +1385,10 @@ async def execute_tool_call_async(
     fn_name = formats.tool_call_name(call)
     call_id = formats.tool_call_id(call)
     spec = _tool_entry(fn_name, extra_context)
-    if spec is None:
-        result = tool_runtime.tool_result(False, f"Unknown function: {fn_name}")
-        on_event({
-            "type": "tool_rejected",
-            "name": fn_name,
-            "call_id": call_id,
-            "args": _raw_tool_arguments(call),
-            "cwd": current_shell_cwd(),
-        })
-        return result, None
     call_kind = call.get("tool_kind", "function")
-    if call_kind != spec.get("tool_kind", "function"):
-        result = tool_runtime.tool_result(
-            False,
-            f"Tool {fn_name} was called as {call_kind}, but it is "
-            f"registered as {spec.get('tool_kind', 'function')}.",
-        )
+    if spec is None or call_kind != spec.get("tool_kind", "function"):
+        reason = (f"Unknown function: {fn_name}" if spec is None else
+                  f"Tool {fn_name} was called as {call_kind}, but it is registered as {spec.get('tool_kind', 'function')}.")
         on_event({
             "type": "tool_rejected",
             "name": fn_name,
@@ -1409,7 +1396,7 @@ async def execute_tool_call_async(
             "args": _raw_tool_arguments(call),
             "cwd": current_shell_cwd(),
         })
-        return result, None
+        return tool_runtime.tool_result(False, reason), None
 
     parse_error = call.get("parse_error")
     try:
@@ -1464,7 +1451,7 @@ async def execute_tool_call_async(
         invocation.denied_by = result["denied_by"]
         invocation.denied_reason = result["content"]
     if invocation.denied_reason:
-        outcome = tool_runtime.ToolOutcome("rejected", False, False, invocation.denied_reason)
+        outcome = tool_runtime.ToolOutcome("rejected", invocation.denied_reason)
     elif invocation.validation_issues:
         on_event({
             "type": "tool_input_invalid",
@@ -1482,16 +1469,14 @@ async def execute_tool_call_async(
             ],
         })
         outcome = tool_runtime.ToolOutcome(
-            "invalid", False, False,
-            tool_runtime.invalid_input_message(fn_name, invocation.validation_issues))
+            "invalid", tool_runtime.invalid_input_message(fn_name, invocation.validation_issues))
     else:
         if fn_name == "TodoWrite" and result["ok"]:
             # TodoWrite has committed. Post-hooks may await or be cancelled,
             # so publish the snapshot before waiting for their completion.
             on_event({"type": "todos_updated", "todos": copy.deepcopy(current_todos())})
         outcome = tool_runtime.ToolOutcome(
-            "success" if result["ok"] else "tool_error", True, result["ok"], result["content"],
-            process_output=result.get("process_output"))
+            "success" if result["ok"] else "tool_error", result["content"], process_output=result.get("process_output"))
 
     # Structured Read results are whole images, not line-oriented text. Do not
     # claim that omitted offset/limit values selected lines from an image.
@@ -1513,7 +1498,7 @@ async def execute_tool_call_async(
     else:
         defaults = []
     try:
-        invocation, outcome = await hook_pipeline.finish(invocation, outcome, cancel_event=cancel_event)
+        await hook_pipeline.finish(invocation, outcome, cancel_event=cancel_event)
     finally:
         _invalidate_hook_file_state(invocation)
     if (fn_name == "Read" or (fn_name == "Bash" and not outcome.ok)) and outcome.process_output is None:
