@@ -189,6 +189,35 @@ class CredentialCapabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, str(permanent.exception))
         self.assertEqual(rotate.await_count, 2)
 
+    async def test_changed_login_does_not_keep_the_failed_exchange_alive(self):
+        import weakref
+
+        failures = []
+
+        async def rotate(tokens):
+            error = authentications.LoginChangedError('private exchange details')
+            failures.append(weakref.ref(error))
+            raise error
+
+        ref = authentications.CredentialRef.openai_subscription()
+        url = authentications.OPENAI_CHATGPT_RESPONSES_URL
+        self.broker.install_openai_subscription(
+            authentications.OpenAITokenSet('expired', 'refresh', expires_at=1), rotate=rotate)
+        await self.connect({ref})
+        for _ in range(3):
+            with self.assertRaises(credential_capabilities.SubscriptionRestartRequired) as failure:
+                await self.client.lease(ref, url)
+            self.assertIn('Restart Loki', str(failure.exception))
+            self.assertNotIn('auth login', str(failure.exception))
+            self.assertNotIn('private exchange details', str(failure.exception))
+        self.assertEqual(len(failures), 1)
+        gc.collect()
+        self.assertIsNone(failures[0]())
+
+        self.broker.install_openai_subscription(
+            authentications.OpenAITokenSet('replacement', 'new-refresh', expires_at=10**12))
+        self.assertEqual((await self.client.lease(ref, url)).value, 'replacement')
+
     async def test_uncertain_refresh_requires_login_instead_of_retrying_the_token(self):
         ref = authentications.CredentialRef.openai_subscription()
         rotate = mock.AsyncMock(side_effect=authentications.RefreshTransientError(

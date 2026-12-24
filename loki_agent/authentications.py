@@ -582,7 +582,11 @@ class _RotatingSubscriptionCredential:
         self._rotate = rotate
         self._generation = generation
         self._refresh_lock = asyncio.Lock()
-        self._permanent_failure: CredentialError | None = None
+        # The supervisor must refuse another refresh of this generation.
+        # Only the failure type determines the client's recovery instructions.
+        # Keeping an exception would retain the exchange (including secrets)
+        # and add another request's frames each time a lease raises it again.
+        self._permanent_failure: type[RefreshPermanentError] | None = None
 
     @property
     def tokens(self):
@@ -616,7 +620,7 @@ class _RotatingSubscriptionCredential:
 
     def _refresh_required(self, rejected_generation) -> bool:
         if self._permanent_failure is not None:
-            raise self._permanent_failure
+            raise self._permanent_failure(f"Cannot renew your {self._provider_label} login in this session.")
         now = self._clock()
         if rejected_generation is None:
             return self._needs_proactive_refresh(now)
@@ -656,23 +660,20 @@ class _RotatingSubscriptionCredential:
                         and getattr(error, "request_may_have_been_sent", True)):
                     # Cancelling the caller says nothing about whether the
                     # issuer consumed a token whose bytes may have reached it.
-                    self._permanent_failure = RefreshIndeterminateError(
-                        f"{self._provider_label} token refresh was cancelled after it "
-                        "may have been sent; the refresh token will not be replayed")
+                    self._permanent_failure = RefreshIndeterminateError
                 raise
             except RefreshPermanentError as error:
                 # An explicit replacement wins over both late results and
                 # late failures. The failed exchange concerned an older token.
                 if refresh_generation == self._generation:
-                    self._permanent_failure = error
+                    self._permanent_failure = type(error)
                     raise
             except RefreshTransientError as error:
                 if refresh_generation == self._generation:
                     if error.request_may_have_been_sent:
-                        self._permanent_failure = RefreshIndeterminateError(
-                            f"{self._provider_label} token refresh outcome is unknown; "
-                            "the refresh token will not be replayed")
-                        raise self._permanent_failure from error
+                        self._permanent_failure = RefreshIndeterminateError
+                        raise self._permanent_failure(
+                            f"Could not confirm your {self._provider_label} login renewal.") from error
                     # An unsent proactive refresh may fall back only if the
                     # old token survived the time spent waiting for refresh.
                     if rejected_generation is not None or self._expired(self._clock()):
