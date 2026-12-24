@@ -48,7 +48,7 @@ TOOLS = [
                 "- `file_path` may be absolute or relative to the current Loki cwd.",
                 f"- Reads up to {READ_DEFAULT_LINES} lines by default.",
                 "- You can optionally specify a line offset and limit (especially handy for long files), but it's recommended to read the whole file by not providing these parameters",
-                "- Results are returned using cat -n format, with line numbers starting at 1",
+                "- Results are returned using cat -n format, with line numbers starting at 1. Offset parameter starts at 0",
                 "- Reads images (PNG, JPG/JPEG, GIF, WEBP) as visual input; requires an image-capable model.",
                 "- Reads audio on audio-capable connections: WAV or MP3, plus audio-only M4A, Ogg or WebM on Responses.",
                 f"- Images and audio are read in full, up to {ATTACHMENT_MAX_BYTES // (1024 * 1024)} MiB. The offset/limit parameters apply only to text.",
