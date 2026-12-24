@@ -111,6 +111,9 @@ class ToolAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     source = 'loki.capability-gate' if stop == 'closed' else 'loki.cancellation'
                     self.assertEqual(record['denied_by'], source)
+                if cancel.is_set():
+                    observe.assert_not_called()
+                    continue
                 observe.assert_called_once()
                 outcome = observe.call_args.args[1]
                 self.assertEqual(outcome.executed, started)

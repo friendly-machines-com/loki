@@ -1354,6 +1354,10 @@ Other fields include `call_id`, `raw_arguments`, `original_arguments`, `schema`,
   `note`, not replace/veto the executed result. It also runs after rejected or
   invalid calls, so check the outcome rather than assuming execution occurred.
 
+If you cancel a turn, Loki stops the current tool hook and skips the remaining
+ones, including post-tool hooks. If the tool already ran, Loki keeps its result.
+Cancellation does not undo changes to files.
+
 Here is a complete gate that denies Bash calls. Save it as your own trusted
 `deny-bash.py`:
 

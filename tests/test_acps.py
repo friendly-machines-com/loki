@@ -4960,6 +4960,52 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await asyncio.gather(pending, return_exceptions=True)
 
+    async def test_session_cancel_during_a_tool_hook_saves_the_real_execution_outcome(self):
+        from loki_agent import formats, loki, savefiles, tool_runtime
+
+        for post in [False, True]:
+            with self.subTest(post=post), tempfile.TemporaryDirectory() as root:
+                entered = asyncio.Event()
+                retired = asyncio.Event()
+
+                async def blocked(*args):
+                    entered.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        retired.set()
+
+                pipeline = tool_runtime.ToolHookPipeline()
+                register = pipeline.add_post if post else pipeline.add_pre
+                register('blocked', blocked)
+                later = mock.Mock(return_value=None)
+                pipeline.add_post('later', later)
+                run = mock.Mock(return_value=tool_runtime.tool_result(True, 'done'))
+                spec = dict(loki.TOOL_REGISTRY['TodoRead'], handler=run, async_handler=None)
+                calls = [formats.tool_call_item(key, 'TodoRead', {}) for key in ['one', 'two']]
+                completion = mock.AsyncMock(return_value=formats.DecodedTurn(calls, {'protocol': protocols.OPENAI_CHAT}))
+                with mock.patch.object(loki, 'TOOL_HOOK_PIPELINE', pipeline), \
+                        mock.patch.dict(loki.TOOL_REGISTRY, {'TodoRead': spec}):
+                    async with self._channel(root, mock.Mock(), completion) as channel:
+                        pending = asyncio.create_task(channel.request('session/prompt', self._params('work')))
+                        try:
+                            await observe_fixture(entered.wait(), pending)
+                            await channel.request('session/cancel', {})
+                            self.assertEqual(await pending, {'stopReason': 'cancelled'})
+                        finally:
+                            pending.cancel()
+                            await asyncio.gather(pending, return_exceptions=True)
+                        self.assertTrue(retired.is_set())
+                        saved = savefiles.read_chat_log_snapshot(channel.process.worker.session.chat_log_path)
+                        first, second = [item for item in saved.events if item['type'] == 'tool_result']
+                        self.assertEqual(first['execution']['executed'], post)
+                        self.assertEqual(first['execution']['status'], 'success' if post else 'rejected')
+                        self.assertIn('done' if post else 'not executed', formats.item_text(first))
+                        self.assertIn('not executed', formats.item_text(second))
+                        self.assertEqual(run.call_count, int(post))
+                        later.assert_not_called()
+                        completion.assert_awaited_once()
+
     async def test_todo_plan_precedes_post_hook_failure_or_task_cancellation(self):
         from loki_agent import formats, loki, protocols, tool_runtime
         tasks = [{"content": "Committed before the hook", "status": "pending", "priority": "medium"}]

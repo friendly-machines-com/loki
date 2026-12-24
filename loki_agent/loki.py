@@ -1420,13 +1420,23 @@ async def execute_tool_call_async(
             "cwd": invocation.cwd,
         })
 
+    cancel_event = (extra_context or {}).get('cancel_event')
     result = _tool_denial(fn_name, original_args, allowed, extra_context)
     if result is None:
-        invocation = await hook_pipeline.prepare(invocation)
-        if not invocation.denied_reason and not invocation.validation_issues:
-            result = await dispatch_tool_async(
-                fn_name, invocation.effective_arguments, allowed=allowed,
-                extra_context=dict(extra_context or {}, tool_cwd=invocation.cwd), on_start=started)
+        try:
+            invocation = await hook_pipeline.prepare(invocation, cancel_event=cancel_event)
+        except asyncio.CancelledError:
+            _invalidate_hook_file_state(invocation)
+            raise
+        except recoveries.Cancelled:
+            result = _tool_denial(fn_name, invocation.effective_arguments, allowed, extra_context)
+            if result is None:
+                raise
+        else:
+            if not invocation.denied_reason and not invocation.validation_issues:
+                result = await dispatch_tool_async(
+                    fn_name, invocation.effective_arguments, allowed=allowed,
+                    extra_context=dict(extra_context or {}, tool_cwd=invocation.cwd), on_start=started)
     if result is not None and "denied_by" in result:
         invocation.denied_by = result["denied_by"]
         invocation.denied_reason = result["content"]
@@ -1479,9 +1489,10 @@ async def execute_tool_call_async(
         invocation.notes.extend(default_notes)
     else:
         defaults = []
-    invocation, outcome = await hook_pipeline.finish(
-        invocation, outcome)
-    _invalidate_hook_file_state(invocation)
+    try:
+        invocation, outcome = await hook_pipeline.finish(invocation, outcome, cancel_event=cancel_event)
+    finally:
+        _invalidate_hook_file_state(invocation)
     if (fn_name == "Read" or (fn_name == "Bash" and not outcome.ok)) and outcome.process_output is None:
         # Rejections, errors and Read notices contain diagnostics, not stdout.
         # Preserve that distinction for terminal display and transcript replay.

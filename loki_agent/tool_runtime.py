@@ -467,6 +467,12 @@ class ToolInvocation:
     # still make explicit changes, all checked against the same contract.
     repair_builtin: bool = field(default=True, kw_only=True)
 
+    def interrupted_hook(self, registered, phase):
+        # A stopped hook can have written files without returning changed_paths.
+        # Its missing reply cannot certify any earlier observation as current.
+        self.invalidate_all_files = True
+        self.hook_records.append(HookRecord(registered.hook_id, phase, 'cancelled'))
+
     def to_hook_dict(self):
         return {
             "call_id": self.call_id,
@@ -530,11 +536,35 @@ class RegisteredHook:
     matcher: Callable[..., Any] | None = None
 
 
-async def _call_hook(callback, *args):
-    result = callback(*args)
-    if inspect.isawaitable(result):
-        return await result
-    return result
+async def _call_hook(callback, *args, cancel_event):
+    # Race once, at the outermost hook boundary. Ordinary hooks can suspend
+    # outside the command runner, whereas recovery and compaction call the
+    # runner directly. Join the loser: the creator owns unpublished rollback
+    # and exchange owns the returned process through retirement.
+    async def invoke():
+        if cancel_event is not None and cancel_event.is_set():
+            raise recoveries.Cancelled()
+        result = callback(*args)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    if cancel_event is None:
+        return await invoke()
+    operation = asyncio.create_task(invoke())
+    cancel_task = None
+    try:
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        await asyncio.wait([operation, cancel_task], return_when=asyncio.FIRST_COMPLETED)
+        if cancel_event.is_set():
+            raise recoveries.Cancelled()
+        return operation.result()
+    finally:
+        tasks = [task for task in [operation, cancel_task] if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await finish_cleanup(asyncio.gather(*tasks, return_exceptions=True))
 
 
 class ToolHookPipeline:
@@ -669,11 +699,13 @@ class ToolHookPipeline:
         if decision.invalidate_all_files:
             invocation.invalidate_all_files = True
 
-    async def _run_pre_hook(self, invocation, registered, gate=False):
+    async def _run_pre_hook(self, invocation, registered, cancel_event, gate=False):
         phase = "pre_tool_gate" if gate else "pre_tool_call"
+        if cancel_event is not None and cancel_event.is_set():
+            raise recoveries.Cancelled()
         try:
             decision = await _call_hook(
-                registered.callback, copy.deepcopy(invocation))
+                registered.callback, copy.deepcopy(invocation), cancel_event=cancel_event)
             if decision is None:
                 decision = PreHookDecision()
             if not isinstance(decision, PreHookDecision):
@@ -710,6 +742,9 @@ class ToolHookPipeline:
                 )
             invocation.hook_records.append(HookRecord(
                 registered.hook_id, phase, "ok"))
+        except (recoveries.Cancelled, asyncio.CancelledError):
+            invocation.interrupted_hook(registered, phase)
+            raise
         except Exception as error:
             message = (
                 f"{type(error).__name__}: {error}")
@@ -725,7 +760,7 @@ class ToolHookPipeline:
                     f"Pre-tool hook {registered.hook_id!r} failed; "
                     f"execution continued: {message}")
 
-    async def prepare(self, invocation):
+    async def prepare(self, invocation, *, cancel_event=None):
         if invocation.parse_error is None:
             if invocation.repair_builtin:
                 repaired = repair_tool_input(
@@ -750,7 +785,7 @@ class ToolHookPipeline:
             if (registered.matcher is not None
                     and not registered.matcher(invocation.tool_name)):
                 continue
-            await self._run_pre_hook(invocation, registered)
+            await self._run_pre_hook(invocation, registered, cancel_event)
             if invocation.denied_reason:
                 return invocation
 
@@ -766,14 +801,15 @@ class ToolHookPipeline:
             if (registered.matcher is not None
                     and not registered.matcher(invocation.tool_name)):
                 continue
-            await self._run_pre_hook(
-                invocation, registered, gate=True)
+            await self._run_pre_hook(invocation, registered, cancel_event, gate=True)
             if invocation.denied_reason:
                 return invocation
         return invocation
 
-    async def finish(self, invocation, outcome):
+    async def finish(self, invocation, outcome, *, cancel_event=None):
         for registered in self.post_hooks:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if (registered.matcher is not None
                     and not registered.matcher(invocation.tool_name)):
                 continue
@@ -782,6 +818,7 @@ class ToolHookPipeline:
                     registered.callback,
                     copy.deepcopy(invocation),
                     copy.deepcopy(outcome),
+                    cancel_event=cancel_event,
                 )
                 if decision is None:
                     decision = PostHookDecision()
@@ -793,6 +830,11 @@ class ToolHookPipeline:
                     invocation.notes.append(decision.note)
                 invocation.hook_records.append(HookRecord(
                     registered.hook_id, "post_tool_call", "ok"))
+            except (recoveries.Cancelled, asyncio.CancelledError) as error:
+                invocation.interrupted_hook(registered, 'post_tool_call')
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                break  # User cancellation cannot undo the handler's result.
             except Exception as error:
                 message = f"{type(error).__name__}: {error}"
                 invocation.hook_records.append(HookRecord(
@@ -925,26 +967,7 @@ async def _run_hook_command(command, payload, cwd, timeout_ms, *, create_exec,
 
             await finish_cleanup(retire())
 
-    if cancel_event is None:
-        stdout, stderr, returncode = await exchange()
-    else:
-        # The existing cooperative-cancellation race must cover creation as well
-        # as stdio. The creator owns unpublished rollback; exchange owns the
-        # returned process. There is no second process/retirement owner here.
-        operation = asyncio.create_task(exchange())
-        cancel_task = None
-        try:
-            cancel_task = asyncio.create_task(cancel_event.wait())
-            await asyncio.wait([operation, cancel_task], return_when=asyncio.FIRST_COMPLETED)
-            if cancel_event.is_set():
-                raise recoveries.Cancelled()
-            stdout, stderr, returncode = operation.result()
-        finally:
-            tasks = [task for task in [operation, cancel_task] if task is not None]
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await finish_cleanup(asyncio.gather(*tasks, return_exceptions=True))
+    stdout, stderr, returncode = await _call_hook(exchange, cancel_event=cancel_event)
     # Tool hooks put exceptions into the tool result. Their log is for the
     # operator, not the model, even when the hook failed or denied execution.
     stderr_text = stderr.decode("utf-8", errors="replace").strip()

@@ -415,6 +415,55 @@ class HookPipelineTests(unittest.TestCase):
 
 
 class ExternalHookTests(unittest.TestCase):
+    def test_turn_cancel_retires_each_tool_hook_and_stops_later_hooks(self):
+        async def scenario(phase):
+            cancel = asyncio.Event()
+            created = []
+            create = loki._tool_process_creator()
+
+            async def observed(*command, **options):
+                process = await create(*command, **options)
+                created.append(ProcessResources(process))
+                cancel.set()
+                return process
+
+            command = [sys.executable, '-c', 'import sys; sys.stdin.read()']
+            pipeline = tool_runtime.build_hook_pipeline([
+                settings.HookSettings(phase, 'first', command, os.getcwd(),
+                                      on_error='continue', workspace_side_effects=True),
+                settings.HookSettings(phase, 'later', command, os.getcwd()),
+                settings.HookSettings('post_tool_call', 'after', command, os.getcwd()),
+            ], create_exec=observed)
+            run = mock.Mock(return_value=tool_runtime.tool_result(True, 'committed'))
+            spec = dict(loki.TOOL_REGISTRY['TodoRead'], handler=run, async_handler=None)
+            observations = {'stale': 'before'}
+            try:
+                with mock.patch.dict(loki.TOOL_REGISTRY, {'TodoRead': spec}), \
+                        mock.patch.object(loki.current_session(), 'file_observations', observations):
+                    result, record = await loki.execute_tool_call_async(
+                        formats.tool_call_item('c', 'TodoRead', {}), hook_pipeline=pipeline,
+                        extra_context={'cancel_event': cancel})
+                self.assertEqual(len(created), 1)
+                created[0].assert_released(self)
+                self.assertEqual(observations, {})
+                self.assertEqual(record['hooks'], [{'hook': 'first', 'phase': phase, 'status': 'cancelled'}])
+                if phase == 'post_tool_call':
+                    run.assert_called_once()
+                    self.assertTrue(record['executed'])
+                    self.assertEqual(result, {'ok': True, 'content': 'committed'})
+                else:
+                    run.assert_not_called()
+                    self.assertFalse(record['executed'])
+                    self.assertEqual(record['denied_by'], 'loki.cancellation')
+                    self.assertIn('cancelled', result['content'])
+            finally:
+                for resources in created:
+                    await resources.cleanup()
+
+        for phase in ['pre_tool_call', 'pre_tool_gate', 'post_tool_call']:
+            with self.subTest(phase=phase):
+                asyncio.run(scenario(phase))
+
     def test_every_completed_hook_retires_its_process_scope(self):
         async def scenario(output, status, failed):
             created = []
