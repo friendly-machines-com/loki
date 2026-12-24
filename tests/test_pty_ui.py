@@ -1022,8 +1022,8 @@ def _pty_child(argv):
                     async with reader:
                         print("RETRY_PROMPT_READY User: ", end="", flush=True)
                         turn = asyncio.create_task(terminal_frontend.run_terminal_turn_async(
-                            session.transcript_items, cancel_event=reader.cancel_event,
-                            turn_events=events))
+                            session, cancel_event=reader.cancel_event,
+                            record_event=events.append))
                         try:
                             key = await reader.read_key()
                             assert key.kind == "CTRL_C", key

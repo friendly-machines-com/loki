@@ -1615,7 +1615,7 @@ class Worker:
                 raise TurnFailure(detail)
             recovery = loki.make_turn_recovery(self.cancel_event)
             return await loki.run_tool_loop_async(
-                self.session.transcript_items, on_event=on_event,
+                self.session, on_event=on_event,
                 cancel_event=self.cancel_event, recovery=recovery,
                 stream_chat=True, on_response=on_response, thinking=thinking,
                 ask_user=self._ask_user if self.can_ask_user else None,

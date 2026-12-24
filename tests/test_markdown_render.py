@@ -762,7 +762,7 @@ class ToolLoopWiringTests(unittest.TestCase):
         loki.current_session().runtime_config = self._old_config
 
     def test_streamed_events_render_styled_and_not_duplicated(self):
-        transcript = [formats.message_item("user", "hello")]
+        loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         events = []
         reply = "prefix **hello** `world`"
 
@@ -773,7 +773,7 @@ class ToolLoopWiringTests(unittest.TestCase):
             return formats.DecodedTurn([formats.message_item("assistant", reply)])
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
             stream_chat=True,

@@ -610,8 +610,8 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
                 raise OSError('launch refused by fixture')
             return await create_exec(*argv, **kwargs)
 
-        async def turn(items, **_kwargs):
-            seen.append(formats.item_text(items[-1]))
+        async def turn(owner, **_kwargs):
+            seen.append(formats.item_text(owner.transcript_items[-1]))
             return 'done'
 
         with mock.patch.object(tool_contracts, 'BASH_MAX_OUTPUT_CHARS', limit):
@@ -672,12 +672,12 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
             snapshots.append(copy.deepcopy(items))
             return next(responses)
 
-        items = [formats.message_item("user", "run it")]
+        items = self.session.transcript_items = [formats.message_item("user", "run it")]
         job = types.SimpleNamespace(exit_code=0)
         with mock.patch.object(self.manager, "run_foreground", new=mock.AsyncMock(
                 return_value=(job, "completed", "stdout-secret", "stderr-message"))):
             self.assertEqual(await loki.run_tool_loop_async(
-                items, chat_fn=chat, on_event=events.append, hook_pipeline=tool_runtime.ToolHookPipeline()), "done")
+                self.session, chat_fn=chat, on_event=events.append, hook_pipeline=tool_runtime.ToolHookPipeline()), "done")
         result = next(item for item in items if item["type"] == "tool_result")
         event = next(event for event in events if event["type"] == "tool_result")
         self.assertEqual(result["process_output"], event["process_output"])
@@ -700,7 +700,7 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(show=show), mock.patch.object(
                     terminal_frontend, "run_tool_loop_async", side_effect=tool_loop), mock.patch.object(
                     terminal_frontend, "_redraw_status"), contextlib.redirect_stdout(io.StringIO()) as output:
-                await terminal_frontend.run_terminal_turn_async([], ui_settings=preferences(show))
+                await terminal_frontend.run_terminal_turn_async(self.session, cancel_event=asyncio.Event(), ui_settings=preferences(show))
                 self.assertEqual("stdout-secret" in output.getvalue(), show)
                 self.assertIn("stderr-message", output.getvalue())
 

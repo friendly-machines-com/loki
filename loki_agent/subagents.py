@@ -143,21 +143,24 @@ async def run_prompt_async(subagent_type: str, prompt: str,
         raise ValueError(f"unknown subagent_type {subagent_type!r} (only 'Explore' is supported)")
     if not prompt:
         return ""
-    may_delegate = (
-        _core.current_session().subagent_depth
-        < tool_contracts.MAX_SUBAGENT_DEPTH)
+    # Headless and delegated Explore run in their own process. Their Session
+    # owns the answer-only history, never a resumed or parent conversation.
+    session = _core.current_session()
+    if session.chat_log_path is not None:
+        raise ValueError('Explore requires a separate conversation.')
+    may_delegate = session.subagent_depth < tool_contracts.MAX_SUBAGENT_DEPTH
     delegation_instruction = (
         "You may use Agent to delegate another read-only Explore search."
         if may_delegate else
         "This is the maximum delegation depth; investigate directly.")
-    messages = [
+    session.transcript_items = [
         formats.instruction_item(
             "You are a focused, read-only Explore subagent. Use "
             "Glob/Grep/Read/WebFetch/WebSearch to investigate. "
             f"{delegation_instruction} Then write a concise final answer."),
         formats.message_item("user", prompt),
     ]
-    _core.current_session().agent_mode = "explore"
+    session.agent_mode = "explore"
     # Unlike top-level Explore mode, subagents have no interactive input seam.
     allowed = _core.EXPLORE_TOOLS - {tool_contracts.ASK_TOOL_NAME}
     if not may_delegate:
@@ -191,7 +194,7 @@ async def run_prompt_async(subagent_type: str, prompt: str,
             _core.report_turn_notice(event, diagnostics.report)
 
     return await _core.run_tool_loop_async(
-        messages, allowed=allowed, thinking=thinking, on_event=request_event)
+        session, allowed=allowed, thinking=thinking, on_event=request_event)
 
 
 async def run_cli_async(
@@ -275,8 +278,7 @@ async def async_main(args) -> int:
         # A subagent installs exactly the restricted authority it received.
         # There is intentionally no direct/root fallback: such a fallback
         # would let an internal runtime silently bypass its supervisor.
-        _core.CREDENTIALS = runtime.install(
-            _core.current_session())
+        _core.CREDENTIALS = runtime.install(session)
 
         if options.shell_cwd is not None:
             try:

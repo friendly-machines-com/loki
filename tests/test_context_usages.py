@@ -155,9 +155,13 @@ class AttributionTests(unittest.TestCase):
             return formats.openai_responses_response_to_items({
                 "object": "response", "output": [], "usage": usage})
 
+        other = Session()
+        self.addCleanup(other.response_headers.close)
+
         def run(turn, *, helper=False):
-            asyncio.run(loki.run_tool_loop_async(
-                [] if helper else session.transcript_items, chat_fn=mock.AsyncMock(return_value=turn)))
+            target = other if helper else session
+            with mock.patch.object(loki, '_DEFAULT_SESSION', target):
+                asyncio.run(loki.run_tool_loop_async(target, chat_fn=mock.AsyncMock(return_value=turn)))
 
         with mock.patch.object(loki, "_DEFAULT_SESSION", session):
             for key in ["msg_a", "msg_b"]:
@@ -533,7 +537,7 @@ class PresentationTests(unittest.TestCase):
                                   side_effect=lambda: displays.append(
                                       session.context_snapshot().text)):
             asyncio.run(terminal_frontend.run_terminal_turn_async(
-                session.transcript_items))
+                session, cancel_event=asyncio.Event()))
         self.assertEqual(displays, ["unknown", "37%", "37%*", "48%"])
 
     def test_terminal_redraws_todos_before_post_hooks_and_the_next_response(self):
@@ -572,7 +576,7 @@ class PresentationTests(unittest.TestCase):
                 mock.patch.object(terminal_frontend, "_terminal_agent_event"), \
                 mock.patch.object(terminal_frontend.terminals, "redraw_status_bar",
                                   side_effect=lambda: displays.append(terminal_frontend.status_text())):
-            asyncio.run(terminal_frontend.run_terminal_turn_async(session.transcript_items))
+            asyncio.run(terminal_frontend.run_terminal_turn_async(session, cancel_event=asyncio.Event()))
         self.assertEqual(session.session_todos, todos)
         self.assertEqual(len(post_displays), 1)
         self.assertIn("/todo:1/2, /queue", post_displays[0])
@@ -593,6 +597,6 @@ class PresentationTests(unittest.TestCase):
                 mock.patch.object(terminal_frontend.terminals,
                                   "redraw_status_bar") as redraw:
             asyncio.run(terminal_frontend.run_terminal_turn_async(
-                session.transcript_items))
+                session, cancel_event=asyncio.Event()))
         self.assertEqual(session.context_snapshot().text, "37%")
         redraw.assert_called()

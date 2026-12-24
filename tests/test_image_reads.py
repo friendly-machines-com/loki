@@ -192,10 +192,10 @@ class ImageReadTests(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(len(captured), 2)
                     return protocols.ProviderResponse(reply(len(captured) == 1))
 
-                transcript = [formats.message_item("user", "Inspect the image and text")]
+                transcript = self.session.transcript_items = [formats.message_item("user", "Inspect the image and text")]
                 with mock.patch.object(model_requests, "async_provider_request", request):
                     answer = await loki.run_tool_loop_async(
-                        transcript, allowed={"Read"}, max_loops=3, on_event=emitted.append,
+                        self.session, allowed={"Read"}, max_loops=3, on_event=emitted.append,
                         hook_pipeline=tool_runtime.ToolHookPipeline())
                 self.assertEqual(answer, "Image inspected")
                 self.assertEqual(len(captured), 2)

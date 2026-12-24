@@ -226,12 +226,13 @@ class ReasoningAccumulatorTests(unittest.TestCase):
 class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.session = Session()
+        self.addCleanup(self.session.response_headers.close)
         patch = mock.patch.object(loki, "_DEFAULT_SESSION", self.session)
         patch.start()
         self.addCleanup(patch.stop)
 
     async def test_final_suffix_deduplicates_and_never_contaminates_answer(self):
-        events, transcript = [], []
+        events, transcript = [], self.session.transcript_items
 
         async def chat(items, on_text_delta, *, codex_turn_state, on_reasoning_delta):
             on_reasoning_delta(("chat", "reasoning_content", 0), "thinking", "tho")
@@ -239,7 +240,7 @@ class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
             return chat_turn("thought")
 
         result = await loki.run_tool_loop_async(
-            transcript, chat_fn=chat, stream_chat=True, on_event=events.append,
+            self.session, chat_fn=chat, stream_chat=True, on_event=events.append,
             thinking=model_requests.TurnThinkingSettings(traces="on"))
         self.assertEqual(result, "answer")
         self.assertEqual("".join(event["text"] for event in events if event["type"] == "reasoning_delta"), "thought")
@@ -256,7 +257,7 @@ class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
             on_text_delta("b")
             return chat_turn("thought", "ab")
 
-        await loki.run_tool_loop_async([], chat_fn=chat, stream_chat=True, on_event=events.append,
+        await loki.run_tool_loop_async(self.session, chat_fn=chat, stream_chat=True, on_event=events.append,
                                        thinking=model_requests.TurnThinkingSettings(traces="on"))
         self.assertEqual([event["type"] for event in events], [
             "assistant_start", "assistant_delta", "assistant_end", "reasoning_start", "reasoning_delta",
@@ -274,7 +275,7 @@ class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
         for visibility in ["off", "on"]:
             events = []
             result = await loki.run_tool_loop_async(
-                [], chat_fn=chat, on_event=events.append,
+                self.session, chat_fn=chat, on_event=events.append,
                 thinking=model_requests.TurnThinkingSettings(traces=visibility))
             self.assertEqual(result, "before\nafter")
             visible = [event.get("content", event.get("text")) for event in events
@@ -283,14 +284,14 @@ class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_thinking_closes_without_persisting_transport_fragments(self):
         for exception in [recoveries.Cancelled(), protocols.StreamProtocolError("broken"), asyncio.CancelledError()]:
-            events, transcript = [], []
+            events, transcript = [], self.session.transcript_items
 
             async def chat(items, on_text_delta, *, codex_turn_state, on_reasoning_delta):
                 on_reasoning_delta(("chat", "reasoning_content", 0), "thinking", "partial")
                 raise exception
 
             operation = loki.run_tool_loop_async(
-                transcript, chat_fn=chat, stream_chat=True, on_event=events.append,
+                self.session, chat_fn=chat, stream_chat=True, on_event=events.append,
                 thinking=model_requests.TurnThinkingSettings(traces="on"))
             if isinstance(exception, asyncio.CancelledError):
                 with self.assertRaises(asyncio.CancelledError):
@@ -318,7 +319,7 @@ class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         events = []
         with mock.patch.object(model_requests.http_client, "async_http_stream", stream):
-            await loki.run_tool_loop_async(self.session.transcript_items, stream_chat=True, on_event=events.append)
+            await loki.run_tool_loop_async(self.session, stream_chat=True, on_event=events.append)
         return events
 
     async def test_inline_chat_reasoning_live_buffered_and_replayed_in_order(self):
@@ -330,7 +331,7 @@ class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
             return chat_turn(None, parts)
 
         events = []
-        await loki.run_tool_loop_async([], chat_fn=buffered, on_event=events.append,
+        await loki.run_tool_loop_async(self.session, chat_fn=buffered, on_event=events.append,
                                        thinking=model_requests.TurnThinkingSettings(traces="on"))
         self.assertEqual([event.get("content", event.get("text")) for event in events
                           if event["type"] in ["assistant_message", "reasoning_delta"]], expected)

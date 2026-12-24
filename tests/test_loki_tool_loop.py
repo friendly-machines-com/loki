@@ -328,9 +328,9 @@ class TerminalImageCommandTests(unittest.TestCase):
                     "LOKI_MODEL": "test-model",
                 })
 
-                async def run_turn(*args, turn_events, **kwargs):
+                async def run_turn(*args, record_event, **kwargs):
                     if outcome == "stream_error":
-                        turn_events.append({
+                        record_event({
                             "type": "stream_error",
                             "error": protocols.StreamProtocolError("unexpected EOF"),
                         })
@@ -460,10 +460,10 @@ class TerminalImageCommandTests(unittest.TestCase):
         session = ScriptedInputSession(messages)
         captured = []
 
-        async def capture_turn(items, **kwargs):
+        async def capture_turn(owner, **kwargs):
             self.assertTrue(
                 terminal_frontend._terminal_activity.turn_running)
-            captured.append(copy.deepcopy(items))
+            captured.append(copy.deepcopy(owner.transcript_items))
             return ""
 
         stdout = io.StringIO()
@@ -503,8 +503,8 @@ class TerminalImageCommandTests(unittest.TestCase):
             formats.item_text(captured[0][-1]), logical)
 
     def test_completed_turn_is_saved_before_terminal_cleanup(self):
-        async def complete_turn(items, **_kwargs):
-            items.append(formats.message_item(
+        async def complete_turn(owner, **_kwargs):
+            owner.transcript_items.append(formats.message_item(
                 "assistant", "durable terminal answer"))
             return "durable terminal answer"
 
@@ -595,8 +595,8 @@ class TerminalImageCommandTests(unittest.TestCase):
         from image_fixtures import PNG_BYTES
         captured = []
 
-        async def change_connection(items, **kwargs):
-            captured.append(copy.deepcopy(items[-1]['content']))
+        async def change_connection(owner, **kwargs):
+            captured.append(copy.deepcopy(owner.transcript_items[-1]['content']))
             loki.apply_runtime_config(connections.make_runtime_config(
                 'https://provider.test/v1', protocols.OPENAI_CHAT, model='sound', input_modalities=['text', 'audio']))
             return ''
@@ -1028,8 +1028,9 @@ class RuntimeConfigTests(unittest.TestCase):
                     loki, "async_chat_completion", new=completion),
                 mock.patch.object(
                     loki, "dispatch_tool_async", new=dispatch)):
+            loki.current_session().transcript_items = [formats.message_item("user", "read")]
             result = asyncio.run(loki.run_tool_loop_async(
-                [formats.message_item("user", "read")],
+                loki.current_session(),
                 max_loops=3,
             ))
 
@@ -1060,8 +1061,9 @@ class RuntimeConfigTests(unittest.TestCase):
         loki.current_session().reasoning_effort_preference = None
         with mock.patch.object(
                 loki, "async_chat_completion", new=completion):
+            loki.current_session().transcript_items = [formats.message_item("user", "hello")]
             result = asyncio.run(loki.run_tool_loop_async(
-                [formats.message_item("user", "hello")],
+                loki.current_session(),
             ))
 
         self.assertEqual(result, "done")
@@ -2497,7 +2499,7 @@ class SelectionConversationWorkflowTests(unittest.IsolatedAsyncioTestCase):
             loki.set_session_connection(loki.active_connection_descriptor())
             loki.current_transcript().append(formats.message_item("user", prompt))
             answer = await loki.run_tool_loop_async(
-                loki.current_transcript(), allowed={"Read"}, max_loops=3)
+                loki.current_session(), allowed={"Read"}, max_loops=3)
             self.assertEqual(phase["queue"], [])
             self.assertEqual(answer, phase["answer"])
             loki.mark_chat_log_dirty()
@@ -2592,11 +2594,12 @@ class SelectionConversationWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 startup_values.update(LOKI_API_BASE="https://local.example/v1",
                                       LOKI_PROVIDER=protocols.OPENAI_CHAT, LOKI_MODEL="beta")
                 prepare("https://local.example/v1/chat/completions", "beta", protocols.OPENAI_CHAT)
-                with mock.patch.object(loki, "CREDENTIALS", CredentialStore(startup_values)):
+                with isolated_response_headers(), mock.patch.object(loki, "CREDENTIALS", CredentialStore(startup_values)):
                     self.assertEqual(await terminal_frontend.async_main(
                         ["--headless", "--prompt=credentialless startup"], settings.Settings()), 0)
-                self.assertIsNone(loki.current_config().auth_spec)
-                self.assertFalse(loki.current_config().stream)
+                    self.assertIsNone(loki.current_config().auth_spec)
+                    self.assertFalse(loki.current_config().stream)
+                self.assertEqual(formats.user_prompt_history(session.transcript_items), [])
                 self.assertEqual(phase["queue"], [])
             else:
                 prepare("https://api.deepseek.com/anthropic/v1/messages", "explicit-model", protocols.ANTHROPIC_MESSAGES,
@@ -2999,7 +3002,7 @@ class SubscriptionInferenceLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     {"content": "inspect durable workflow", "status": "pending", "priority": "high"}]
                 loki.current_transcript().append(formats.message_item("user", "run tools"))
                 first = await loki.run_tool_loop_async(
-                    loki.current_transcript(), max_loops=4, allowed={"TodoRead"})
+                    loki.current_session(), max_loops=4, allowed={"TodoRead"})
                 self.assertEqual(first, "first durable answer")
                 results = [item for item in loki.current_transcript() if item.get("type") == "tool_result"]
                 self.assertEqual([item["call_id"] for item in results], ["todo-call"])
@@ -4233,7 +4236,8 @@ class ProviderToolReplayWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 phase['queue'] = [reply(call, private=private and i == len(calls) - 1) for i, call in enumerate(calls)]
                 answer = f'{prompt} done'
                 phase['queue'].append(reply(text=answer))
-                transcript = loki.current_transcript()
+                conversation = loki.current_session()
+                transcript = conversation.transcript_items
                 transcript.append(formats.message_item('user', prompt))
                 start = len(transcript)
                 for cid, tool, args in calls:
@@ -4241,15 +4245,14 @@ class ProviderToolReplayWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 allowed = {'Read', 'Write', 'Grep', 'WebSearch'}
                 advertised = [spec['definition'] for name, spec in loki.TOOL_REGISTRY.items()
                               if name in allowed]
-                loki._remember_session_toolset(advertised)
                 result = await loki.run_tool_loop_async(
-                    transcript, allowed=allowed,
+                    conversation, allowed=allowed,
                     max_loops=len(calls) + 2, on_event=events.append)
                 self.assertEqual(result, answer)
                 self.assertEqual(phase['queue'], [])
                 self.assertEqual([item['type'] for item in transcript[start:]],
                                  ['model_response', 'tool_result'] * len(calls) + ['model_response'])
-                self.assertEqual(loki.current_toolsets(), [advertised])
+                self.assertEqual(conversation.session_toolsets, [advertised])
                 expected_replay.append(('user', prompt, ('message', 'user')))
                 expected_terminal.append(('message', f'User: {prompt}'))
                 for cid, tool, args in calls:
@@ -4325,7 +4328,7 @@ class ProviderToolReplayWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 resumed = reopen()
                 with mock.patch.object(loki, '_DEFAULT_SESSION', resumed):
                     loki.load_chat_log(path)
-                    self.assertEqual(loki.current_toolsets(), first_toolsets)
+                    self.assertEqual(resumed.session_toolsets, first_toolsets)
                     descriptor = loki.connection_from_session_state(loki.current_state())
                     self.assertEqual((descriptor.provider_id, descriptor.model), ('B', 'model-B'))
                     loki.apply_runtime_config(connections.config_from_connection_descriptor(descriptor, owner.inventory))
@@ -4723,7 +4726,7 @@ class PrimaryModelSwitchResumeTests(unittest.TestCase):
                         "loki_agent.loki.dispatch_tool_async",
                         new=forbidden_dispatch):
                 result = asyncio.run(loki.run_tool_loop_async(
-                    loki.current_transcript(),
+                    loki.current_session(),
                     allowed={"Read"},
                 ))
 
@@ -4798,7 +4801,7 @@ class PrimaryModelSwitchResumeTests(unittest.TestCase):
                     'loki_agent.model_requests.async_provider_request',
                     new=chat_request):
                 recovered = asyncio.run(loki.run_tool_loop_async(
-                    loki.current_transcript(),
+                    loki.current_session(),
                     allowed={"Read"},
                 ))
 
@@ -4907,7 +4910,7 @@ class PrimaryModelSwitchResumeTests(unittest.TestCase):
                     'loki_agent.model_requests.async_provider_request',
                     new=requests_a):
                 answer_a = asyncio.run(loki.run_tool_loop_async(
-                    loki.current_transcript(),
+                    loki.current_session(),
                     allowed={"Read"},
                     max_loops=4,
                 ))
@@ -4968,7 +4971,7 @@ class PrimaryModelSwitchResumeTests(unittest.TestCase):
                     'loki_agent.model_requests.async_provider_request',
                     new=requests_b):
                 answer_b = asyncio.run(loki.run_tool_loop_async(
-                    loki.current_transcript(),
+                    loki.current_session(),
                     allowed={"Read"},
                 ))
 
@@ -5169,7 +5172,7 @@ class SavedChatPickerJourneyTests(unittest.IsolatedAsyncioTestCase):
                             session.transcript_items.append(formats.message_item('user', f'{label} request'))
                             phase.update(label=label, count=0)
                             self.assertEqual(await terminal_frontend.run_terminal_turn_async(
-                                session.transcript_items), f'answer {label}')
+                                session, cancel_event=asyncio.Event()), f'answer {label}')
                             loki.mark_chat_log_dirty()
                             self.assertTrue(loki.save_chat_log())
                             self.assertTrue(chat_dir.is_dir())
@@ -6180,10 +6183,10 @@ class SubagentLaunchTests(unittest.TestCase):
         session.subagent_depth = tool_contracts.MAX_SUBAGENT_DEPTH
         captured = {}
 
-        async def fake_loop(messages, allowed, *, thinking, on_event):
+        async def fake_loop(owner, allowed, *, thinking, on_event):
             self.assertEqual(thinking.traces, 'off')
             self.assertTrue(callable(on_event))
-            captured["messages"] = messages
+            captured["messages"] = owner.transcript_items
             captured["allowed"] = allowed
             return "done"
 
@@ -6213,10 +6216,10 @@ class SubagentLaunchTests(unittest.TestCase):
         session.subagent_depth = tool_contracts.MAX_SUBAGENT_DEPTH - 1
         captured = {}
 
-        async def fake_loop(messages, allowed, *, thinking, on_event):
+        async def fake_loop(owner, allowed, *, thinking, on_event):
             self.assertEqual(thinking.traces, 'off')
             self.assertTrue(callable(on_event))
-            captured["messages"] = messages
+            captured["messages"] = owner.transcript_items
             captured["allowed"] = allowed
             return "done"
 
@@ -6953,7 +6956,7 @@ class RequestTimeCredentialTests(unittest.TestCase):
         )
 
     def test_terminal_response_failure_is_not_saved_as_a_turn(self):
-        transcript = [formats.message_item("user", "hello")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         events = []
 
         async def chat_fn(
@@ -6966,7 +6969,7 @@ class RequestTimeCredentialTests(unittest.TestCase):
             )
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
             stream_chat=True,
@@ -7616,7 +7619,7 @@ class StreamingToolLoopTests(unittest.TestCase):
 
     def test_streamed_text_is_not_printed_again_or_duplicated_in_transcript(
             self):
-        transcript = [formats.message_item("user", "hello")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         events = []
 
         async def chat_fn(
@@ -7626,7 +7629,7 @@ class StreamingToolLoopTests(unittest.TestCase):
             return formats.DecodedTurn([formats.message_item("assistant", "hello")])
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
             stream_chat=True,
@@ -7648,7 +7651,7 @@ class StreamingToolLoopTests(unittest.TestCase):
             event["type"] == "assistant_message" for event in events))
 
     def test_partial_stream_error_is_not_invented_as_response(self):
-        transcript = [formats.message_item("user", "hello")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         events = []
 
         async def chat_fn(
@@ -7657,7 +7660,7 @@ class StreamingToolLoopTests(unittest.TestCase):
             raise protocols.StreamProtocolError("broken stream")
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
             stream_chat=True,
@@ -7678,7 +7681,7 @@ class StreamingToolLoopTests(unittest.TestCase):
         self.assertFalse(events[2]["complete"])
 
     def test_partial_cancel_is_not_invented_as_response(self):
-        transcript = [formats.message_item("user", "hello")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         events = []
 
         async def chat_fn(
@@ -7687,7 +7690,7 @@ class StreamingToolLoopTests(unittest.TestCase):
             raise recoveries.Cancelled()
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
             stream_chat=True,
@@ -7711,8 +7714,23 @@ class ResponsesToolLoopTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(isolated_response_headers())
 
+    def test_foreign_session_cannot_use_installed_provider_or_overwrite_history(self):
+        session = loki.current_session()
+        session.transcript_items.append(formats.message_item('user', 'private'))
+        other = loki.Session(transcript_items=session.transcript_items)
+        self.addCleanup(other.response_headers.close)
+        with mock.patch.object(loki, 'async_chat_completion') as request:
+            with self.assertRaisesRegex(ValueError, 'does not belong'):
+                asyncio.run(loki.run_tool_loop_async(other))
+            with tempfile.NamedTemporaryFile() as chat:
+                session.chat_log_path = chat.name
+                with self.assertRaisesRegex(ValueError, 'separate conversation'):
+                    asyncio.run(subagents.run_prompt_async('Explore', 'search'))
+            request.assert_not_awaited()
+        self.assertEqual(formats.user_prompt_history(session.transcript_items), ['private'])
+
     def test_provider_notice_is_saved_and_emitted_but_not_model_input(self):
-        transcript = [formats.message_item("user", "hello")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         events = []
         turn = formats.DecodedTurn(
             [formats.message_item("assistant", "answer")],
@@ -7732,7 +7750,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
             return turn
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
         ))
@@ -7791,8 +7809,9 @@ class ResponsesToolLoopTests(unittest.TestCase):
 
         with mock.patch.object(
                 loki, "async_chat_completion", new=completion):
+            loki.current_session().transcript_items = [formats.message_item("user", "outer prompt")]
             result = asyncio.run(loki.run_tool_loop_async(
-                [formats.message_item("user", "outer prompt")],
+                loki.current_session(),
                 chat_fn=outer_chat,
             ))
 
@@ -7804,7 +7823,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
         self.assertEqual(outer_states[0].value, "outer-state")
 
     def test_autonomous_loop_limit_is_hard_and_closes_pending_call(self):
-        transcript = [formats.message_item("user", "keep calling")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "keep calling")]
         events = []
         dispatched = []
         response_number = 0
@@ -7825,7 +7844,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
 
         with mock.patch.object(loki, 'dispatch_tool_async', fake_dispatch):
             result = asyncio.run(loki.run_tool_loop_async(
-                transcript,
+                loki.current_session(),
                 chat_fn=chat_fn,
                 on_event=events.append,
                 max_loops=2,
@@ -7851,7 +7870,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
         )
 
     def test_empty_incomplete_response_is_a_real_response_event(self):
-        transcript = [formats.message_item("user", "hello")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         records = []
         events = []
 
@@ -7866,7 +7885,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
             )
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
             on_response=lambda turn, event: records.append(
@@ -7886,7 +7905,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
         )
 
     def test_failed_response_is_saved_and_reported_as_failed(self):
-        transcript = [formats.message_item("user", "hello")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         events = []
 
         async def chat_fn(items, *, codex_turn_state):
@@ -7908,7 +7927,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
             )
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
         ))
@@ -7926,7 +7945,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
         )
 
     def test_incomplete_function_call_is_closed_before_next_user_turn(self):
-        transcript = [formats.message_item("user", "read it")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "read it")]
         events = []
 
         async def chat_fn(items, *, codex_turn_state):
@@ -7953,7 +7972,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
             )
 
         asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_event=events.append,
         ))
@@ -7976,7 +7995,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
         )
 
     def test_anthropic_pause_turn_continues_without_synthetic_event(self):
-        transcript = [formats.message_item("user", "search")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "search")]
         requests = []
 
         async def chat_fn(items, *, codex_turn_state):
@@ -8009,7 +8028,7 @@ class ResponsesToolLoopTests(unittest.TestCase):
             )
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             max_loops=3,
         ))
@@ -8065,11 +8084,11 @@ class HarnessProjectionTests(unittest.TestCase):
                 return formats.DecodedTurn([
                     formats.message_item('assistant', 'inspected without changes')])
 
-            transcript = [formats.message_item('user', 'inspect')]
+            transcript = loki.current_session().transcript_items = [formats.message_item('user', 'inspect')]
             with mock.patch.object(loki.current_session(), 'shell_cwd', directory), \
                     mock.patch.object(loki, 'async_chat_completion', completion):
                 result = asyncio.run(loki.run_tool_loop_async(
-                    transcript, allowed={'Read', 'Grep'}))
+                    loki.current_session(), allowed={'Read', 'Grep'}))
             self.assertEqual(result, 'inspected without changes')
             self.assertEqual(len(requests), 2)
             self.assertEqual(target.read_text(encoding='utf-8'),
@@ -8095,7 +8114,7 @@ class HarnessProjectionTests(unittest.TestCase):
         self.assertEqual(result, "commentary\nfinal")
 
     def test_failed_provider_call_creates_no_transcript_ghost(self):
-        transcript = [formats.message_item("user", "hello")]
+        transcript = loki.current_session().transcript_items = [formats.message_item("user", "hello")]
         records = []
         body = {"error": {"message": "full marker"}}
         requested = False
@@ -8111,7 +8130,7 @@ class HarnessProjectionTests(unittest.TestCase):
             )
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            loki.current_session(),
             chat_fn=chat_fn,
             on_response=lambda turn, event: records.append(
                 (turn, event)),
@@ -8169,7 +8188,7 @@ class QuestionGuardTests(unittest.TestCase):
         # The guard is decided once at turn start and binds the whole
         # turn: a tool call issued after the model already produced
         # text is still refused. The next user turn decides anew.
-        transcript = [formats.message_item(
+        transcript = loki.current_session().transcript_items = [formats.message_item(
             "user", "why does the build fail?")]
         first_calls = [
             [formats.message_item("assistant", "let me check"),
@@ -8181,7 +8200,7 @@ class QuestionGuardTests(unittest.TestCase):
             return formats.DecodedTurn(first_calls.pop(0))
 
         self.runner.run(loki.run_tool_loop_async(
-            transcript, chat_fn=scripted_chat))
+            loki.current_session(), chat_fn=scripted_chat))
         # The Bash call in this question turn must have been refused --
         # the refusal reason can only enter the transcript that way.
         self.assertIn("answering the user's question", str(transcript))
@@ -8197,7 +8216,7 @@ class QuestionGuardTests(unittest.TestCase):
 
         before = len(transcript)
         self.runner.run(loki.run_tool_loop_async(
-            transcript, chat_fn=scripted_chat2))
+            loki.current_session(), chat_fn=scripted_chat2))
         self.assertNotIn(
             "answering the user's question", str(transcript[before:]))
         self.assertIn("ok", str(transcript[before:]))
@@ -8287,7 +8306,7 @@ class QuestionGuardTests(unittest.TestCase):
         # Goes through execute_tool_call_async, not dispatch_tool_async:
         # this is the path the real loop takes, and where the hint has to
         # appear for the model (and the terminal) to see it.
-        transcript = [formats.message_item(
+        transcript = loki.current_session().transcript_items = [formats.message_item(
             "user", "what does this grep do?")]
         replies = [
             [formats.message_item("assistant", "let me look"),
@@ -8300,7 +8319,7 @@ class QuestionGuardTests(unittest.TestCase):
             return formats.DecodedTurn(replies.pop(0))
 
         self.runner.run(loki.run_tool_loop_async(
-            transcript, chat_fn=scripted_chat))
+            loki.current_session(), chat_fn=scripted_chat))
         self.assertIn("answering the user's question", str(transcript))
         hint = loki._refused_tool_hint(
             "Bash", {"command": "grep -rn foo ."}, None)
@@ -8472,8 +8491,9 @@ class ThinkingControlsTests(unittest.TestCase):
         execute = mock.AsyncMock(return_value=({"ok": True, "content": "ok"}, {}))
         with mock.patch.object(loki, "async_chat_completion", completion), \
                 mock.patch.object(loki, "execute_tool_call_async", execute):
+            loki.current_session().transcript_items = [formats.message_item("user", "go")]
             asyncio.run(loki.run_tool_loop_async(
-                [formats.message_item("user", "go")]))
+                loki.current_session()))
         self.assertEqual([settings.mode for settings in seen],
                          ["manual", "manual"])
 

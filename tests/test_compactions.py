@@ -534,7 +534,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
             return formats.DecodedTurn([formats.message_item("assistant", "<summary>finished</summary>")])
 
         with mock.patch.object(model_requests, "async_chat_completion", side_effect=summarize):
-            answer = await loki.run_tool_loop_async(self.session.transcript_items, chat_fn=sample,
+            answer = await loki.run_tool_loop_async(self.session, chat_fn=sample,
                                                     cancel_event=self.event, compaction_requests=requests)
         self.assertEqual(sequence, ["sample", "sample", "summary"])
         self.assertEqual(answer, "done")
@@ -842,7 +842,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
             policy = mock.AsyncMock(return_value=recoveries.RetryDecision(None))
             events = []
             with self.subTest(kind=kind), mock.patch.object(loki, "execute_tool_call_async") as execute:
-                await loki.run_tool_loop_async(self.session.transcript_items, cancel_event=self.event, on_event=events.append,
+                await loki.run_tool_loop_async(self.session, cancel_event=self.event, on_event=events.append,
                                                recovery=recoveries.TurnRecovery(policy, self.event))
                 execute.assert_not_awaited()
                 policy.assert_not_awaited()
@@ -858,7 +858,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         response = formats.anthropic_response_to_items({"type": "message", "role": "assistant", "content": content,
                                                         "stop_reason": "compaction"})
         archive = self.session.transcript_items
-        await loki.run_tool_loop_async(archive, chat_fn=mock.AsyncMock(return_value=response))
+        await loki.run_tool_loop_async(self.session, chat_fn=mock.AsyncMock(return_value=response))
         self.assertEqual(formats.items_to_anthropic_parts([archive[-1]])[1][0]["content"], content)
         for extra in [{"encrypted_content": "ciphertext"}, {"unknown_state": "provider-only"}, {"content": None}]:
             with self.subTest(extra=extra):
@@ -866,7 +866,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
                                                               "content": [{**content[1], **extra}], "stop_reason": "compaction"})
                 events = []
                 before = copy.deepcopy(archive)
-                await loki.run_tool_loop_async(archive, chat_fn=mock.AsyncMock(return_value=blocked), on_event=events.append)
+                await loki.run_tool_loop_async(self.session, chat_fn=mock.AsyncMock(return_value=blocked), on_event=events.append)
                 self.assertEqual(events[-1]["type"], "transcript_error")
                 self.assertEqual(archive, before)
 
@@ -1124,7 +1124,7 @@ print(json.dumps(result))
 
         with mock.patch.object(http_client, "async_http_stream", new=scripted), contextlib.redirect_stderr(io.StringIO()):
             text = await loki.run_tool_loop_async(
-                self.session.transcript_items, cancel_event=self.event, recovery=loki.make_turn_recovery(self.event),
+                self.session, cancel_event=self.event, recovery=loki.make_turn_recovery(self.event),
                 stream_chat=True, max_loops=2, compaction_requests=requests, on_event=events.append)
         self.assertEqual(text, "ordinary answer")
         self.assertEqual(counts, {"initial": 2, "compact": 2, "continuation": 2})
@@ -1242,7 +1242,7 @@ print(json.dumps(result))
         with mock.patch.object(http_client, "async_http_stream", new=failed), \
                 mock.patch.object(recoveries, "_retry_notice", side_effect=waiting), contextlib.redirect_stderr(io.StringIO()):
             owner = asyncio.create_task(loki.run_tool_loop_async(
-                self.session.transcript_items, cancel_event=self.event, recovery=loki.make_turn_recovery(self.event),
+                self.session, cancel_event=self.event, recovery=loki.make_turn_recovery(self.event),
                 stream_chat=True, compaction_requests=requests, on_event=events.append))
             try:
                 await observe_fixture(ready.wait(), owner)
@@ -1864,7 +1864,7 @@ print(json.dumps(result))
                 mock.patch.object(loki.files.private_files, "replace_at", side_effect=rename_then_fail), \
                 contextlib.redirect_stderr(io.StringIO()) as errors:
             text = await loki.run_tool_loop_async(
-                self.session.transcript_items, cancel_event=self.event, stream_chat=True,
+                self.session, cancel_event=self.event, stream_chat=True,
                 on_event=on_event, compaction_requests=requests)
         self.assertEqual(text, "ordinary answer")
         self.assertEqual(len(self.sent), 3)
@@ -1909,7 +1909,7 @@ print(json.dumps(result))
                 self.before = copy.deepcopy(self.session.transcript_items)
 
         text = await loki.run_tool_loop_async(
-            self.session.transcript_items, cancel_event=self.event,
+            self.session, cancel_event=self.event,
             stream_chat=True, max_loops=2, on_event=on_event,
             thinking=initial_thinking, compaction_requests=requests)
         self.assertEqual(text, "ordinary answer")
@@ -2053,7 +2053,7 @@ print(json.dumps(result))
 
         with mock.patch.object(http_client, "async_http_stream", new=inspect):
             self.assertEqual(await loki.run_tool_loop_async(
-                self.session.transcript_items, cancel_event=self.event,
+                self.session, cancel_event=self.event,
                 stream_chat=True, max_loops=2, on_event=events.append,
                 compaction_requests=requests), "ordinary answer")
         self.assertEqual(len(self.sent), 3 if follow_up else 2)
@@ -2074,7 +2074,7 @@ print(json.dumps(result))
 
         try:
             self.assertEqual(await loki.run_tool_loop_async(
-                self.session.transcript_items, cancel_event=self.event,
+                self.session, cancel_event=self.event,
                 stream_chat=True, on_event=events.append, on_response=on_response,
                 compaction_requests=requests), "")
         finally:

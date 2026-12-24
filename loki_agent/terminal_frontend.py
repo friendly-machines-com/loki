@@ -772,27 +772,19 @@ def _terminal_allowed_tools():
     return (PLAN_TOOLS if mode == "plan" else EXPLORE_TOOLS) if mode in ["explore", "plan"] else None
 
 
-async def run_terminal_turn_async(transcript_items: list, cancel_check=None,
-                                  cancel_event: asyncio.Event | None = None,
-                                  turn_events=None, ui_settings=None,
-                                  ask_user=None, compaction_requests=None) -> str:
-    # The reader's event is the state; callback-based requests see a view of
-    # that same event, with or without recovery. Capture policy once, then lend
-    # one scoped recovery object to both request replay and history continuation.
-    if cancel_event is not None:
-        cancel_check = cancel_event.is_set
+async def run_terminal_turn_async(conversation: _core.Session, *, cancel_event: asyncio.Event,
+                                  record_event=None, ui_settings=None, ask_user=None, compaction_requests=None) -> str:
     recovery = _core.make_turn_recovery(cancel_event)
     thinking = _core.capture_turn_settings()
-    reasoning_effort = thinking.effort
     allowed = _terminal_allowed_tools()
 
     def on_response(turn, event):
-        current_session().context_snapshot(live=True)
+        conversation.context_snapshot(live=True)
         _redraw_status()
 
     def on_event(event):
-        if turn_events is not None:
-            turn_events.append(event)
+        if record_event is not None:
+            record_event(event)
         if event.get("type") in ["todos_updated", "tool_result", "response_cancelled", "max_loops"]:
             _redraw_status()
         _terminal_agent_event(event, ui_settings=ui_settings)
@@ -802,18 +794,17 @@ async def run_terminal_turn_async(transcript_items: list, cancel_check=None,
     _redraw_status()
     try:
         return await run_tool_loop_async(
-            transcript_items, allowed=allowed, on_event=on_event,
-            cancel_check=cancel_check, stream_chat=True, report_timing=True,
+            conversation, allowed=allowed, on_event=on_event, stream_chat=True, report_timing=True,
             cancel_event=cancel_event, recovery=recovery,
-            reasoning_effort=reasoning_effort, thinking=thinking,
+            thinking=thinking,
             ask_user=ask_user, on_response=on_response,
             compaction_requests=compaction_requests)
     finally:
         # Seal the turn before its end hook can await. Ctrl+C already settled
         # the groups it covered; later receipts survive to the idle tail.
         task = asyncio.current_task()
-        closing = not current_session().active or bool(task and task.cancelling())
-        if compaction_requests is not None and (closing or not (cancel_check and cancel_check())):
+        closing = not conversation.active or bool(task and task.cancelling())
+        if compaction_requests is not None and (closing or not cancel_event.is_set()):
             compaction_requests.finish_pending(cancelled=closing)
 
 
@@ -1906,10 +1897,8 @@ async def async_main(args, configuration: settings.Settings) -> int:
             _terminal_activity.set_turn_running(True)
             try:
                 turn_text = await run_terminal_turn_async(
-                    current_transcript(),
-                    cancel_check=session.reader.cancel_event.is_set,
-                    cancel_event=session.reader.cancel_event,
-                    turn_events=turn_events, ui_settings=ui_settings,
+                    current_session(), cancel_event=session.reader.cancel_event, ui_settings=ui_settings,
+                    record_event=turn_events.append if turn_events is not None else None,
                     ask_user=terminal_ask_user(session), compaction_requests=compact_requests)
             except KeyboardInterrupt:
                 if turn_events is not None:

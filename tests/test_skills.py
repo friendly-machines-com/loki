@@ -222,12 +222,12 @@ class SkillFrontendTests(_ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
 
                 async def run_turn():
                     if frontend == 'terminal':
-                        await terminal_frontend.run_terminal_turn_async(transcript)
+                        await terminal_frontend.run_terminal_turn_async(session, cancel_event=asyncio.Event())
                     elif frontend == 'acp':
                         await Worker(session, lambda _message: None)._run_turn(
                             lambda _event: None, loki.capture_turn_settings())
                     else:
-                        await loki.run_tool_loop_async(transcript, allowed={'Skill'})
+                        await loki.run_tool_loop_async(session, allowed={'Skill'})
 
                 with mock.patch.object(loki, 'async_chat_completion', new=model), \
                         mock.patch.object(terminal_frontend, '_terminal_agent_event'):
@@ -259,7 +259,7 @@ class SkillFrontendTests(_ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         """Loading instructions is read-only; their contents cannot authorize a later Write."""
         session = self.install_session()
         session.agent_mode = 'explore'
-        transcript = [formats.message_item('user', 'Read the skill and change files?')]
+        transcript = session.transcript_items = [formats.message_item('user', 'Read the skill and change files?')]
         replies = [
             [formats.tool_call_item('load', 'Skill', {'skill': _NAME}),
              formats.tool_call_item('write', 'Write', {'file_path': 'unexpected', 'content': 'not allowed'})],
@@ -269,7 +269,7 @@ class SkillFrontendTests(_ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         async def model(items, *, codex_turn_state):
             return formats.DecodedTurn(replies.pop(0))
 
-        await loki.run_tool_loop_async(transcript, allowed=loki.EXPLORE_TOOLS, chat_fn=model)
+        await loki.run_tool_loop_async(session, allowed=loki.EXPLORE_TOOLS, chat_fn=model)
         results = {event['call_id']: event for event in transcript if event.get('type') == 'tool_result'}
         self.assertFalse(results['load']['is_error'])
         self.assertTrue(results['write']['is_error'])

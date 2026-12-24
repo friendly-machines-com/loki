@@ -164,10 +164,6 @@ def current_todos() -> list:
     return current_session().session_todos
 
 
-def current_toolsets() -> list:
-    return current_session().session_toolsets
-
-
 def current_state() -> dict:
     return current_session().session_state
 
@@ -1620,21 +1616,20 @@ def offered_tools(allowed=None, *, allow_ask=False, registry=None):
 
 
 async def run_tool_loop_async(
-        transcript_items: list, allowed=None, max_loops=MAX_LOOP_LIMIT,
-        chat_fn=None, on_event=None, cancel_check=None,
+        session: Session, allowed=None, max_loops=MAX_LOOP_LIMIT,
+        chat_fn=None, on_event=None,
         stream_chat=False, report_timing=False,
         on_response=None, hook_pipeline=None,
         recovery: recoveries.TurnRecovery | None = None,
         cancel_event: asyncio.Event | None = None,
         ask_user=None,
-        reasoning_effort=_UNSET,
         thinking: model_requests.TurnThinkingSettings | None = None,
         compaction_requests=None) -> str:
     """Run the model/tool loop over canonical session events.
 
     ``chat_fn`` returns a DecodedTurn carrying completion and response metadata
     along with the items; the loop needs those facts before appending the turn.
-    Mutates ``transcript_items`` by appending one ``model_response`` for each
+    Appends to the session archive: one ``model_response`` for each
     actual provider response and one event for each local tool result. The
     callback receives ``codex_turn_state`` explicitly because it changes the
     routing semantics of every provider request in this logical user turn.
@@ -1642,31 +1637,28 @@ async def run_tool_loop_async(
     that owner's chat_fn request path. It owns one policy/counter across replay
     and continuation; this loop retains canonical history and response limits.
     """
+    # Each terminal, ACP worker or answer-only process has its own Session.
+    # The installed tool handlers and credential client belong to that runtime;
+    # a caller cannot borrow them for a different conversation. Only the owner
+    # supplies a log, recovery policy or compaction intake, never a history list.
+    if session is not current_session():
+        raise ValueError('The conversation does not belong to this runtime.')
+    transcript_items = session.transcript_items
     codex_turn_state = model_requests.CodexTurnState()
     # One snapshot for the whole logical turn: tool continuations use the
     # settings captured before the first request, not mid-turn changes.
     if thinking is None:
         thinking = capture_turn_settings()
-    if reasoning_effort is _UNSET:
-        reasoning_effort = thinking.effort
-    elif reasoning_effort is not None:
-        reasoning_effort = modelsdev.validate_reasoning_effort(
-            reasoning_effort)
-    # User turns have one event: callback APIs see its is_set view, and tools
-    # and recovery waits observe the same object. A caller without an event may
-    # supply its predicate; that creates no second cancellation state here.
-    # Never choose the signal's meaning according to recovery configuration.
-    if cancel_event is not None:
-        if not isinstance(cancel_event, asyncio.Event):
-            raise TypeError("cancel_event must be an asyncio.Event")
-        cancel_check = cancel_event.is_set
+    if cancel_event is not None and not isinstance(cancel_event, asyncio.Event):
+        raise TypeError("cancel_event must be an asyncio.Event")
     if recovery is not None and recovery.cancel_event is not cancel_event:
         raise ValueError("recovery and inference must share the owning turn event")
-    session = current_session()
-    requested_cancel = cancel_check
-    cancel_check = lambda: not session.active or (requested_cancel is not None and requested_cancel())
-    # Sampling and dispatch borrow the same owner-aware predicate. Capturing
-    # only the turn event here would miss Session/broker loss during a request.
+
+    def cancel_check():
+        # Session/broker loss also cancels sampling in answer-only processes,
+        # which have no user interrupt event.
+        return not session.active or (cancel_event is not None and cancel_event.is_set())
+
     tool_loop_extra_context = get_tool_loop_extra_context(transcript_items)
     advertised_tools = None
     if chat_fn is None:
@@ -1680,7 +1672,7 @@ async def run_tool_loop_async(
             kwargs = {
                 "tools": advertised_tools,
                 "codex_turn_state": codex_turn_state,
-                "reasoning_effort": reasoning_effort,
+                "reasoning_effort": thinking.effort,
                 "thinking": thinking,
             }
             if on_text_delta is not None:
@@ -1747,7 +1739,7 @@ async def run_tool_loop_async(
     if max_loops < 1:
         raise ValueError("max_loops must be at least 1")
 
-    tool_loop_extra_context["reasoning_effort"] = reasoning_effort
+    tool_loop_extra_context["reasoning_effort"] = thinking.effort
     tool_loop_extra_context["thinking"] = thinking
     if recovery is not None:
         tool_loop_extra_context['on_switch'] = on_event
@@ -1768,7 +1760,7 @@ async def run_tool_loop_async(
         if not events:
             return True
         transcript_items.extend(events)
-        if transcript_items is not session.transcript_items or session.chat_log_path is None:
+        if session.chat_log_path is None:
             return True
         mark_chat_log_dirty()
         try:
@@ -1789,7 +1781,7 @@ async def run_tool_loop_async(
         return append_progress([_missing_tool_result(call, reason) for call in formats.pending_tool_calls(transcript_items)])
 
     def switch_after_failure(failure):
-        nonlocal thinking, reasoning_effort, codex_turn_state, compaction_context, automatic_at
+        nonlocal thinking, codex_turn_state, compaction_context, automatic_at
         staged = recovery.pending_fallback
         if (staged is None or cancel_check() or session is not current_session()
                 or session.routes is not sampling_routes or session.runtime_config is not sampling_config
@@ -1809,8 +1801,8 @@ async def run_tool_loop_async(
             current_session().report('Cannot switch model:', error, severity='warning')
             return False
         recovery.switched()
-        thinking, reasoning_effort = controls, controls.effort
-        tool_loop_extra_context.update(thinking=thinking, reasoning_effort=reasoning_effort)
+        thinking = controls
+        tool_loop_extra_context.update(thinking=thinking, reasoning_effort=thinking.effort)
         codex_turn_state = model_requests.CodexTurnState()
         if compaction_context is not None:
             compaction_context = replace(compaction_context, config=copy.deepcopy(target))
@@ -1919,7 +1911,7 @@ async def run_tool_loop_async(
         sampling_config = session.runtime_config
         if recovery is not None:
             recovery.sampling(partial(_recovery_options, 'main', sampling_routes, sampling_config,
-                                      can_switch=loop_count < max_loops and transcript_items is session.transcript_items))
+                                      can_switch=loop_count < max_loops))
         request_start = time.perf_counter()
         try:
             if stream_chat:
@@ -1997,11 +1989,10 @@ async def run_tool_loop_async(
                 reason = f"Tool call not executed because Loki reached its {max_loops}-response autonomous loop limit."
             if reason:
                 progress.extend(_missing_tool_result(call, reason) for call in tool_calls)
-        if advertised_tools is not None:
+        if advertised_tools is not None and advertised_tools not in session.session_toolsets:
             # Persist the exact declarations offered by this sampler.
-            _remember_session_toolset(advertised_tools)
-        if transcript_items is session.transcript_items:
-            session.latest_usage_attribution = turn.usage_attribution
+            session.session_toolsets.append(copy.deepcopy(advertised_tools))
+        session.latest_usage_attribution = turn.usage_attribution
         if not append_progress(progress):
             finish_live_text(False, "error")
             return ""
@@ -2085,8 +2076,7 @@ async def run_tool_loop_async(
         # infer it from status redraws, restored history, an overflow error or
         # a helper's usage. Remember the decision now: the first tool result
         # will make this observation stale before the next safe boundary.
-        if (compaction_requests is not None and transcript_items is session.transcript_items
-                and session.chat_log_path and compaction_context.config is not None
+        if (compaction_requests is not None and session.chat_log_path and compaction_context.config is not None
                 and compaction_context.config.chat_provider.kind in protocols.SUPPORTED_PROTOCOLS
                 and (not tool_calls or loop_count < max_loops)):
             snapshot = session.context_snapshot(live=True)
@@ -2849,14 +2839,6 @@ def initial_transcript_items():
         "Loki's process cwd is fixed and does not change."
     ))
     return items
-
-
-def _remember_session_toolset(tools):
-    snapshot = copy.deepcopy(tools or [])
-    for existing in current_toolsets():
-        if existing == snapshot:
-            return
-    current_toolsets().append(snapshot)
 
 
 def user_prompt_history(items):

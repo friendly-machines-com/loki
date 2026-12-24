@@ -121,7 +121,7 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
             event = asyncio.Event()
         recovery = loki.make_turn_recovery(event)
         return await loki.run_tool_loop_async(
-            self.items, chat_fn=chat, recovery=recovery, cancel_event=event, **kwargs)
+            self.session, chat_fn=chat, recovery=recovery, cancel_event=event, **kwargs)
 
     def observe_end(self):
         self.pipeline.turn_end_hooks.append(object())
@@ -803,11 +803,14 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
             chat = mock.AsyncMock(return_value=answer())
             events = []
             with mock.patch.object(loki, "TOOL_HOOK_PIPELINE", pipeline):
-                await self.run_loop(chat, cancel_event=event, cancel_check=lambda: False, on_event=events.append)
+                await self.run_loop(chat, cancel_event=event, on_event=events.append)
             chat.assert_not_awaited()
             self.assertEqual([entry["type"] for entry in events], ["response_cancelled"])
+        with self.assertRaisesRegex(ValueError, 'share'):
+            await loki.run_tool_loop_async(self.session, cancel_event=asyncio.Event(),
+                                           recovery=loki.make_turn_recovery(event))
         with self.assertRaises(TypeError):
-            await loki.run_tool_loop_async(self.items, cancel_event=mock.Mock())
+            await loki.run_tool_loop_async(self.session, cancel_event=mock.Mock())
 
     async def test_cancel_during_backoff_and_simultaneous_completion(self):
         for simultaneous in [False, True]:
@@ -1231,7 +1234,7 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
                 mock.patch.object(terminal_frontend, "_redraw_status"), \
                 mock.patch.object(terminal_frontend, "_terminal_agent_event"):
             text = await terminal_frontend.run_terminal_turn_async(
-                self.items, cancel_event=asyncio.Event(), turn_events=events)
+                self.session, cancel_event=asyncio.Event(), record_event=events.append)
         await loki.run_turn_end_hooks_async(events, text)
         self.assertEqual(completion.await_count, 2)
         end.assert_awaited_once()

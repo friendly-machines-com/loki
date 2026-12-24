@@ -205,7 +205,7 @@ class OpenCodeSessionHeaderTests(unittest.TestCase):
                     session.transcript_items.append(formats.message_item('user', prompt))
                     events = []
                     result = await loki.run_tool_loop_async(
-                        session.transcript_items, allowed=set(), max_loops=2,
+                        session, allowed=set(), max_loops=2,
                         chat_fn=complete, stream_chat=stream, on_event=events.append)
                     self.assertEqual(result, answer)
                     self.assertFalse(any(event['type'] == 'provider_error' for event in events))

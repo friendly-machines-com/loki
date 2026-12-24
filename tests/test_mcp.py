@@ -698,7 +698,7 @@ class McpToolLoopTests(unittest.IsolatedAsyncioTestCase):
             return formats.DecodedTurn([formats.message_item("assistant", "Finished.")])
 
         with mock.patch.object(loki, "async_chat_completion", new=sample):
-            await loki.run_tool_loop_async(transcript, hook_pipeline=hook_pipeline or tool_runtime.ToolHookPipeline(), on_event=on_event)
+            await loki.run_tool_loop_async(self.session, hook_pipeline=hook_pipeline or tool_runtime.ToolHookPipeline(), on_event=on_event)
         names = {tool["function"]["name"] for tool in advertisements[0] if tool["type"] == "function"}
         result = next(item for item in reversed(transcript) if item["type"] == "tool_result")
         return names, result

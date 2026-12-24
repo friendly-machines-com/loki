@@ -50,16 +50,6 @@ class _ScriptedChat:
         return formats.DecodedTurn(self.responses.pop(0))
 
 
-class _CancelAfter:
-    """cancel_check that reports True once the flag is set."""
-
-    def __init__(self):
-        self.cancelled = False
-
-    def __call__(self):
-        return self.cancelled
-
-
 class ToolAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_preparation_can_lose_permission_to_start_but_cannot_undo_execution(self):
         for stop in ['before', 'pre', 'gate', 'closed', 'handler', 'never']:
@@ -122,19 +112,10 @@ class ToolAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CancellationBetweenToolCallsTests(unittest.TestCase):
-    def _run(self, chat, cancel_check, transcript):
-        events = []
-
-        async def scenario():
-            return await loki.run_tool_loop_async(
-                transcript,
-                chat_fn=chat,
-                on_event=events.append,
-                cancel_check=cancel_check,
-                allowed=[],  # no real tools: everything executes as errors
-            )
-
-        return asyncio.run(scenario()), events
+    def setUp(self):
+        self.enterContext(isolated_response_headers())
+        self.session = loki.current_session()
+        self.session.transcript_items.append(formats.message_item('user', 'go'))
 
     def test_cancel_between_calls_returns_normally_and_marks_rest(self):
         # Two tool calls in one response; the first executes, then cancel
@@ -145,41 +126,23 @@ class CancellationBetweenToolCallsTests(unittest.TestCase):
                 _tool_call("TodoWrite", "c2", {"todos": []}),
             ],
         ])
-        cancel = _CancelAfter()
+        cancel = asyncio.Event()
         executed = []
 
-        async def fake_dispatch(tc, **kwargs):
-            executed.append(tc.get("call_id"))
-            return {"ok": True, "content": "fine"}, "client"
+        async def dispatch_and_cancel(tc, **kwargs):
+            executed.append(tc['call_id'])
+            cancel.set()
+            return {"ok": True, "content": "fine"}, None
 
-        transcript = [formats.message_item("user", "go")]
-        with mock.patch.object(
-                loki, "execute_tool_call_async", new=fake_dispatch):
-            # Flip the cancel flag after the first tool executes.
-            original = fake_dispatch
-
-            async def dispatch_and_cancel(tc, **kwargs):
-                result = await original(tc, **kwargs)
-                cancel.cancelled = True
-                return result
-
-            with mock.patch.object(
-                    loki, "execute_tool_call_async", new=dispatch_and_cancel):
-                async def scenario():
-                    return await loki.run_tool_loop_async(
-                        transcript,
-                        chat_fn=chat,
-                        on_event=lambda e: None,
-                        cancel_check=cancel,
-                        allowed=["TodoWrite"],
-                    )
-                result = asyncio.run(scenario())
+        with mock.patch.object(loki, "execute_tool_call_async", new=dispatch_and_cancel):
+            result = asyncio.run(loki.run_tool_loop_async(
+                self.session, chat_fn=chat, cancel_event=cancel, allowed={"TodoWrite"}))
 
         # Turn ended by returning, not raising.
         self.assertIsInstance(result, str)
         # First call executed, second was marked not-executed.
         self.assertEqual(executed, ["c1"])
-        tool_results = [item for item in transcript
+        tool_results = [item for item in self.session.transcript_items
                         if item.get("type") == "tool_result"]
         self.assertEqual(len(tool_results), 2)
         self.assertFalse(tool_results[1].get("is_error") is None
@@ -192,83 +155,63 @@ class CancellationBetweenToolCallsTests(unittest.TestCase):
         chat = _ScriptedChat([
             [_tool_call("TodoWrite", "c1", {"todos": []})],
         ])
-        cancel = _CancelAfter()
-        cancel.cancelled = True
-
-        executed = []
-
-        async def fake_dispatch(tc, **kwargs):
-            executed.append(tc.get("call_id"))
-            return {"ok": True, "content": "fine"}, "client"
-
-        transcript = [formats.message_item("user", "go")]
-        with mock.patch.object(
-                loki, "execute_tool_call_async", new=fake_dispatch):
-            async def scenario():
-                return await loki.run_tool_loop_async(
-                    transcript,
-                    chat_fn=chat,
-                    on_event=lambda e: None,
-                    cancel_check=cancel,
-                    allowed=["TodoWrite"],
-                )
-            result = asyncio.run(scenario())
+        cancel = asyncio.Event()
+        cancel.set()
+        with mock.patch.object(loki, "execute_tool_call_async") as execute:
+            result = asyncio.run(loki.run_tool_loop_async(
+                self.session, chat_fn=chat, cancel_event=cancel, allowed={"TodoWrite"}))
 
         self.assertIsInstance(result, str)
-        self.assertEqual(executed, [])
-        tool_results = [item for item in transcript
-                        if item.get("type") == "tool_result"]
+        execute.assert_not_awaited()
         # A cancellation already pending before the model request wins before
         # any provider output is accepted. There is therefore no call to pair
         # and no synthetic tool result to invent.
-        self.assertEqual(tool_results, [])
         self.assertEqual(chat.calls, 0)
         self.assertEqual(
-            [item.get("type") for item in transcript],
+            [item.get("type") for item in self.session.transcript_items],
             ["message"],
         )
 
     def test_cancel_that_races_with_nonstream_response_discards_response(self):
-        cancel = _CancelAfter()
+        cancel = asyncio.Event()
         events = []
-        transcript = [formats.message_item("user", "go")]
 
         async def response_and_cancel(
                 _items, *, codex_turn_state):
-            cancel.cancelled = True
+            cancel.set()
             return formats.DecodedTurn([
                 formats.message_item("assistant", "must not be accepted"),
             ])
 
         result = asyncio.run(loki.run_tool_loop_async(
-            transcript,
+            self.session,
             chat_fn=response_and_cancel,
             on_event=events.append,
-            cancel_check=cancel,
+            cancel_event=cancel,
         ))
 
         self.assertEqual(result, "")
         self.assertEqual(
-            [item.get("role") for item in transcript], ["user"])
+            [item.get("role") for item in self.session.transcript_items], ["user"])
         self.assertEqual(
             [event["type"] for event in events],
             ["response_cancelled"],
         )
 
     def test_cancel_dominates_simultaneous_transport_failure(self):
-        cancel = _CancelAfter()
+        cancel = asyncio.Event()
         events = []
 
         async def failure_and_cancel(
                 _items, *, codex_turn_state):
-            cancel.cancelled = True
+            cancel.set()
             raise ConnectionResetError("socket closed during cancellation")
 
         result = asyncio.run(loki.run_tool_loop_async(
-            [formats.message_item("user", "go")],
+            self.session,
             chat_fn=failure_and_cancel,
             on_event=events.append,
-            cancel_check=cancel,
+            cancel_event=cancel,
         ))
 
         self.assertEqual(result, "")
@@ -289,7 +232,7 @@ class CancellationBetweenToolCallsTests(unittest.TestCase):
             ])
 
         result = asyncio.run(loki.run_tool_loop_async(
-            [formats.message_item("user", "request")],
+            self.session,
             chat_fn=refusal,
             on_event=events.append,
         ))
@@ -335,11 +278,11 @@ class SamplingOwnerCancellationTests(unittest.IsolatedAsyncioTestCase):
                 async def run():
                     if mode == 'terminal':
                         return await terminal_frontend.run_terminal_turn_async(
-                            transcript, cancel_event=user_cancel, turn_events=events)
+                            session, cancel_event=user_cancel, record_event=events.append)
                     if mode == 'acp':
                         return await worker._run_turn(events.append, model_requests.TurnThinkingSettings())
                     return await loki.run_tool_loop_async(
-                        transcript, cancel_event=user_cancel, stream_chat=mode == 'streamed',
+                        session, cancel_event=user_cancel, stream_chat=mode == 'streamed',
                         on_event=events.append)
 
                 with mock.patch.object(loki, 'async_chat_completion', new=completion), \

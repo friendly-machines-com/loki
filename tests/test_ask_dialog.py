@@ -331,7 +331,7 @@ class TurnAdvertisementTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(terminal_frontend.terminals,
                                   "redraw_status_bar"), \
                 contextlib.redirect_stdout(io.StringIO()):
-            await terminal_frontend.run_terminal_turn_async([], **kwargs)
+            await terminal_frontend.run_terminal_turn_async(self.session, cancel_event=asyncio.Event(), **kwargs)
         return advertised[0]
 
     async def test_no_seam_hides_ask(self):
@@ -375,7 +375,7 @@ class LoopAdvertisementTests(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(loki, "async_chat_completion", completion), \
                 contextlib.redirect_stdout(io.StringIO()):
-            await loki.run_tool_loop_async([], **kwargs)
+            await loki.run_tool_loop_async(self.session, **kwargs)
         return advertised[0]
 
     async def test_no_seam_hides_ask(self):
@@ -396,7 +396,7 @@ class LoopAdvertisementTests(unittest.IsolatedAsyncioTestCase):
             for question in [False, True]:
                 with self.subTest(mode=mode, question=question):
                     self.session.agent_mode = mode
-                    transcript = [formats.message_item(
+                    transcript = self.session.transcript_items = [formats.message_item(
                         "user", "Which storage is best?" if question else "Investigate storage")]
                     asker = mock.AsyncMock(return_value={
                         "action": "answered", "answer": "Local; go ahead"})
@@ -420,7 +420,7 @@ class LoopAdvertisementTests(unittest.IsolatedAsyncioTestCase):
 
                     with contextlib.redirect_stdout(io.StringIO()):
                         await loki.run_tool_loop_async(
-                            transcript, chat_fn=chat, ask_user=asker)
+                            self.session, chat_fn=chat, ask_user=asker)
                     asker.assert_awaited_once()
                     self.assertIn("Local; go ahead", str(transcript))
                     if question:

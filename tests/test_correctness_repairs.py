@@ -87,7 +87,7 @@ class ProviderResponseContractTests(unittest.TestCase):
 
     def test_tool_loop_reports_provider_protocol_error_without_appending(self):
         events = []
-        transcript = [
+        transcript = loki.current_session().transcript_items = [
             loki.formats.message_item("user", "hello"),
         ]
 
@@ -95,7 +95,7 @@ class ProviderResponseContractTests(unittest.TestCase):
             raise protocols.ProtocolError("malformed provider JSON")
 
         answer = asyncio.run(loki.run_tool_loop_async(
-            transcript, chat_fn=broken_chat, on_event=events.append))
+            loki.current_session(), chat_fn=broken_chat, on_event=events.append))
 
         self.assertEqual(answer, "")
         self.assertEqual(len(transcript), 1)
@@ -1349,8 +1349,9 @@ class AgentModeContractTests(unittest.TestCase):
                         new=fake_completion),
                     mock.patch.object(
                         terminal_frontend, "_terminal_agent_event")):
+                loki.current_session().transcript_items = [formats.message_item("user", "plan this")]
                 asyncio.run(terminal_frontend.run_terminal_turn_async(
-                    [formats.message_item("user", "plan this")],
+                    loki.current_session(), cancel_event=asyncio.Event(),
                     # Plan mode may ask the user clarifying questions; an
                     # asker must be present for Ask to be advertised.
                     ask_user=mock.AsyncMock(return_value=None)))

@@ -1,5 +1,6 @@
 """Terminal and ACP use one model-control state and one admission snapshot."""
 
+import asyncio
 import contextlib
 import io
 import unittest
@@ -127,7 +128,7 @@ class ThinkingSurfaceTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(loki, "async_chat_completion", completion), mock.patch.object(
                 loki, "execute_tool_call_async", execute), mock.patch.object(
                 terminal_frontend.terminals, "redraw_status_bar"), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(await terminal_frontend.run_terminal_turn_async([]), "answer")
+            self.assertEqual(await terminal_frontend.run_terminal_turn_async(self.session, cancel_event=asyncio.Event()), "answer")
         self.assertIs(snapshots[0], snapshots[1])
         self.assertEqual(snapshots[1].mode, "manual")
         self.assertEqual(snapshots[1].budget, 2048)
