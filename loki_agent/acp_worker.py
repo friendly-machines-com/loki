@@ -90,6 +90,11 @@ class Worker:
         # Chosen only by the live front's prepare-open envelope, never a log.
         self.protocol_version = 1
         self._v2_pending = collections.deque()
+        # A failed insertion must respect a running ! command's claim on
+        # staged files. It has left the queue, and _prompt_task also runs
+        # local commands and compactions. Borrow the submission until dispatch
+        # ends, even if cancellation clears the rest of the queue.
+        self._v2_current: SubmittedPrompt | None = None
         # Only live submissions grant execution. Restore retry identities from
         # both consumed and unconsumed history, never this deque. Local-only
         # commands retain their identities just for this worker's lifetime.
@@ -158,22 +163,21 @@ class Worker:
                 update["error"]["data"] = error.data
         self.write(acps.notification("session/update", {"sessionId": self.session_id, "update": update}))
 
-    def _save_failure(self, prompt, error=None, *, inserting=False, retry=None):
+    def _save_failure(self, prompt, error=None, *, inserting=False, retries=None):
         text = f"Could not save your message: {error}" if error else "Could not save your message."
-        # An insertion can fail while an earlier turn (including a running
-        # ! command) still owns the staged files. Only an idle insertion or
-        # the foreground turn itself can take them out of general circulation.
-        if inserting and self._prompt_task is not None and not self._prompt_task.done():
+        if not self._pending_media and not retries:
             return text
-        if retry is None:
-            if not self._pending_media:
-                return text
-            retry = UnsentMedia(copy.deepcopy(prompt), [], set())
-            self._unsent_media.append(retry)
-        retry.snapshots.extend(self._pending_media)
-        self._pending_media.clear()
-        retry.queued_ids = {item.acp_message['messageId'] for item in self._v2_pending
-                            if item.acp_message['content'] == prompt}
+        if inserting and any(self._prompt_kind(item.params) == 'turn'
+                             for item in [self._v2_current, *self._v2_pending] if item is not None):
+            return text
+        queued_ids = {item.acp_message['messageId'] for item in self._v2_pending
+                      if item.acp_message['content'] == prompt}
+        if retries:
+            for batch in retries:
+                batch.queued_ids = queued_ids
+        if self._pending_media:
+            self._unsent_media.append(UnsentMedia(copy.deepcopy(prompt), self._pending_media, queued_ids))
+            self._pending_media = []
         return text + ' Attachments kept for resubmission of the same prompt in this session.'
 
     def _v2_insert(self, message, *, keyed_id, retain):
@@ -247,6 +251,7 @@ class Worker:
                 submitted = self._v2_pending.popleft()
                 self.cancel_event.clear()
                 self._state("running")
+                self._v2_current = submitted
                 try:
                     thinking = loki.capture_turn_settings()
                     result = await self._prompt(submitted.params, thinking, acp_message=submitted.acp_message)
@@ -256,6 +261,8 @@ class Worker:
                     self._state("idle", stop_reason="error", error=error)
                 else:
                     self._state("idle", stop_reason=result["stopReason"])
+                finally:
+                    self._v2_current = None
         finally:
             self._cancel_v2_pending()
             closing = not self.session.active or bool(task.cancelling())
@@ -1480,9 +1487,11 @@ class Worker:
         config = self.session.runtime_config
         allowed = config.chat_provider.audio_formats if config else frozenset()
         prompt = params['prompt']
-        retry = next((batch for batch in self._unsent_media if batch.prompt == prompt
-                      and (acp_message is None or acp_message['messageId'] not in batch.queued_ids)), None)
-        media = self._pending_media if retry is None else retry.snapshots + self._pending_media
+        # Files staged between failed submissions can have different sets
+        # of ineligible queued messages. Publish all eligible batches at once.
+        retries = [batch for batch in self._unsent_media if batch.prompt == prompt
+                   and (acp_message is None or acp_message['messageId'] not in batch.queued_ids)]
+        media = [item for batch in retries for item in batch.snapshots] + self._pending_media
         try:
             user_content.extend(item.content_block(allowed_audio=allowed) for item in media)
         except attachments.AttachmentError as error:
@@ -1506,8 +1515,8 @@ class Worker:
         def published():
             archive.append(user_event)
             self._pending_media.clear()
-            if retry is not None:
-                self._unsent_media.remove(retry)
+            for batch in retries:
+                self._unsent_media.remove(batch)
 
         if self.session.chat_log_path is None:
             # In-memory callers have no log. ACP session open selects one.
@@ -1528,9 +1537,9 @@ class Worker:
                 saved = loki.save_chat_log(
                     events=archive + [user_event], session_state=state, on_published=published)
             except (OSError, ValueError) as error:
-                raise TurnFailure(self._save_failure(prompt, error, retry=retry)) from error
+                raise TurnFailure(self._save_failure(prompt, error, retries=retries)) from error
             if not saved:
-                raise TurnFailure(self._save_failure(prompt, retry=retry))
+                raise TurnFailure(self._save_failure(prompt, retries=retries))
 
         events = []
         mapper_state: dict = {}

@@ -4418,6 +4418,76 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     saved = savefiles.read_chat_log_snapshot(worker.session.chat_log_path)
                     self.assertEqual([item['content'][1:] for item in saved.events if item.get('role') == 'user'], sent)
 
+    async def test_failed_v2_insertion_respects_active_and_queued_media_owners(self):
+        from loki_agent import acp_commands, attachments, formats, loki
+
+        image = attachments.image_attachment_from_bytes('sample.png', b'\x89PNG\r\n\x1a\noriginal')
+        for command, queued, owner in [
+                ('/account usage', None, 'original'),
+                ('/account usage', '/pwd', 'original'),
+                ('/account usage', 'earlier', 'earlier'),
+                ('!work', None, 'shell output')]:
+            with self.subTest(command=command, queued=queued), tempfile.TemporaryDirectory() as root:
+                entered, release = asyncio.Event(), asyncio.Event()
+                sent = []
+
+                async def run(text, session, **kwargs):
+                    entered.set()
+                    await release.wait()
+                    return acp_commands.Outcome(model_text='shell output' if text == '!work' else None)
+
+                async def completion(items, **kwargs):
+                    sent.append(items[-1]['content'])
+                    return formats.DecodedTurn([formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT})
+
+                async with self._channel(root, mock.Mock(), completion) as channel:
+                    worker = channel.process.worker
+                    worker.protocol_version = 2
+                    worker._pending_media.append(image)
+                    with mock.patch.object(acp_commands, 'run', new=run):
+                        await channel.request('session/prompt', self._params(command))
+                        try:
+                            await observe_fixture(entered.wait(), worker._prompt_task)
+                            if queued:
+                                await channel.request('session/prompt', self._params(queued))
+                            with mock.patch.object(loki, 'save_chat_log', side_effect=OSError('disk full')):
+                                with self.assertRaisesRegex(acps.TransportError, 'disk full'):
+                                    await channel.request('session/prompt', self._params('original'))
+                        finally:
+                            release.set()
+                            await worker._prompt_task
+                    for text in ['other', 'original']:
+                        await channel.request('session/prompt', self._params(text))
+                        await worker._prompt_task
+                    expected = ['other', 'original'] if owner == 'original' else [owner, 'other', 'original']
+                    self.assertEqual(sent, [[formats.text_block(text), image.content_block()] if text == owner
+                                            else [formats.text_block(text)] for text in expected])
+
+    async def test_files_staged_between_failed_insertions_go_to_one_resubmission(self):
+        from loki_agent import attachments, formats, loki
+
+        images = [attachments.image_attachment_from_bytes('test.png', b'\x89PNG\r\n\x1a\n' + data)
+                  for data in [b'first', b'second']]
+        sent = []
+
+        async def completion(items, **kwargs):
+            sent.append(items[-1]['content'][1:])
+            return formats.DecodedTurn([formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT})
+
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, mock.Mock(), completion) as channel:
+                worker = channel.process.worker
+                worker.protocol_version = 2
+                with mock.patch.object(loki, 'save_chat_log', return_value=False):
+                    for image in images:
+                        worker._pending_media.append(image)
+                        with self.assertRaisesRegex(acps.TransportError, 'Attachments kept'):
+                            await channel.request('session/prompt', self._params('describe'))
+                for _ in range(2):
+                    await channel.request('session/prompt', self._params('describe'))
+                    await worker._prompt_task
+                self.assertEqual(sent, [[image.content_block() for image in images], []])
+
     async def test_repeated_save_failure_keeps_the_snapshot_only_until_close(self):
         import gc
         import weakref
