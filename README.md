@@ -566,6 +566,10 @@ features, presented through the editor's interface.
 Loki saves your message and any staged attachments before it asks the model for a
 reply. If that save fails, Loki reports the error and does not send the message
 to the model. A local `!` command may already have run at that point.
+If Loki says it kept your attachments, submit the same text and resource links
+as a new message in that session. You do not need to attach the files again.
+Other prompts and messages already in the queue do not get those attachments.
+Closing the session discards unsaved attachments.
 
 With ACP v2, Loki also saves the submitted text and resource links before it
 acknowledges a prompt, even when another turn is busy. If you cancel or the

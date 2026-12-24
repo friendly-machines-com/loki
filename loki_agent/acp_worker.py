@@ -57,6 +57,21 @@ class SubmittedPrompt:
     acp_message: dict
 
 
+@dataclass(eq=False)
+class UnsentMedia:
+    """Live snapshots for a fresh submission after a failed message save.
+
+    Leaving them staged would give them to unrelated input. Match the original
+    ACP blocks, not flattened text or shell output. Even an identical v2 prompt
+    queued before the failure cannot be a retry. Neither saved messages nor
+    replay grant access to these bytes; publication or worker close retires them.
+    """
+
+    prompt: list
+    snapshots: list[attachments.StagedAttachment]
+    queued_ids: set[str]
+
+
 class TurnFailure(Exception):
     """A turn or explicit-operation failure requiring an ACP v1 request error."""
 
@@ -118,6 +133,7 @@ class Worker:
         # Local /image and /audio snapshots belong to the next real prompt,
         # not to the ACP client or the command that staged them.
         self._pending_media: list = []
+        self._unsent_media: list[UnsentMedia] = []
 
     def write(self, message):
         if self.protocol_version == 2 and message.get("method") == "session/update":
@@ -141,6 +157,24 @@ class Worker:
             if getattr(error, "data", None) is not None:
                 update["error"]["data"] = error.data
         self.write(acps.notification("session/update", {"sessionId": self.session_id, "update": update}))
+
+    def _save_failure(self, prompt, error=None, *, inserting=False, retry=None):
+        text = f"Could not save your message: {error}" if error else "Could not save your message."
+        # An insertion can fail while an earlier turn (including a running
+        # ! command) still owns the staged files. Only an idle insertion or
+        # the foreground turn itself can take them out of general circulation.
+        if inserting and self._prompt_task is not None and not self._prompt_task.done():
+            return text
+        if retry is None:
+            if not self._pending_media:
+                return text
+            retry = UnsentMedia(copy.deepcopy(prompt), [], set())
+            self._unsent_media.append(retry)
+        retry.snapshots.extend(self._pending_media)
+        self._pending_media.clear()
+        retry.queued_ids = {item.acp_message['messageId'] for item in self._v2_pending
+                            if item.acp_message['content'] == prompt}
+        return text + ' Attachments kept for resubmission of the same prompt in this session.'
 
     def _v2_insert(self, message, *, keyed_id, retain):
         """Publish the insertion, not a request to execute on restart.
@@ -172,9 +206,9 @@ class Worker:
             try:
                 saved = loki.save_chat_log(session_state={**state, 'acp_unconsumed': unconsumed + [record]})
             except (OSError, ValueError) as error:
-                raise acps.TransportError(f"Could not save your message: {error}") from error
+                raise acps.TransportError(self._save_failure(content, error, inserting=True)) from error
             if not saved:
-                raise acps.TransportError("Could not save your message.")
+                raise acps.TransportError(self._save_failure(content, inserting=True))
         if keyed_id is not None:
             self._inserted_ids.add(keyed_id)
         return admitted, reply, updates
@@ -422,6 +456,8 @@ class Worker:
         finally:
             self.cancel_event.set()
             self._cancel_v2_pending()
+            self._pending_media.clear()
+            self._unsent_media.clear()
             for future in list(self._reverse_requests.values()):
                 if not future.done():
                     future.set_exception(acps.TransportError(
@@ -1443,11 +1479,14 @@ class Worker:
             user_content.append(formats.text_block(user_text))
         config = self.session.runtime_config
         allowed = config.chat_provider.audio_formats if config else frozenset()
+        prompt = params['prompt']
+        retry = next((batch for batch in self._unsent_media if batch.prompt == prompt
+                      and (acp_message is None or acp_message['messageId'] not in batch.queued_ids)), None)
+        media = self._pending_media if retry is None else retry.snapshots + self._pending_media
         try:
-            user_content.extend(item.content_block(allowed_audio=allowed) for item in self._pending_media)
+            user_content.extend(item.content_block(allowed_audio=allowed) for item in media)
         except attachments.AttachmentError as error:
             raise TurnFailure(f"{error} Select a compatible model to send the staged audio.") from error
-        self._pending_media.clear()
         user_event = formats.message_item("user", user_content)
         if acp_message is not None:
             # ACP insertion identity must survive retained-user replay. Keep
@@ -1463,9 +1502,16 @@ class Worker:
         # at replacement: a failed save must not feed a later prompt. V2
         # already acknowledged insertion; this is consumption, not queueing.
         archive = self.session.transcript_items
+
+        def published():
+            archive.append(user_event)
+            self._pending_media.clear()
+            if retry is not None:
+                self._unsent_media.remove(retry)
+
         if self.session.chat_log_path is None:
             # In-memory callers have no log. ACP session open selects one.
-            archive.append(user_event)
+            published()
         else:
             state = None
             if acp_message is not None:
@@ -1480,11 +1526,11 @@ class Worker:
                     state['acp_unconsumed'] = remaining
             try:
                 saved = loki.save_chat_log(
-                    events=archive + [user_event], session_state=state, on_published=lambda: archive.append(user_event))
+                    events=archive + [user_event], session_state=state, on_published=published)
             except (OSError, ValueError) as error:
-                raise TurnFailure(f"Could not save your message: {error}") from error
+                raise TurnFailure(self._save_failure(prompt, error, retry=retry)) from error
             if not saved:
-                raise TurnFailure("Could not save your message.")
+                raise TurnFailure(self._save_failure(prompt, retry=retry))
 
         events = []
         mapper_state: dict = {}

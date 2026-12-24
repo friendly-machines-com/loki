@@ -4366,6 +4366,82 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 saved = savefiles.read_chat_log_snapshot(channel.process.worker.session.chat_log_path)
                 self.assertEqual(formats.user_prompt_history(saved.events), ['accepted'])
 
+    async def test_unsaved_attachment_requires_a_fresh_submission_of_the_same_content(self):
+        from loki_agent import attachments, formats, loki, savefiles
+
+        image = attachments.image_attachment_from_bytes('sample.png', b'\x89PNG\r\n\x1a\noriginal')
+        original = self._params('describe')
+        original['prompt'].append({'type': 'resource_link', 'uri': 'file:///one', 'name': 'one'})
+        other = self._params('describe')
+        other['prompt'].append({'type': 'resource_link', 'uri': 'file:///two', 'name': 'two'})
+        for version, insertion in [(1, False), (2, False), (2, True)]:
+            with self.subTest(version=version, insertion=insertion), tempfile.TemporaryDirectory() as root:
+                sent = []
+
+                async def completion(items, **kwargs):
+                    sent.append(items[-1]['content'][1:])
+                    return formats.DecodedTurn([formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT})
+
+                async with self._channel(root, mock.Mock(), completion) as channel:
+                    worker = channel.process.worker
+                    worker.protocol_version = version
+                    worker._pending_media.append(image)
+                    request = {**original, 'idempotencyKey': 'initial'}
+                    save = loki.save_chat_log
+                    failed = False
+
+                    def fail_once(**kwargs):
+                        nonlocal failed
+                        if not failed and ('events' not in kwargs) == insertion:
+                            failed = True
+                            raise OSError('disk full')
+                        return save(**kwargs)
+
+                    with mock.patch.object(loki, 'save_chat_log', new=fail_once):
+                        if version == 2 and not insertion:
+                            # Both requests arrive before the first save fails.
+                            # Even an identical queued prompt is not a retry.
+                            await worker.handle(acps.request(10, 'session/prompt', request))
+                            await worker.handle(acps.request(11, 'session/prompt', original))
+                            await worker._prompt_task
+                            self.assertEqual(sent, [[]])
+                            await channel.request('session/prompt', request)
+                            self.assertEqual(sent, [[]])
+                        else:
+                            with self.assertRaisesRegex(acps.TransportError, 'disk full'):
+                                await channel.request('session/prompt', request)
+                            self.assertFalse(sent)
+                    for params in [other, original, original]:
+                        await channel.request('session/prompt', params)
+                        await worker._prompt_task
+                    self.assertEqual(sent[-3:], [[], [image.content_block()], []])
+                    saved = savefiles.read_chat_log_snapshot(worker.session.chat_log_path)
+                    self.assertEqual([item['content'][1:] for item in saved.events if item.get('role') == 'user'], sent)
+
+    async def test_repeated_save_failure_keeps_the_snapshot_only_until_close(self):
+        import gc
+        import weakref
+        from loki_agent import attachments, loki
+
+        completion = mock.AsyncMock()
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, mock.Mock(), completion) as channel:
+                worker = channel.process.worker
+                worker._pending_media.append(attachments.image_attachment_from_bytes('test.png', b'\x89PNG\r\n\x1a\n'))
+                snapshot = weakref.ref(worker._pending_media[0])
+
+                def reject(*, events, **kwargs):
+                    self.assertEqual(events[-1]['content'][1:], [snapshot().content_block()])
+                    return False
+
+                with mock.patch.object(loki, 'save_chat_log', new=reject):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(acps.TransportError, 'Attachments kept'):
+                            await channel.request('session/prompt', self._params('retry'))
+                completion.assert_not_awaited()
+            gc.collect()
+            self.assertIsNone(snapshot())
+
     async def test_v2_insertion_save_failure_allows_retry_and_never_echoes_rejected_input(self):
         from loki_agent import files, formats, savefiles
 
