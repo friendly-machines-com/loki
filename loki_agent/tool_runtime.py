@@ -550,6 +550,7 @@ class ToolHookPipeline:
         # Final observers stay in turn_end_hooks and cannot authorize inference.
         self.turn_error_hooks = []
         self.pre_compact_hooks = []
+        self.post_compact_hooks = []
 
     def add_pre(self, hook_id, callback, on_error="deny", matcher=None):
         self.pre_hooks.append(RegisteredHook(
@@ -566,10 +567,11 @@ class ToolHookPipeline:
     @property
     def has_custom_hooks(self):
         return bool(self.pre_hooks or self.gate_hooks or self.post_hooks
-                    or self.turn_end_hooks or self.turn_error_hooks or self.pre_compact_hooks)
+                    or self.turn_end_hooks or self.turn_error_hooks
+                    or self.pre_compact_hooks or self.post_compact_hooks)
 
     async def prepare_compaction(self, payload, *, cancel_event, file_observations):
-        """Run PreCompact policy once per operation, OUTSIDE transport retries.
+        """Run PreCompact policy once per target, OUTSIDE transport retries.
 
         loki.compact_context_async supplies saved-log identity/path, not credentials.
         That path can reveal sensitive archived history to trusted user-configured
@@ -577,27 +579,9 @@ class ToolHookPipeline:
         context producers either; this gate only allows/denies, never accepts events,
         replacements or instructions. Empty successful output follows the runner's
         existing continue convention; malformed output/process failure denies.
-
-        Borrow the Session's file-observation dictionary only for invalidation.
-        Declared workspace effects invalidate BEFORE launch so failure/cancellation
-        cannot resurrect stale read-before-write authority. Reported changed paths
-        also conservatively clear it: this infrequent gate needs no new pathname
-        interpretation or narrower cache. Hook filesystem effects are not rolled
-        back on denial. _run_hook_command owns its existing sanitized creator,
-        output limits, configured timeout/cancellation, stderr and joined cleanup;
-        no hook JSON gains a launcher, credential capability or Session authority.
         """
         for hook in self.pre_compact_hooks:
-            if cancel_event.is_set():
-                raise recoveries.Cancelled()
-            if hook.config.workspace_side_effects:
-                file_observations.clear()
-            result = await _run_hook_command(
-                hook.config.command, payload, hook.config.cwd, hook.config.timeout_ms,
-                cancel_event=cancel_event, create_exec=hook.create_exec, stderr_reporter=hook.stderr_reporter)
-            changed, invalidate_all = hook._side_effects(result)
-            if changed or invalidate_all:
-                file_observations.clear()
+            result = await hook.compaction_response(payload, cancel_event, file_observations)
             if set(result) - {"action", "message", "changed_paths"}:
                 raise HookExecutionError("PreCompact accepts only an allow/deny decision and file-effect bookkeeping")
             action = result.get("action", "continue")
@@ -606,6 +590,38 @@ class ToolHookPipeline:
                 raise HookExecutionError("PreCompact returned an invalid allow/deny decision")
             if action == "deny":
                 raise HookExecutionError(message or "Context compaction was denied by a configured hook.")
+
+    async def finish_compaction(self, payload, *, cancel_event, file_observations, recheck, report):
+        """Check the validated result before compact_context_async publishes it.
+
+        PreCompact cannot inspect the new summary; a check after saving is too
+        late to reject it. Return only notices for the caller to show on success,
+        never content for the model. Recheck before each command and on failure:
+        a hook's error policy cannot override cancellation or a stale result.
+        """
+        notices = []
+        for hook in self.post_compact_hooks:
+            recheck()
+            try:
+                result = await hook.compaction_response(payload, cancel_event, file_observations)
+                if set(result) - {"message", "changed_paths"}:
+                    raise HookExecutionError("post_compact accepts only message and changed_paths")
+                message = result.get("message", "")
+                if not isinstance(message, str):
+                    raise HookExecutionError("message must be a string")
+                if message:
+                    message.encode("utf-8")
+                    notices.append((hook.config.hook_id, message))
+            except recoveries.Cancelled:
+                raise
+            except Exception as error:
+                recheck()
+                title = f"Post-compaction hook {hook.config.hook_id!r} failed:"
+                detail = diagnostics.exception_text(error)
+                if hook.config.on_error == "deny":
+                    raise HookExecutionError(f"{title} {detail}") from error
+                report(title, detail, severity="warning")
+        return notices
 
     async def recover_turn(self, payload, *, cancel_event):
         """Run policy in config order; no decision here executes a retry.
@@ -961,6 +977,26 @@ class ExternalHook:
     def matches(self, tool_name):
         return "*" in self.config.tools or tool_name in self.config.tools
 
+    async def compaction_response(self, payload, cancel_event, file_observations):
+        """Both compaction phases run outside tool calls, with no ToolInvocation
+        to record changes. Borrow the Session's observations only to clear them.
+        Invalidate declared effects BEFORE launch: failure, denial or cancellation
+        cannot undo file writes. Reported paths also clear all observations without
+        interpreting pathnames. The command runner retains ownership of process
+        cleanup and the sanitized environment; no hook JSON selects a launcher.
+        """
+        if cancel_event.is_set():
+            raise recoveries.Cancelled()
+        if self.config.workspace_side_effects:
+            file_observations.clear()
+        result = await _run_hook_command(
+            self.config.command, payload, self.config.cwd, self.config.timeout_ms,
+            cancel_event=cancel_event, create_exec=self.create_exec, stderr_reporter=self.stderr_reporter)
+        changed, invalidate_all = self._side_effects(result)
+        if changed or invalidate_all:
+            file_observations.clear()
+        return result
+
     def _side_effects(self, result):
         changed_paths = result.get("changed_paths", [])
         if (not isinstance(changed_paths, list)
@@ -1041,6 +1077,8 @@ def build_hook_pipeline(definitions, *, create_exec, stderr_reporter=diagnostics
         hook = ExternalHook(config, create_exec=create_exec, stderr_reporter=stderr_reporter)
         if config.phase == "pre_compact":
             pipeline.pre_compact_hooks.append(hook)
+        elif config.phase == "post_compact":
+            pipeline.post_compact_hooks.append(hook)
         elif config.phase == "turn_end":
             pipeline.turn_end_hooks.append(hook)
         elif config.phase == "turn_error":

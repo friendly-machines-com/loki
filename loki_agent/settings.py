@@ -133,6 +133,7 @@ _HOOK_PHASES = {
     # producer. Only trusted user configuration can install it; runtime input
     # and saved/provider JSON never create hooks or relax its error default.
     "pre_compact": (None, "deny"),
+    "post_compact": (None, "continue"),
     "post_tool_call": (None, "continue"),
     "turn_end": (None, None),
     "turn_error": (None, None),
@@ -312,7 +313,7 @@ def _hooks(parser, report):
                         f"{location}: {name} is required and must not be empty")
                 continue
             if ((phase in ["turn_end", "turn_error"] and name in ["tools", "on_error", "workspace_side_effects"])
-                    or (phase == "pre_compact" and name == "tools")):
+                    or (phase in ["pre_compact", "post_compact"] and name == "tools")):
                 raise HookConfigurationError(f"{location} does not support {name}")
             try:
                 codec = definition.metadata.get("codec")

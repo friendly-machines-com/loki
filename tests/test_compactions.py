@@ -373,6 +373,8 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         configuration.selections['compaction'] = settings.SelectionPolicy(['short'], fallback='main')
         self.session.routes = loki.selections.Routes(configuration)
         policy = mock.AsyncMock(return_value=recoveries.RetryDecision.from_output({'action': 'fallback'}))
+        self.configure_hooks(f'[hook.post_compact.audit]\ncwd = {self.session.shell_cwd}\ncommand.0 = audit\non_error = deny\n')
+        audit = self.enterContext(mock.patch.object(tool_runtime, '_run_hook_command', return_value={}))
         events = []
         answers = [http_client.HttpResponse(helper.chat_provider.chat_url, 503, 'Busy', {}, b'{}'),
                    http_client.HttpResponse(main.chat_provider.chat_url, 200, 'OK', {},
@@ -384,6 +386,9 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.text, 'short')
         self.assertEqual([call.args[1] for call in post.await_args_list], [helper.chat_provider.chat_url, main.chat_provider.chat_url])
         self.assertEqual([call.args[0]['model'] for call in gate.await_args_list], ['brief', main.model])
+        audit.assert_awaited_once()
+        self.assertEqual(audit.await_args.args[1]['model'], main.model)
+        self.assertEqual(audit.await_args.args[1]['summary']['text'], 'short')
         self.assertEqual(events[0]['type'], 'model_switch')
         self.assertIs(self.session.runtime_config, main)
         policy.assert_awaited_once()
@@ -2455,6 +2460,7 @@ print(json.dumps(result))
 
     async def test_summary_save_conflict_emits_no_candidate_and_keeps_original_window(self):
         self.select_chat()
+        self.configure_hooks(f"[hook.post_compact.audit]\ncwd = {self.session.shell_cwd}\ncommand.0 = audit\n")
         before = copy.deepcopy(self.session.transcript_items)
         messages = []
         worker = acp_worker.Worker(self.session, messages.append)
@@ -2466,9 +2472,12 @@ print(json.dumps(result))
                 stream.write(savefiles.serialize_chat_log([formats.message_item("user", "newer version")], [], {}))
             return formats.DecodedTurn([formats.message_item("assistant", "<summary>unpublished</summary>")])
 
-        with mock.patch.object(model_requests, "async_chat_completion", side_effect=competing_save):
+        with mock.patch.object(model_requests, "async_chat_completion", side_effect=competing_save), \
+                mock.patch.object(tool_runtime, "_run_hook_command", return_value={"message": "unpublished notice"}) as hook, \
+                mock.patch.object(self.session, "report", worker._notice):
             await worker.handle(acps.request(1, "session/prompt", self.params("/compact")))
             await worker._prompt_task
+        hook.assert_awaited_once()
         self.assertEqual(self.session.transcript_items, before)
         self.assertNotIn("unpublished", json.dumps(messages))
         self.assertNotIn("agent_message", [packet["params"]["update"]["sessionUpdate"] for packet in messages if "params" in packet])
@@ -2577,6 +2586,118 @@ print(json.dumps(result))
         self.assertEqual(consumed, ["first", "later", "last"])
         self.assertFalse(worker._v2_pending)
         self.assertEqual(len([message for message in messages if "result" in message]), 5)
+
+    def configure_hooks(self, source):
+        parser = settings._parser()
+        parser.read_string(source)
+        loki.configure_tool_hook_pipeline(settings.from_parser(parser))
+        self.pipeline = loki.TOOL_HOOK_PIPELINE
+
+    async def manual_compaction(self):
+        requests = compactions.Requests()
+        requests.request()
+        return await requests.run(lambda started: loki.compact_context_async(cancel_event=self.event, on_start=started))
+
+    async def test_post_compact_command_checks_summary_without_changing_context(self):
+        self.select_chat()
+        program = ("import json,os,sys; p=json.load(sys.stdin); s=p['summary']; "
+                   "assert p['event']=='post_compact' and p['trigger']=='manual' and p['compaction_id']; "
+                   "assert p['operation']=='client_summary' and p['model']=='chat-model'; "
+                   "assert s['text']=='short' and s['prompt'] and s['submitted']==s['total']==5; "
+                   "assert 'COMPACTION_SECRET_TOKEN' not in os.environ; "
+                   "print(json.dumps({'message':'checked locally','changed_paths':['a']}))")
+        self.configure_hooks(f"[hook.post_compact.audit]\ncwd = {self.session.shell_cwd}\non_error = deny\n"
+                             f"command.0 = {sys.executable}\ncommand.1 = -c\ncommand.2 = {program}\n")
+        turn = formats.DecodedTurn([formats.message_item("assistant", "<summary>short</summary>")])
+        with mock.patch.dict(os.environ, {"COMPACTION_SECRET_TOKEN": "never pass"}), \
+                mock.patch.object(self.session, "report") as report, \
+                mock.patch.object(model_requests, "async_chat_completion", return_value=turn) as sample:
+            outcome = await self.manual_compaction()
+            self.assertEqual(outcome["type"], "compaction_completed", outcome)
+            saved = savefiles.read_chat_log_snapshot(self.session.chat_log_path).events
+            self.assertEqual(saved, self.session.transcript_items)
+            self.assertNotIn("checked locally", json.dumps(saved))
+            self.assertEqual([formats.item_text(event) for event in formats.active_events(saved)],
+                             ["original instructions", "mode updated", "<summary>short</summary>", "current task"])
+            self.assertEqual(self.session.file_observations, {})
+            self.assertEqual((await self.manual_compaction())["text"], "Nothing to compact.")
+            sample.assert_awaited_once()
+            report.assert_called_once_with("post_compact.audit:", "checked locally", severity="info")
+
+    async def test_post_compact_automatic_checkpoint_excludes_state_and_keeps_notice_local(self):
+        self.configure_hooks(f"[hook.post_compact.audit]\ncwd = {self.session.shell_cwd}\ncommand.0 = audit\non_error = deny\n")
+        with mock.patch.object(tool_runtime, "_run_hook_command", return_value={"message": "local notice"}) as hook, \
+                mock.patch.object(self.session, "report") as report:
+            await self._v2_control_journey(automatic=True)
+        hook.assert_awaited_once()
+        payload = hook.await_args.args[1]
+        self.assertEqual(payload["trigger"], "automatic")
+        self.assertEqual(payload["operation"], "remote_v2")
+        self.assertIsNone(payload["summary"])
+        self.assertNotIn("opaque-state", json.dumps(payload))
+        self.assertNotIn("access-sentinel", json.dumps(payload))
+        report.assert_any_call("post_compact.audit:", "local notice", severity="info")
+        self.assertNotIn("local notice", json.dumps(self.sent))
+        self.assertEqual(self.sent[2]["input"][-1]["type"], "compaction")
+
+    async def test_post_compact_required_failure_preserves_previous_context_and_discards_notices(self):
+        self.select_chat()
+        original = copy.deepcopy(self.session.transcript_items)
+        self.configure_hooks(f"[hook.post_compact.first]\ncommand.0 = first\ncwd = {self.session.shell_cwd}\n"
+                             f"[hook.post_compact.check]\ncommand.0 = check\ncwd = {self.session.shell_cwd}\n"
+                             "on_error = deny\nworkspace_side_effects = yes\n")
+        turn = formats.DecodedTurn([formats.message_item("assistant", "<summary>short</summary>")])
+        for failure in [{"summary": "replacement"}, {"message": 1}, {"changed_paths": "a"},
+                        tool_runtime.HookExecutionError("hook exited with status 1")]:
+            self.session.file_observations["before"] = "old"
+            with self.subTest(failure=failure), mock.patch.object(model_requests, "async_chat_completion", return_value=turn), \
+                    mock.patch.object(tool_runtime, "_run_hook_command", side_effect=[{"message": "not saved"}, failure]), \
+                    mock.patch.object(self.session, "report") as report:
+                outcome = await self.manual_compaction()
+                self.assertEqual(outcome["type"], "compaction_failed", outcome)
+                self.assertIn("'check'", str(outcome["error"]))
+                self.assertEqual(self.session.transcript_items, original)
+                self.assertEqual(savefiles.read_chat_log_snapshot(self.session.chat_log_path).events, original)
+                self.assertEqual(self.session.file_observations, {})
+                report.assert_not_called()
+
+    async def test_post_compact_optional_failure_warns_and_runs_next_check(self):
+        self.configure_hooks(f"[hook.post_compact.first]\ncommand.0 = first\ncwd = {self.session.shell_cwd}\n"
+                             f"[hook.post_compact.last]\ncommand.0 = last\ncwd = {self.session.shell_cwd}\n")
+        with mock.patch.object(tool_runtime, "_run_hook_command", side_effect=[{"action": "retry"}, {"message": "checked"}]), \
+                mock.patch.object(self.session, "report") as report:
+            outcome = await self.manual_compaction()
+        self.assertEqual(outcome["type"], "compaction_completed", outcome)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(report.call_args_list[0].kwargs["severity"], "warning")
+        report.assert_called_with("post_compact.last:", "checked", severity="info")
+
+    async def test_post_compact_skips_invalid_checkpoint_and_stops_on_staleness_or_cancellation(self):
+        self.configure_hooks(f"[hook.post_compact.first]\ncommand.0 = first\ncwd = {self.session.shell_cwd}\n"
+                             f"[hook.post_compact.last]\ncommand.0 = last\ncwd = {self.session.shell_cwd}\n")
+
+        async def invalidate(*args, **kwargs):
+            if hook.await_count == 1:
+                self.session.transcript_items.append(formats.message_item("user", "newer work"))
+                return {"message": "not saved"}
+            self.event.set()
+            raise tool_runtime.HookExecutionError("cancelled during check")
+
+        with mock.patch.object(tool_runtime, "_run_hook_command", side_effect=invalidate) as hook, \
+                mock.patch.object(self.session, "report") as report:
+            self.mode = "missing"
+            self.assertEqual((await self.manual_compaction())["type"], "compaction_failed")
+            hook.assert_not_awaited()
+            self.mode = "valid"
+            stale = await self.manual_compaction()
+            self.assertEqual(stale["type"], "compaction_failed")
+            self.assertIn("changed", str(stale["error"]))
+            self.assertEqual(formats.item_text(self.session.transcript_items.pop()), "newer work")
+            self.assertEqual((await self.manual_compaction())["type"], "compaction_cancelled")
+            self.assertEqual(hook.await_count, 2)
+            report.assert_not_called()
+            self.assertEqual(self.session.transcript_items, self.before)
+            self.assertEqual(savefiles.read_chat_log_snapshot(self.session.chat_log_path).events, self.before)
 
     async def test_real_precompact_process_uses_sanitized_existing_runner(self):
         program = "import json,os,sys; p=json.load(sys.stdin); assert p['event']=='pre_compact'; assert 'COMPACTION_SECRET_TOKEN' not in os.environ; print('{}')"

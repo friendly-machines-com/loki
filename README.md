@@ -1178,8 +1178,9 @@ continue the conversation; it does not delete the saved transcript.
 Text compaction sends the saved conversation to the `compaction` selection.
 Loki checks that the result reduces context for the main model. Native opaque
 checkpoints stay on the original connection. Both can cost tokens.
-Loki chooses the method **before** sending anything. It does not probe another
-endpoint, change models, or switch methods after a failed request.
+Loki chooses the method **before** sending anything. It does not switch
+methods after a failed request. A [retry hook](#retrying-model-requests) can
+select a configured fallback connection for a text summary during a turn.
 
 - **Text summary (default):** Loki appends a [summary request](loki_agent/compactions.py)
   to the active conversation. It keeps the same system instructions and tool
@@ -1267,6 +1268,8 @@ ends; server support alone cannot bypass the client's queue. Loki supports
 negotiated ACP v1 and v2, with different acknowledgement/progress behavior;
 see [ACP protocol notes](#acp-protocol-notes) for integrations. The trusted
 [pre-compaction hook](#pre-compaction-policy) can permit or deny an attempt.
+A [post-compaction hook](#checking-the-compaction-result) can check the result
+before Loki saves it.
 
 ## Hooks
 
@@ -1442,6 +1445,57 @@ If declared, pre-compaction workspace effects invalidate file observations
 before the program starts, including on failure/cancellation. They cannot be
 rolled back. Reported changes also invalidate observations. Turn-end and
 turn-error hooks do not accept `workspace_side_effects`.
+
+### Checking the compaction result
+
+For manual and automatic compaction, Loki runs `post_compact` after validating
+the result but before saving the new context. Each command runs at most once,
+even if Loki had to retry, shorten the input or switch connections. If there is
+no valid result or nothing to compact, the hook does not run.
+
+For example, save this check as `/home/me/bin/check-summary.py`:
+
+```python
+import json
+import sys
+
+summary = json.load(sys.stdin)["summary"]
+if summary is not None and "AGENTS.md" not in summary["text"]:
+    print(json.dumps({"message": "The summary does not mention AGENTS.md."}))
+```
+
+Register it in `settings.ini` with your own paths:
+
+```ini
+[hook.post_compact.check]
+command.0 = /absolute/path/to/python3
+command.1 = /home/me/bin/check-summary.py
+cwd = /home/me
+```
+
+The command receives the [pre-compaction fields](#pre-compaction-policy) with
+`event` set to `post_compact`, the final model and provider, `compaction_id`
+and `summary`. The saved log still contains the previous context.
+
+- For `client_summary`, `summary.text` is the summary without the enclosing
+  tags. `summary.prompt` is the request. `summary.submitted` counts the active
+  events sent for summarization. `summary.total` counts all active events.
+- For `remote_v2`, `summary` is `null`. The command does not receive the new
+  encrypted checkpoint.
+
+Exit successfully with empty stdout, `{}`, or a JSON object with only these
+optional fields:
+
+- `message` (string): Loki shows this notice to you only after a successful
+  save. It does not go into the chat or to the model.
+- `changed_paths` (list of strings): changes invalidate file observations, as
+  for `pre_compact`. The same `workspace_side_effects` rules apply.
+
+By default, Loki warns on a hook error and continues. To reject a result, set
+`on_error = deny` and exit with a nonzero status. If that command fails, Loki
+skips the remaining checks and keeps the previous context active. The provider
+may already have charged for compaction. The hook reply cannot change the
+summary, add instructions or start another model request.
 
 ### Retrying model requests
 

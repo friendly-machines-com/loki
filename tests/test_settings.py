@@ -307,6 +307,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         # perform work whose completion has no guaranteed wall time, and a
         # configured timeout_ms is the user's deliberate budget.
         rows = [("pre_tool_call", None, "deny"), ("pre_tool_gate", None, "deny"),
+                ("pre_compact", None, "deny"), ("post_compact", None, "continue"),
                 ("post_tool_call", None, "continue"), ("turn_end", None, None),
                 ("turn_error", None, None)]
         self.file.write_text("".join(
@@ -315,6 +316,13 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         value = await self.load(strict=True)
         self.assertEqual([(hook.phase, hook.timeout_ms, hook.on_error)
                           for hook in value.hooks], rows)
+
+    async def test_post_compact_requires_command_and_cwd_without_tool_filters(self):
+        for options in ["cwd = chosen", "command.0 = check", "command.0 = check\ncwd = chosen\ntools.0 = Read"]:
+            with self.subTest(options=options):
+                self.file.write_text(f"[hook.post_compact.audit]\n{options}\n", encoding="utf-8")
+                with self.assertRaises(settings.HookConfigurationError):
+                    await self.load(strict=True)
 
     async def test_malformed_known_hook_options_are_not_ignored(self):
         for options in ["command.2 = lost", "command.01 = ambiguous", "command.x = wrong",

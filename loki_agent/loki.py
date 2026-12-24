@@ -3099,11 +3099,12 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
 
     Publish existing history first, even when clean, to reject an unsaveable session
     before billing rather than trusting a pathname/access precheck. PreCompact runs
-    once with saved-log metadata, outside prepared request retries. Active turns
-    lend their existing recovery object/counter only to that request; idle commands
-    and post-turn tails have no turn policy to borrow. PreCompact's declared
-    filesystem effects are not rolled back. All candidate state stays local across
-    hook/request awaits. Immediately after final checks, save the explicit candidate
+    once per target, outside prepared request retries. Active turns lend their
+    existing recovery object/counter only to that request; idle commands and
+    post-turn tails have no turn policy to borrow. PostCompact checks the final
+    result once, after all retries and switches. Neither hook's filesystem effects
+    can be rolled back. All candidate state stays local across hook/request
+    awaits. Immediately after final checks, save the explicit candidate
     and install its record in the EXISTING archive at the writer's publication
     notification, before cleanup can fail. That is cancellation's commit boundary:
     a later cancellation cannot relabel success or undo publication. Preserve todos,
@@ -3182,15 +3183,17 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
     if not save_chat_log(events=archive):
         raise compactions.CompactionError("The conversation could not be saved; context was not compacted.")
 
+    def hook_input(phase):
+        # Preserve the log's opaque key AND its lookup context: a configured
+        # hook cwd need not be Loki's fixed process cwd. Do not absolutize it.
+        return {"event": phase, "operation": operation, "conversation_id": identity,
+                "trigger": "automatic" if automatic else "manual",
+                "chat_log_path": path, "chat_log_cwd": STARTUP_CWD,
+                "model": summary_context.config.model, "provider": summary_context.config.chat_provider.provider_id}
+
     async def admit_target():
         await pipeline.prepare_compaction(
-            {"event": "pre_compact", "operation": operation, "conversation_id": identity,
-             "trigger": "automatic" if automatic else "manual",
-             # Preserve the log's opaque key AND its lookup context: a configured
-             # hook cwd need not be Loki's fixed process cwd. Do not absolutize it.
-             "chat_log_path": path, "chat_log_cwd": STARTUP_CWD,
-             "model": summary_context.config.model, "provider": summary_context.config.chat_provider.provider_id},
-            cancel_event=cancel_event, file_observations=session.file_observations)
+            hook_input("pre_compact"), cancel_event=cancel_event, file_observations=session.file_observations)
         recheck()
         if recovery is not None:
             recovery.sampling(partial(_recovery_options, 'compaction', routes, summary_context.config, can_switch=operation == "client_summary"))
@@ -3225,6 +3228,15 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
                 await admit_target()
     record = formats.context_replace_event(window)
     summary = formats.CompactionSummary.from_window(record["events"])
+    notices = []
+    if pipeline.post_compact_hooks:
+        payload = hook_input("post_compact")
+        payload["compaction_id"] = compaction_id
+        payload["summary"] = None if summary is None else {
+            "text": summary.text, "prompt": summary.prompt, "submitted": summary.submitted, "total": summary.total}
+        notices = await pipeline.finish_compaction(
+            payload, cancel_event=cancel_event, file_observations=session.file_observations,
+            recheck=recheck, report=session.report)
     candidate = archive + [record]
     recheck()
 
@@ -3236,6 +3248,8 @@ async def compact_context_async(*, cancel_event, thinking=None, allowed=None, al
 
     if not save_chat_log(events=candidate, on_published=install):
         raise compactions.CompactionError("The compacted context could not be saved; previous context remains active.")
+    for hook_id, message in notices:
+        session.report(f"post_compact.{hook_id}:", message, severity="info")
     return summary or "Context compacted. Earlier messages remain in the transcript."
 
 
