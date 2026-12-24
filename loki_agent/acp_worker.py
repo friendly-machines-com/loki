@@ -59,7 +59,7 @@ class SubmittedPrompt:
 
 @dataclass(eq=False)
 class UnsentMedia:
-    """Live snapshots for a fresh submission after a failed message save.
+    """Live snapshots for a fresh submission after a failed save or cancelled !.
 
     Leaving them staged would give them to unrelated input. Match the original
     ACP blocks, not flattened text or shell output. Even an identical v2 prompt
@@ -175,10 +175,26 @@ class Worker:
         if retries:
             for batch in retries:
                 batch.queued_ids = queued_ids
+        self._keep_staged_media(prompt, queued_ids)
+        return text + ' Attachments kept for resubmission of the same prompt in this session.'
+
+    def _keep_staged_media(self, prompt, queued_ids):
         if self._pending_media:
             self._unsent_media.append(UnsentMedia(copy.deepcopy(prompt), self._pending_media, queued_ids))
             self._pending_media = []
-        return text + ' Attachments kept for resubmission of the same prompt in this session.'
+
+    def _save_unconsumed(self, admitted):
+        # Both a v2 insertion and a cancelled v1 shell submission need editor
+        # history, not model input. Store only the submitted blocks and their
+        # place in replay. Neither shell output nor a launch request belongs here.
+        state = self.session.session_state
+        unconsumed = state.get('acp_unconsumed', [])
+        position = len(unconsumed) + sum(_is_user_message(event) for event in self.session.transcript_items)
+        records = unconsumed + [{**admitted, 'position': position}]
+        if self.session.chat_log_path is None:
+            state['acp_unconsumed'] = records
+            return True
+        return loki.save_chat_log(session_state={**state, 'acp_unconsumed': records})
 
     def _v2_insert(self, message, *, keyed_id, retain):
         """Publish the insertion, not a request to execute on restart.
@@ -203,12 +219,8 @@ class Worker:
                 del encoded
         admitted = {'messageId': message_id, 'content': content}
         if retain and self.session.chat_log_path is not None:
-            state = self.session.session_state
-            unconsumed = state.get('acp_unconsumed', [])
-            position = len(unconsumed) + sum(_is_user_message(event) for event in self.session.transcript_items)
-            record = {**admitted, 'position': position}
             try:
-                saved = loki.save_chat_log(session_state={**state, 'acp_unconsumed': unconsumed + [record]})
+                saved = self._save_unconsumed(admitted)
             except (OSError, ValueError) as error:
                 raise acps.TransportError(self._save_failure(content, error, inserting=True)) from error
             if not saved:
@@ -1454,17 +1466,15 @@ class Worker:
         if command is not None and command[0] == "compact":
             # Argument-free requests were claimed at admission.
             raise acps.TransportError("Usage: /compact", code=acps.INVALID_PARAMS)
-        # A cancelled ! submission still belongs to history, just like any
-        # other admitted prompt. Skip the shell, not the turn's save and hooks.
-        if command is not None and not (command[0] == "!" and self.cancel_event.is_set()):
+        shell = command is not None and command[0] == '!'
+        if command is not None and not (shell and self.cancel_event.is_set()):
             try:
                 outcome = await acp_commands.run(user_text, self.session, cancel_event=self.cancel_event)
             except ValueError as error:
                 raise acps.TransportError(str(error), code=acps.INVALID_PARAMS) from error
             except ManualShellError:
-                if self.cancel_event.is_set():
-                    return {"stopReason": "cancelled"}
-                raise
+                if not self.cancel_event.is_set():
+                    raise
         if outcome is not None:
             if command is not None and command[0] in ["thinking", "trace"]:
                 self.write(acps.notification("session/update", {
@@ -1481,12 +1491,30 @@ class Worker:
                 return {"stopReason": "end_turn"}
             user_text = outcome.model_text
 
+        prompt = params['prompt']
+        if shell and self.cancel_event.is_set():
+            # The worker may show partial output to the client above, but adding
+            # it to the transcript would also send it on every later turn. V2
+            # already saved the original insertion before acknowledging it.
+            if acp_message is None or self.session.chat_log_path is None:
+                admitted = acp_message or {'messageId': str(uuid.uuid4()), 'content': copy.deepcopy(prompt)}
+                try:
+                    saved = self._save_unconsumed(admitted)
+                except (OSError, ValueError) as error:
+                    raise TurnFailure(self._save_failure(prompt, error)) from error
+                if not saved:
+                    raise TurnFailure(self._save_failure(prompt))
+            # session/cancel discarded the old queue. Any new submission is
+            # eligible for its own matching snapshots, not another prompt's.
+            self._keep_staged_media(prompt, set())
+            await loki.run_turn_end_hooks_async([{'type': 'response_cancelled', 'partial': False, 'saved': True}])
+            return {'stopReason': 'cancelled'}
+
         user_content = []
         if user_text:
             user_content.append(formats.text_block(user_text))
         config = self.session.runtime_config
         allowed = config.chat_provider.audio_formats if config else frozenset()
-        prompt = params['prompt']
         # Files staged between failed submissions can have different sets
         # of ineligible queued messages. Publish all eligible batches at once.
         retries = [batch for batch in self._unsent_media if batch.prompt == prompt

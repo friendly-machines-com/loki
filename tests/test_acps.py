@@ -5155,8 +5155,12 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(_tool_updates(messages, "prompt-owner"),
                                      [])
                     with open(worker.session.chat_log_path, encoding="utf-8") as stream:
-                        self.assertEqual(_conversation_pairs(json.load(stream)),
-                                         [("user", [{"type": "text", "text": text}])])
+                        saved = json.load(stream)
+                    initial = [] if text.startswith('!') else [('user', self._params(text)['prompt'])]
+                    self.assertEqual(_conversation_pairs(saved), initial)
+                    if text.startswith('!'):
+                        records = saved['session_state']['acp_unconsumed']
+                        self.assertEqual([r['content'] for r in records], [self._params(text)['prompt']])
                     messages.clear()
                     reply = await channel.request("session/prompt", self._params("next prompt"))
                     self.assertEqual(reply, {"stopReason": "end_turn"})
@@ -5165,8 +5169,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(_tool_updates(messages, "prompt-owner"),
                                      _assistant_chunks("next answer"))
                     with open(worker.session.chat_log_path, encoding="utf-8") as stream:
-                        self.assertEqual(_conversation_pairs(json.load(stream)), [
-                            ("user", [{"type": "text", "text": text}]),
+                        self.assertEqual(_conversation_pairs(json.load(stream)), initial + [
                             ("user", [{"type": "text", "text": "next prompt"}]),
                             ("assistant", [{"type": "text", "text": "next answer"}]),
                         ])
@@ -5449,11 +5452,109 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
     async def test_bang_executes_and_displays_output_when_network_is_unavailable(self):
         await self._bang_with_failed_inference(context_exhausted=False)
 
+    async def test_cancelled_bang_is_display_only_even_on_the_next_request_and_reload(self):
+        from loki_agent import acp_worker, attachments, connections, formats, loki, model_requests, savefiles
+
+        for version in [1, 2]:
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
+                entered = asyncio.Event()
+                messages = []
+                sent = []
+                image = attachments.image_attachment_from_bytes('sample.png', b'\x89PNG\r\n\x1a\nprivate')
+                params = {**self._params('!example'), 'idempotencyKey': 'original'}
+
+                async def shell(command, *, cancel_event):
+                    if not entered.is_set():
+                        entered.set()
+                        await cancel_event.wait()
+                        return 'private partial output'
+                    return 'fresh output'
+
+                async def completion(items, *, tools, thinking, reasoning_effort, **kwargs):
+                    body = model_requests.sampling_payload(
+                        items, tools, context=loki._model_request_context(), thinking=thinking,
+                        reasoning_effort=reasoning_effort, stream=False)
+                    sent.append([msg['content'] for msg in body['messages'] if msg['role'] == 'user'])
+                    return formats.DecodedTurn([formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT})
+
+                with mock.patch.object(loki, 'run_bang_async', side_effect=shell) as bang, \
+                        mock.patch.object(loki, 'run_turn_end_hooks_async') as finish:
+                    async with self._channel(root, mock.Mock(), completion) as channel:
+                        worker = channel.process.worker
+                        path = worker.session.chat_log_path
+                        worker.session.runtime_config = connections.make_runtime_config(
+                            'https://example.invalid/v1', protocols.OPENAI_CHAT, model='test')
+                        worker.protocol_version = version
+                        worker._pending_media.append(image)
+                        with mock.patch.object(worker, '_write', messages.append):
+                            await worker.handle(acps.request(1, 'session/prompt', params), concurrent=True)
+                            await observe_fixture(entered.wait(), worker._prompt_task)
+                            await worker.dispatch('session/cancel', {})
+                            await worker._prompt_task
+                        self.assertFalse(sent)
+                        self.assertIn('private partial output', json.dumps(messages))
+                        self.assertIn('cancelled', json.dumps(messages))
+                        finish.assert_awaited_once()
+                        self.assertEqual(finish.await_args.args[0][-1]['type'], 'response_cancelled')
+                        await channel.request('session/prompt', self._params('unrelated'))
+                        await worker._prompt_task
+                        self.assertEqual(sent, [['unrelated']])
+                        saved = savefiles.read_chat_log_snapshot(path)
+                        self.assertEqual(formats.user_prompt_history(saved.events), ['unrelated'])
+                        self.assertEqual([r['content'] for r in saved.state['acp_unconsumed']], [params['prompt']])
+                        if version == 2:
+                            self.assertEqual(await channel.request('session/prompt', params),
+                                             next(m['result'] for m in messages if m.get('id') == 1))
+                        bang.assert_awaited_once()
+                        await channel.request('session/prompt', self._params('!example'))
+                        await worker._prompt_task
+                        self.assertEqual(bang.await_count, 2)
+                        self.assertIn('fresh output', json.dumps(sent[-1]))
+                        self.assertNotIn('private partial output', json.dumps(sent))
+                        self.assertIn('image_url', json.dumps(sent[-1]))
+                    replay = []
+                    async with self._channel(root, mock.Mock(), completion) as channel:
+                        worker = channel.process.worker
+                        loki.load_chat_log(path)
+                        worker._pending_open = acp_worker.PendingSessionOpen(None, acp_worker._UNCHANGED, 'session/load')
+                        with mock.patch.object(worker, '_write', replay.append):
+                            worker.commit_open()
+                    self.assertIn('[Not sent to the model] !example', json.dumps(replay))
+                    self.assertNotIn('private partial output', json.dumps(replay))
+                    self.assertEqual(bang.await_count, 2)
+                    self.assertEqual(len(sent), 2)
+
+    async def test_failed_save_of_cancelled_v1_bang_does_not_expose_the_command_or_files(self):
+        from loki_agent import attachments, files, formats, loki
+
+        async def shell(command, *, cancel_event):
+            cancel_event.set()
+            return 'partial output'
+
+        completion = mock.AsyncMock(return_value=formats.DecodedTurn(
+            [formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT}))
+        with tempfile.TemporaryDirectory() as root:
+            async with self._channel(root, mock.Mock(), completion) as channel:
+                session = channel.process.worker.session
+                channel.process.worker._pending_media.append(
+                    attachments.image_attachment_from_bytes('test.png', b'\x89PNG\r\n\x1a\nprivate'))
+                with mock.patch.object(loki, 'run_bang_async', side_effect=shell), \
+                        mock.patch.object(files, 'atomic_write_text', side_effect=OSError('disk full')):
+                    with self.assertRaisesRegex(acps.TransportError, 'disk full'):
+                        await channel.request('session/prompt', self._params('!example'))
+                completion.assert_not_awaited()
+                await channel.request('session/prompt', self._params('other'))
+                self.assertNotIn('acp_unconsumed', session.session_state)
+                self.assertEqual([e['content'] for e in session.transcript_items if e.get('role') == 'user'],
+                                 [self._params('other')['prompt']])
+
     async def test_bang_cancellation_reaps_command_without_requesting_inference(self):
         import shlex
+        from loki_agent import formats
         from process_lifecycle_fixtures import ProcessResources
         messages = []
-        completion = mock.AsyncMock(side_effect=AssertionError("cancelled bang requested inference"))
+        completion = mock.AsyncMock(return_value=formats.DecodedTurn(
+            [formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT}))
         command_parts = [sys.executable, "-c",
                          "import threading; print('bang-ready', flush=True); threading.Event().wait()"]
         command = shlex.join(command_parts)
@@ -5495,6 +5596,9 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                     await asyncio.sleep(0)
                     resources.assert_released(self)
+                    await channel.request('session/prompt', self._params('next'))
+                    completion.assert_awaited_once()
+                    self.assertEqual(formats.user_prompt_history(completion.await_args.args[0]), ['next'])
                 finally:
                     if resources is not None:
                         if job.process.returncode is None:

@@ -571,6 +571,12 @@ as a new message in that session. You do not need to attach the files again.
 Other prompts and messages already in the queue do not get those attachments.
 Closing the session discards unsaved attachments.
 
+If you cancel a `!` command before it finishes, the editor can show its partial
+output. Loki keeps the submitted command in editor history, but does not send
+the command or its output to the model. Staged attachments stay available for
+a new submission of that same command in this session. Check what already ran
+before submitting it again.
+
 With ACP v2, Loki also saves the submitted text and resource links before it
 acknowledges a prompt, even when another turn is busy. If you cancel or the
 worker stops, the editor can replay messages that never reached the model.
