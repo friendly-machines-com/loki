@@ -22,6 +22,10 @@ def chat_turn(reasoning="thought", content="answer"):
                                  "reasoning_content": reasoning}, "finish_reason": "stop"}]})
 
 
+def inline_thought(text):
+    return {"type": "thinking", "thinking": [{"type": "text", "text": text}]}
+
+
 def response_turn(summary="summary", identity="r"):
     return formats.openai_responses_response_to_items({
         "object": "response", "status": "completed", "output": [
@@ -40,6 +44,36 @@ class ReasoningProjectionTests(unittest.TestCase):
         self.assertEqual([segment[2] for segment in formats.chat_reasoning_segments(fields)], ["primary"])
         self.assertEqual([segment[2] for segment in formats.chat_reasoning_segments(fields, source="reasoning")], ["alias"])
         self.assertEqual([segment[2] for segment in formats.chat_reasoning_segments(fields, source="reasoning_details")], ["detail"])
+
+    def test_inline_chat_reasoning_only_replays_to_origin(self):
+        thought = inline_thought("one")
+        thought["thinking"].extend([{"type": "text", "text": " two"},
+                                    {"type": "encrypted", "text": "SECRET"},
+                                    {"type": "text", "text": {"data": "SECRET"}}, None])
+        thought["signature"] = "SECRET"
+        message = {"role": "assistant", "content": [thought, {"type": "text", "text": "answer"}]}
+        turn = formats.openai_chat_response_to_items({"choices": [{"message": message}]})
+        self.assertEqual(formats.item_text(turn.to_event()), "answer")
+        self.assertEqual([text for key, kind, text in formats.reasoning_segments(turn.items)], ["one two"])
+        event = turn.to_event()
+        event.update(provider="gateway", model="test", endpoint="https://gateway.example/v1/chat/completions")
+        origin = formats.projection_target(formats.OPENAI_CHAT, provider_id="gateway",
+                                           endpoint=event["endpoint"], model="test")
+        other = dict(origin, endpoint="https://other.example/v1/chat/completions")
+        self.assertEqual(formats.items_to_openai_chat_messages([event], target=origin), [message])
+        self.assertEqual(formats.items_to_openai_chat_messages([event], target=other),
+                         [{"role": "assistant", "content": "answer"}])
+        for show in [False, True]:
+            rendered = savefiles.ResumeTranscriptRenderer(show_reasoning=show).presentation([event])
+            replay = replays.classify_event(event, show_reasoning=show)
+            for output in [rendered, replay]:
+                self.assertNotIn("SECRET", str(output))
+                self.assertEqual("one two" in str(output), show)
+
+    def test_inline_chat_reasoning_is_not_a_second_copy_of_top_level_reasoning(self):
+        turn = chat_turn("primary", [inline_thought("alias"), {"type": "text", "text": "answer"}])
+        self.assertEqual([text for key, kind, text in formats.reasoning_segments(turn.items)], ["primary"])
+        self.assertEqual(formats.item_text(turn.to_event()), "answer")
 
     def test_native_formats_do_not_put_reasoning_in_answers(self):
         turns = [chat_turn(), response_turn(), formats.anthropic_response_to_items({
@@ -89,6 +123,38 @@ class ReasoningAccumulatorTests(unittest.TestCase):
                     detail = acc.choice["message"][field][0]
                     self.assertEqual(detail["id"], "r")
                     self.assertEqual(detail["signature"], "sigsig")
+
+    def test_chat_inline_fragments_empty_finish_and_tool_call(self):
+        thoughts, answers = [], []
+        acc = protocols.OpenAIChatStreamAccumulator(answers.append, lambda *args: thoughts.append(args))
+        for part in [inline_thought("one"), inline_thought(" two"),
+                     {"type": "text", "text": "ans"}, {"type": "text", "text": "wer"}]:
+            feed(acc, {"choices": [{"delta": {"content": [part]}}]})
+        self.assertEqual(answers, ["ans", "wer"])
+        self.assertEqual([text for key, kind, text in thoughts], ["one", " two"])
+        self.assertEqual(thoughts[0][0], thoughts[1][0])
+        call = {"index": 0, "id": "abc123456", "type": "function", "function": {"name": "check", "arguments": "{}"}}
+        feed(acc, {"choices": [{"delta": {"tool_calls": [call]}}]})
+        feed(acc, {"choices": [{"delta": {"content": ""}, "finish_reason": "tool_calls"}],
+                   "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14}})
+        acc.feed(sse.SseEvent(event="message", data="[DONE]"))
+        turn = formats.openai_chat_response_to_items(acc.finish())
+        self.assertEqual(formats.item_text(turn.to_event()), "answer")
+        self.assertEqual(formats.reasoning_segments(turn.items), [(thoughts[0][0], "thinking", "one two")])
+        self.assertEqual(formats.items_to_openai_chat_messages([turn.to_event()])[0]["content"],
+                         [inline_thought("one two"), {"type": "text", "text": "answer"}])
+        self.assertEqual(formats.response_tool_calls(turn.items)[0]["call_id"], "abc123456")
+        self.assertEqual(turn.metadata["usage"]["total_tokens"], 14)
+
+    def test_chat_top_level_alias_wins_in_same_chunk_without_losing_native_content(self):
+        events = []
+        acc = protocols.OpenAIChatStreamAccumulator(
+            events.append, lambda key, kind, text: events.append(text))
+        parts = [inline_thought("alias"), {"type": "text", "text": "answer"}]
+        feed(acc, {"choices": [{"delta": {"content": parts, "reasoning": "primary"}}]})
+        acc.feed(sse.SseEvent(event="message", data="[DONE]"))
+        self.assertEqual(events, ["primary", "answer"])
+        self.assertEqual(acc.finish()["choices"][0]["message"]["content"], parts)
 
     def test_chat_combined_chunk_and_late_aliases(self):
         events = []
@@ -234,13 +300,14 @@ class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(transcript, [])
             self.assertFalse(next(event for event in events if event["type"] == "reasoning_end")["complete"])
 
-    async def test_late_stream_alias_has_same_saved_replay(self):
+    async def _stream_chat(self, deltas, *, provider="gateway", traces="on"):
         self.session.runtime_config = connections.make_runtime_config(
-            "https://gateway.example/v1", protocols.OPENAI_CHAT, model="exact", stream=True)
-        self.session.reasoning_traces = "on"
+            "https://api.mistral.ai/v1" if provider == "mistral" else "https://gateway.example/v1",
+            protocols.OPENAI_CHAT, model="mistral-5-flash", provider_id=provider, stream=True)
+        self.session.reasoning_traces = traces
 
         async def body():
-            for delta in [{"reasoning": "visible"}, {"reasoning_content": "alias"}, {"content": "answer"}]:
+            for delta in deltas:
                 yield ("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n").encode()
             yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
             yield b'data: [DONE]\n\n'
@@ -252,6 +319,44 @@ class ReasoningLifecycleTests(unittest.IsolatedAsyncioTestCase):
         events = []
         with mock.patch.object(model_requests.http_client, "async_http_stream", stream):
             await loki.run_tool_loop_async(self.session.transcript_items, stream_chat=True, on_event=events.append)
+        return events
+
+    async def test_inline_chat_reasoning_live_buffered_and_replayed_in_order(self):
+        parts = [{"type": "text", "text": "before"}, inline_thought("middle"),
+                 {"type": "text", "text": "after"}]
+        expected = ["before", "middle", "after"]
+
+        async def buffered(items, *, codex_turn_state):
+            return chat_turn(None, parts)
+
+        events = []
+        await loki.run_tool_loop_async([], chat_fn=buffered, on_event=events.append,
+                                       thinking=model_requests.TurnThinkingSettings(traces="on"))
+        self.assertEqual([event.get("content", event.get("text")) for event in events
+                          if event["type"] in ["assistant_message", "reasoning_delta"]], expected)
+        for provider in ["mistral", "gateway"]:
+            with self.subTest(provider=provider):
+                events = await self._stream_chat([{"content": "before"}, {"content": [parts[1]]},
+                                                  {"content": "after"}, {"reasoning": "late alias"}], provider=provider)
+                self.assertEqual([event.get("content", event.get("text")) for event in events
+                                  if event["type"] in ["assistant_delta", "assistant_message", "reasoning_delta"]], expected)
+                response = self.session.transcript_items[-1]
+                self.assertEqual(formats.items_to_openai_chat_messages([response])[0]["content"], parts)
+                replay = replays.classify_event(response, show_reasoning=True)
+                self.assertEqual([text for kind, text, key in replay], expected)
+                view = savefiles.ResumeTranscriptRenderer(show_reasoning=True).presentation([response])
+                self.assertEqual([text for kind, block in view for name, text in block
+                                  if name in ["text", "assistant_markdown"]], expected)
+
+    async def test_hidden_inline_chat_reasoning_stays_out_of_answer(self):
+        parts = [inline_thought("hidden"), {"type": "text", "text": "answer"}]
+        events = await self._stream_chat([{"content": parts}], traces="off")
+        self.assertFalse(any(event["type"].startswith("reasoning_") for event in events))
+        self.assertEqual([event["content"] for event in events if event["type"] == "assistant_delta"], ["answer"])
+        self.assertEqual(formats.item_text(self.session.transcript_items[0]), "answer")
+
+    async def test_late_stream_alias_has_same_saved_replay(self):
+        events = await self._stream_chat([{"reasoning": "visible"}, {"reasoning_content": "alias"}, {"content": "answer"}])
         self.assertEqual("".join(event["text"] for event in events if event["type"] == "reasoning_delta"), "visible")
         self.assertEqual(formats.reasoning_field(self.session.transcript_items[0]), "reasoning")
         replay = [block for event in self.session.transcript_items for block in replays.classify_event(event, show_reasoning=True)]

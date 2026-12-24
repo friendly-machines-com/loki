@@ -50,10 +50,15 @@ OPENAI_MODELS_RETRY_MAX_ATTEMPTS = 3
 # models.dev omits endpoints that its native JavaScript SDK packages know
 # internally.  Keep the downloaded catalog and cache faithful to models.dev,
 # then apply narrowly matched, explicitly annotated repairs in memory.
-OPENAI_PLATFORM_API_BASE = "https://api.openai.com/v1"
+# @ai-sdk/mistral is a vendor SDK, not a separate wire protocol. Its /v1
+# base selects Chat Completions through the usual provider_protocol rule.
+_SDK_API_BASES = {
+    "openai": "https://api.openai.com/v1",
+    "mistral": "https://api.mistral.ai/v1",
+}
 _LOKI_API_SOURCE_KEY = "_loki_api_source"
 _LOKI_API_REJECTION_KEY = "_loki_api_rejection"
-_OPENAI_PLATFORM_API_SOURCE = "built-in OpenAI Platform default"
+_SDK_API_SOURCE = object()
 _OPENAI_SUBSCRIPTION_API_SOURCE = (
     "built-in OpenAI ChatGPT subscription endpoint")
 _LOKI_CREDENTIAL_REF_KEY = "_loki_credential_ref"
@@ -344,12 +349,10 @@ def _validate_catalog(data):
 def normalize_catalog(data):
     """Return a catalog with Loki's endpoint repair applied.
 
-    models.dev leaves the endpoint out for providers whose native SDK package
-    knows it internally; substituting the documented OpenAI platform base
-    keeps that provider usable.  Nothing else is decided here: which endpoint
-    receives which credential is confirmed by the user on selection and
-    enforced against exact request URLs by the supervisor at lease time.
-    Repairing a missing endpoint does not create an approval.
+    Match missing SDK defaults by catalog provider key, not package name:
+    other providers can use the same SDK at different destinations. The user
+    still confirms the credential and exact request URLs on selection. The
+    supervisor enforces that approval at lease time.
 
     This function never mutates the raw downloaded or cached catalog.
     """
@@ -361,17 +364,13 @@ def normalize_catalog(data):
     if reserved.intersection(data):
         normalized = {key: value for key, value in data.items() if key not in reserved}
 
-    provider_entry = data.get("openai")
-    if not isinstance(provider_entry, dict) or provider_entry.get("api"):
-        return normalized
-
-    normalized = dict(normalized)
-    normalized_provider = dict(provider_entry)
-    normalized_provider["api"] = OPENAI_PLATFORM_API_BASE
-    # Marked so the picker can say the endpoint came from Loki's own default
-    # rather than from the catalog; the user still approves it on selection.
-    normalized_provider[_LOKI_API_SOURCE_KEY] = _OPENAI_PLATFORM_API_SOURCE
-    normalized["openai"] = normalized_provider
+    for provider_id, base in _SDK_API_BASES.items():
+        entry = data.get(provider_id)
+        if not isinstance(entry, dict) or entry.get("api"):
+            continue
+        if normalized is data:
+            normalized = dict(data)
+        normalized[provider_id] = {**entry, "api": base, _LOKI_API_SOURCE_KEY: _SDK_API_SOURCE}
 
     return normalized
 
@@ -827,6 +826,8 @@ def effective_provider(provider_entry, model_entry):
             resolved[_LOKI_API_REJECTION_KEY] = f"invalid model provider {key}"
             return resolved
         resolved[key] = value
+    if "api" in override:
+        resolved.pop(_LOKI_API_SOURCE_KEY, None)
     if "shape" in override and override["shape"] not in [
             "responses", "completions"]:
         resolved[_LOKI_API_REJECTION_KEY] = "invalid model provider shape"
@@ -1075,10 +1076,10 @@ def provider_supported(provider_entry):
 def provider_display_name(provider_id, provider_entry):
     """Provider name including the provenance of Loki-supplied defaults."""
     name = provider_entry.get("name") or provider_id
-    if provider_entry.get(_LOKI_API_SOURCE_KEY) == (
-            _OPENAI_PLATFORM_API_SOURCE):
-        return f"{name} Platform API [endpoint supplied by Loki]"
-    if provider_is_synthetic(provider_entry):
+    supplied = provider_entry.get(_LOKI_API_SOURCE_KEY) is _SDK_API_SOURCE
+    if supplied and provider_id == "openai":
+        name = f"{name} Platform API"
+    if supplied or provider_is_synthetic(provider_entry):
         return f"{name} [endpoint supplied by Loki]"
     return name
 
@@ -1086,8 +1087,7 @@ def provider_display_name(provider_id, provider_entry):
 def provider_description(provider_entry):
     """ACP/provider description with any endpoint repair made explicit."""
     description = provider_entry.get("api") or ""
-    if provider_entry.get(_LOKI_API_SOURCE_KEY) == (
-            _OPENAI_PLATFORM_API_SOURCE):
+    if provider_entry.get(_LOKI_API_SOURCE_KEY) is _SDK_API_SOURCE:
         return (
             f"{description}; endpoint supplied by Loki because models.dev "
             "omits the native SDK default")

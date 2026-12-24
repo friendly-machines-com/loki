@@ -1331,7 +1331,7 @@ def decode_chat_response(data, *, context: RequestContext, effective_model=None,
     turn.metadata["model"] = effective_model
     turn.metadata["requested_model"] = context.config.model
     turn.metadata["protocol"] = context.config.chat_provider.kind
-    if reasoning_source in ["reasoning", "reasoning_content", "reasoning_details"]:
+    if reasoning_source in formats.CHAT_REASONING_SOURCES:
         native = copy.deepcopy(turn.metadata.get("protocol_data") or {})
         if not isinstance(native, dict):
             native = {}

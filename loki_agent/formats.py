@@ -28,11 +28,11 @@ _PROVIDER_NOTICE_MESSAGES = {
         "https://help.openai.com/en/articles/20001326"
     ),
 }
-OPENAI_CHAT_REASONING_FIELDS = (
-    "reasoning_content",
-    "reasoning",
-    "reasoning_details",
-)
+OPENAI_CHAT_REASONING_FIELDS = ["reasoning_content", "reasoning", "reasoning_details"]
+# A stream can select inline thinking before a gateway sends a top-level
+# alias. Remember that choice for replay, but never copy the entire answer
+# into the native reasoning fields alongside its canonical content blocks.
+CHAT_REASONING_SOURCES = [*OPENAI_CHAT_REASONING_FIELDS, "content"]
 
 
 class TranscriptFormatError(ValueError):
@@ -457,11 +457,31 @@ def reasoning_field(value):
     protocol_data = metadata.get("protocol_data") if isinstance(metadata, dict) else None
     local = protocol_data.get("loki") if isinstance(protocol_data, dict) else None
     source = local.get("reasoning_field") if isinstance(local, dict) else None
-    return source if source in ["reasoning_content", "reasoning", "reasoning_details"] else None
+    return source if source in CHAT_REASONING_SOURCES else None
+
+
+def chat_thinking_segment(part, index):
+    """Read an inline thought, identified by its position in assistant content.
+
+    Mistral and compatible gateways use this extension, not part of OpenAI's
+    assistant content schema. Match the shape, not the host. Only nested text
+    is displayable; the native block retains all other data for its origin.
+    """
+    if not isinstance(part, dict) or part.get("type") != "thinking":
+        return None
+    children = part.get("thinking")
+    if not isinstance(children, list):
+        return None
+    text = "".join(child["text"] for child in children
+                   if isinstance(child, dict) and child.get("type") == "text"
+                   and isinstance(child.get("text"), str))
+    if text:
+        return ("chat", "content", index), "thinking", text
+    return None
 
 
 def chat_reasoning_segments(fields, *, source=None):
-    """Project readable Chat-protocol reasoning fields.
+    """Project readable top-level Chat-protocol reasoning fields.
 
     Only documented readable fields are returned -- never signatures,
     encrypted blobs, or other opaque provider data. ``source`` is the
@@ -524,10 +544,17 @@ def reasoning_segments(items, *, source=None):
             continue
         item_type = item.get("type")
         if item_type == "message" and item.get("role") == "assistant":
-            native = item.get("protocol_data")
-            native = native.get(OPENAI_CHAT) if isinstance(native, dict) else None
-            fields = native.get("fields") if isinstance(native, dict) else None
-            segments.extend(chat_reasoning_segments(fields, source=source))
+            fields = _protocol_fields(item, OPENAI_CHAT).get("fields")
+            aliases = chat_reasoning_segments(fields, source=source)
+            if aliases:
+                segments.extend(aliases)
+                continue
+            for index, block in enumerate(item.get("content") or []):
+                if (isinstance(block, dict) and block.get("type") == "native_content"
+                        and block.get("protocol") == OPENAI_CHAT):
+                    segment = chat_thinking_segment(block.get("value"), index)
+                    if segment:
+                        segments.append(segment)
         elif item_type == "anthropic_thinking":
             text = item.get("thinking")
             if isinstance(text, str) and text:
@@ -567,6 +594,34 @@ def reasoning_segments(items, *, source=None):
                             ))
             thinking_index += 1
     return segments
+
+
+def response_display_items(response, *, show_reasoning):
+    """Yield each display item and the thoughts immediately preceding it.
+
+    Buffered delivery and both replay views normally show thoughts before
+    the message. Inline Chat thinking can also follow answer text. Split
+    only the display view there: the transcript and next request still own
+    one ordered assistant message, including any associated tool calls.
+    """
+    items = response.items if isinstance(response, DecodedTurn) else response.get("items", [])
+    source = reasoning_field(response)
+    for item in items:
+        thoughts = reasoning_segments([item], source=source) if show_reasoning else []
+        key = thoughts[0][0] if thoughts else None
+        if not key or key[0] != "chat" or key[1] != "content":
+            yield item, thoughts
+            continue
+        content = item["content"]
+        start = 0
+        preceding = []
+        for thought in thoughts:
+            index = thought[0][2]
+            if index > start:
+                yield {**item, "content": content[start:index]}, preceding
+            start = index
+            preceding = [thought]
+        yield {**item, "content": content[start:]}, preceding
 
 
 def _parse_json_arguments(raw):
@@ -1028,6 +1083,10 @@ def _chat_content_block(part):
         report_unknown(OPENAI_CHAT, "message content block", part)
         return _native_content(OPENAI_CHAT, part)
     part_type = part.get("type")
+    if part_type == "thinking" and isinstance(part.get("thinking"), list):
+        # Do not flatten into answer text or forward it to a different
+        # Chat provider. chat_thinking_segment reads the same block for UI.
+        return _native_content(OPENAI_CHAT, part)
     if part_type == "text":
         block = text_block(
             part.get("text", ""),

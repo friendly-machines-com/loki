@@ -49,28 +49,17 @@ def classify_message(item: dict):
     return blocks
 
 
-def classify_response_item(item: dict, response: dict, *, show_reasoning=False):
-    """Classify one item inside a `model_response` event."""
-    item_type = item.get("type")
-    thoughts = ([('thought', text, key)
-                 for key, kind, text in formats.reasoning_segments(
-                     [item], source=formats.reasoning_field(response))]
-                if show_reasoning else [])
-    if item_type == "message":
-        return thoughts + classify_message(item)
-    if item_type == "function_call":
-        name = formats.tool_call_name(item) or "<unknown>"
-        return [("tool", name, item.get("call_id"))]
-    # Opaque continuation data is never part of the readable projection.
-    return thoughts
-
-
 def classify_response(event: dict, *, show_reasoning=False):
     """Classify a `model_response` event into replay tuples."""
     blocks = []
     # Notices and response status belong to the live turn, not to the model.
-    for item in event.get("items", []):
-        blocks.extend(classify_response_item(item, event, show_reasoning=show_reasoning))
+    for item, thoughts in formats.response_display_items(event, show_reasoning=show_reasoning):
+        blocks.extend(("thought", text, key) for key, kind, text in thoughts)
+        if item.get("type") == "message":
+            blocks.extend(classify_message(item))
+        elif item.get("type") == "function_call":
+            name = formats.tool_call_name(item) or "<unknown>"
+            blocks.append(("tool", name, item.get("call_id")))
     return blocks
 
 

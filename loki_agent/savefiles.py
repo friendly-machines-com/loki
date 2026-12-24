@@ -650,14 +650,12 @@ class ResumeTranscriptRenderer:
         return [("tool_error" if item.get("is_error") else "tool_result",
                  block)]
 
-    def _reasoning_blocks(self, item: dict, response: dict):
-        if not self.show_reasoning:
-            return []
+    @staticmethod
+    def _reasoning_blocks(thoughts):
         return [("reasoning", [
             ("literal", "Reasoning summary:\n" if kind == "summary" else "Thinking:\n"),
             ("text", text),
-        ]) for key, kind, text in formats.reasoning_segments(
-            [item], source=formats.reasoning_field(response))]
+        ]) for key, kind, text in thoughts]
 
     @staticmethod
     def _native_item_blocks(item: dict, response_protocol=None):
@@ -719,17 +717,17 @@ class ResumeTranscriptRenderer:
             if reason:
                 text += "\n" + diagnostics.notice_text("Reason:", reason)
             blocks.append(("status", [("text", text)]))
-        for item in event.get("items", []):
+        for item, thoughts in formats.response_display_items(event, show_reasoning=self.show_reasoning):
             item_type = item.get("type")
             if item_type == "message":
-                rendered = self._reasoning_blocks(item, event) + self._message_blocks(item, label=label)
+                rendered = self._reasoning_blocks(thoughts) + self._message_blocks(item, label=label)
             elif item_type == "function_call":
                 rendered = self._tool_call_blocks(item)
             elif item_type in [
                     "openai_reasoning", formats.GOOGLE_THOUGHT,
                     "anthropic_thinking",
                     "anthropic_redacted_thinking"]:
-                rendered = self._reasoning_blocks(item, event)
+                rendered = self._reasoning_blocks(thoughts)
             elif item_type == "compaction":
                 # Native data does not itself say that local context changed;
                 # show no opaque payload through the unknown-item fallback.

@@ -994,7 +994,8 @@ class Provider:
             payload["stream"] = True
         if self.kind == OPENAI_CHAT:
             # This is the Chat protocol's opt-in, not a provider identity
-            # check. Usage decoding remains valid for unknown providers too.
+            # check. Mistral's SDK omits this option and its stream can
+            # include usage alongside the final choice, not in a separate event.
             payload["stream_options"] = {"include_usage": True}
         return payload
 
@@ -1154,21 +1155,7 @@ class OpenAIChatStreamAccumulator:
                     key, delta.get(key))
             self._deliver_reasoning_delta()
             if "content" in delta:
-                content = delta["content"]
-                message = self.choice["message"]
-                if isinstance(content, str):
-                    message["content"] = self._merge_delta_value(
-                        message.get("content"), content)
-                    if content:
-                        self.on_text_delta(content)
-                elif content is None:
-                    message.setdefault("content", None)
-                else:
-                    # Compatibility providers may stream structured content.
-                    # Preserve and assemble it even though only string deltas
-                    # can be rendered incrementally.
-                    self._accumulate_message_delta_field(
-                        "content", content)
+                self._accumulate_content(delta["content"])
             refusal = delta.get("refusal")
             if isinstance(refusal, str):
                 self.choice["message"]["refusal"] = (
@@ -1196,7 +1183,73 @@ class OpenAIChatStreamAccumulator:
                 # it, instead of printing one diagnostic per token.
                 self._accumulate_message_delta_field(key, value)
 
+    def _accumulate_content(self, content):
+        """Keep one assistant message while delivering its parts in wire order.
+
+        Mistral streams arrays but can finish with an empty string. Generic
+        delta merging would replace the array and lose both answer and thought.
+        Once an array appears, keep any string fragments as text parts too.
+        """
+        message = self.choice["message"]
+        current = message.get("content")
+        if content is None:
+            message.setdefault("content", None)
+            return
+        if isinstance(content, str) and isinstance(current, list):
+            if not content:
+                return
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            self._accumulate_message_delta_field("content", content)
+            if isinstance(content, str) and content:
+                self.on_text_delta(content)
+            return
+        if not isinstance(current, list):
+            message["content"] = ([{"type": "text", "text": current}]
+                                  if isinstance(current, str) and current else [])
+        parts = message["content"]
+        for offset, part in enumerate(content):
+            # Adjacent deltas are fragments, not new paragraphs. Only join
+            # across chunk boundaries, and never discard per-part metadata.
+            previous = parts[-1] if parts and offset == 0 else None
+            if not self._join_content_fragment(previous, part):
+                parts.append(part)
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str) and text:
+                    self.on_text_delta(text)
+            elif not self.reasoning_delivered:
+                segment = formats.chat_thinking_segment(part, len(parts) - 1)
+                if segment:
+                    self.reasoning_field = "content"
+                    self.on_reasoning_delta(*segment)
+
+    @staticmethod
+    def _join_content_fragment(previous, part):
+        # The buffered form of a reasoning span has one nested text block,
+        # not a list of every token received over the lifetime of the stream.
+        if (isinstance(previous, dict) and isinstance(part, dict)
+                and previous.keys() == part.keys() == {"type", "thinking"}
+                and previous["type"] == part["type"] == "thinking"
+                and isinstance(previous["thinking"], list) and isinstance(part["thinking"], list)
+                and len(previous["thinking"]) == len(part["thinking"]) == 1):
+            previous = previous["thinking"][0]
+            part = part["thinking"][0]
+        if (not isinstance(previous, dict) or not isinstance(part, dict)
+                or previous.keys() != {"type", "text"} or part.keys() != previous.keys()
+                or previous["type"] != "text" or part["type"] != "text"
+                or not isinstance(previous["text"], str) or not isinstance(part["text"], str)):
+            return False
+        previous["text"] += part["text"]
+        return True
+
     def _deliver_reasoning_delta(self):
+        # Keep the first readable source. Inline chunks are already deltas,
+        # so only top-level aliases need the cumulative prefix check below.
+        if self.reasoning_field == "content":
+            return
         # The final message already carries the merged reasoning fields;
         # project them and deliver only the not-yet-delivered suffix.
         message = self.choice["message"]

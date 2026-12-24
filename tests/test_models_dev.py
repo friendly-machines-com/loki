@@ -468,6 +468,56 @@ class CatalogNormalizationTests(unittest.TestCase):
             models.provider_description(normalized["openai"]),
         )
 
+    def test_mistral_picker_requires_key_and_approval_for_chat_destinations(self):
+        model = {"id": "mistral-5-flash", "name": "Mistral 5 Flash", "reasoning": True,
+                 "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]}
+        raw = {"mistral": {"name": "Mistral", "npm": "@ai-sdk/mistral",
+                           "env": ["MISTRAL_API_KEY"], "models": {model["id"]: model}}}
+        credentials = CredentialStore({"MISTRAL_API_KEY": "test-key"})
+        authority = authentications.CredentialBroker()
+        credentials.install_static_credentials(authority)
+        output = io.StringIO()
+        with (mock.patch.object(models, "_index_cache", None),
+              mock.patch.object(models, "fetch_models_dev", return_value=raw),
+              contextlib.redirect_stdout(output)):
+            _, groups = asyncio.run(models.ensure_index())
+            self.assertEqual(models.flattened_config_option_choices(_credentials(), groups=groups), [])
+            choices = models.flattened_config_option_choices(credentials, groups=groups)
+            self.assertEqual(choices[0][0]["value"], "mistral/mistral-5-flash")
+            self.assertIn("endpoint supplied by Loki", choices[0][0]["description"])
+            for answer in ["no", "yes"]:
+                picked = asyncio.run(models.run_model_picker_async(
+                    _input_script(["1", "1", answer]), credentials,
+                    credential_authority=authority, text_writer=_write_text))
+                if answer == "no":
+                    self.assertIsNone(picked)
+        self.assertNotIn("api", raw["mistral"])
+        self.assertIn("Mistral [endpoint supplied by Loki]", output.getvalue())
+        self.assertNotIn("test-key", output.getvalue())
+        config = connections.config_from_modelsdev_selection(*picked, credentials)
+        self.assertEqual(config.auth_spec.credential, authentications.CredentialRef.environment("MISTRAL_API_KEY"))
+        self.assertEqual(config.chat_provider.kind, protocols.OPENAI_CHAT)
+        self.assertEqual(config.chat_provider.chat_url, "https://api.mistral.ai/v1/chat/completions")
+        self.assertEqual(config.chat_provider.models_url, "https://api.mistral.ai/v1/models")
+        self.assertFalse(asyncio.run(authority.unapproved_destinations(
+            config.auth_spec.credential, config.credential_destinations())))
+        payload = config.chat_provider.chat_payload([], None, config.model, reasoning_effort="high")
+        self.assertEqual(payload["reasoning_effort"], "high")
+
+    def test_mistral_default_does_not_replace_catalog_or_model_endpoints(self):
+        explicit = "https://api.eu.mistral.ai/v1"
+        raw = {"openai": self.openai_provider(), "mistral": {"name": "Mistral"},
+               "gateway": {"npm": "@ai-sdk/mistral"}}
+        normalized = models.normalize_catalog(raw)
+        self.assertNotIn("api", normalized["gateway"])
+        self.assertEqual(normalized["openai"]["api"], "https://api.openai.com/v1")
+        self.assertEqual(normalized["mistral"]["api"], "https://api.mistral.ai/v1")
+        override = models.effective_provider(normalized["mistral"], {"provider": {"api": explicit}})
+        raw["mistral"]["api"] = explicit
+        for entry in [override, models.normalize_catalog(raw)["mistral"]]:
+            self.assertEqual(models.provider_description(entry), explicit)
+            self.assertEqual(models.provider_display_name("mistral", entry), "Mistral")
+
     def test_openai_platform_endpoint_is_supplied_when_catalog_omits_it(self):
         variants = {
             "canonical entry": {},

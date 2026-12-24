@@ -2019,8 +2019,8 @@ async def run_tool_loop_async(
 
         buffered_answer_displayed = False
         if buffered_reasoning:
-            for index, item in enumerate(turn.items):
-                for key, kind, text in formats.reasoning_segments([item], source=formats.reasoning_field(turn)):
+            for index, (item, thoughts) in enumerate(formats.response_display_items(turn, show_reasoning=True)):
+                for key, kind, text in thoughts:
                     on_reasoning_delta(("buffered", index, key), kind, text)
                 if item.get("type") == "message" and item.get("role") == "assistant":
                     text = formats.item_text(item)
