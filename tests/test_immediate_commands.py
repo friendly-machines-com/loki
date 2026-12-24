@@ -71,18 +71,6 @@ class ImmediateCommandTests(unittest.TestCase):
         self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         self.handled = []
 
-    def test_every_immediate_command_has_exactly_one_handler(self):
-        # The delivery table and the handler registry live in different
-        # modules: a declaration without a handler would raise KeyError
-        # inside the input owner and silently kill the producer. Pin the
-        # two tables together, in both directions.
-        from loki_agent import command_deliveries
-        declared = sorted(
-            name for name, spec in command_deliveries._COMMANDS.items()
-            if spec.delivery.terminal == command_deliveries.IMMEDIATE)
-        self.assertEqual(
-            sorted(terminal_frontend._IMMEDIATE_HANDLERS), declared)
-
     def make_session(self):
         def submit(text):
             consumed = terminal_frontend._submit_immediate(text)
@@ -618,13 +606,11 @@ class ImmediateCommandTests(unittest.TestCase):
 
     def test_extra_account_operands_report_usage_without_reading_or_acting(self):
         from loki_agent import provider_controls
-        for command in ["/account usage reset extra",
-                        "/account usage reset extra --json"]:
-            with self.subTest(command=command), \
+        for argument in ["usage reset extra", "usage reset extra --json"]:
+            with self.subTest(argument=argument), \
                     mock.patch.object(provider_controls, "find_control") as lookup, \
                     contextlib.redirect_stdout(io.StringIO()) as output:
-                asyncio.run(terminal_frontend.run_account_controls_async(
-                    command, self.session))
+                asyncio.run(terminal_frontend.run_account_controls_async(argument, self.session))
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("[usage: /account [CONTROL [ACTION]] [--json]]", self.errors.getvalue())
                 lookup.assert_not_called()

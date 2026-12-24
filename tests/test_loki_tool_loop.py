@@ -442,12 +442,6 @@ class TerminalImageCommandTests(unittest.TestCase):
                 terminal_frontend.load_attachment(
                     str(large_path), base_dir=tmpdir, max_bytes=8)
 
-    def test_image_path_is_the_literal_rest_of_the_command(self):
-        for path in ["foo bar", r"C:\work\screen shot.png", ' "screen shot.png" ', "'quote", " "]:
-            with self.subTest(path=path):
-                for kind in ['image', 'audio']:
-                    self.assertEqual(attachments.parse_command(f"/{kind} {path}"), (kind, path))
-
     def _run_terminal(self, messages, tmpdir, turn_runner=None):
         loki.CREDENTIALS = CredentialStore({
             "LOKI_API_BASE":

@@ -328,7 +328,7 @@ class Worker:
         # must survive interruption even during the shell command itself.
         if command is None:
             return 'turn'
-        if command[0] == 'compact' and not command[1]:
+        if command.name == 'compact' and not command.argument:
             return 'compact'
         return 'local'
 
@@ -1415,7 +1415,7 @@ class Worker:
                 code=acps.INVALID_PARAMS)
         user_text = self._prompt_text(params)
         command = acp_commands.parse(user_text)
-        if command is None or command[0] == "compact":
+        if command is None or command.name == "compact":
             # Reset once at admission, before scheduling or a network command
             # awaits. /compact needs the same cancellation snapshot as inference;
             # the other slash-local shortcuts deliberately keep their old signal.

@@ -1,116 +1,65 @@
-"""Command delivery classification: what bypasses the prompt queue, where.
+"""Shared command grammar does not give ACP the terminal's immediate delivery."""
 
-Immediate commands are hypervisor monitor-plane interaction (invariant H, see
-the command_deliveries module docstring): their output never becomes
-conversation. These tests pin terminal classification and exercise the
-separate ACP admission gate, including decision D2 (nothing immediate on
-ACP; overlapping requests are rejected, not queued).
-"""
-
+import asyncio
 import unittest
 
-from loki_agent import command_deliveries
+from loki_agent import acp_commands, acps, command_deliveries, terminal_frontend
+from loki_agent.acp_worker import Worker
+from loki_agent.sessions import Session
 
 
 class ClassifyTests(unittest.TestCase):
-    def test_ps_is_immediate_in_any_form(self):
-        for text in [" /ps ", "/ps", "/ps all", "/ps stop 1", "/ps bad args"]:
-            with self.subTest(text=text):
-                parsed = command_deliveries.terminal_immediate(text)
-                self.assertIsNotNone(parsed)
-                self.assertEqual(parsed.name, "ps")
-        self.assertEqual(
-            command_deliveries.terminal_immediate("/ps stop 1").argument,
-            "stop 1")
+    def test_terminal_monitor_arguments(self):
+        # Invalid /ps and /queue arguments still go to their handlers. Account
+        # reads keep their flags; only the interactive forms need the reader.
+        for name, arguments in {
+            'ps': ['', 'all', 'stop 1', 'kill 1', 'bad argument'],
+            'todo': ['', 'clear', '--json'],
+            'status': ['', '--json', 'all', 'all --json', '--json all', 'save'],
+            'account': ['usage', 'usage --json', 'resets'],
+            'queue': ['', 'texts', 'images', 'txt', 'img', 'txt delete 1',
+                      'img move 1 end', 'txt edit 1 txt  img', 'bogus future-subcommand'],
+        }.items():
+            for argument in arguments:
+                for text in [f'/{name} {argument}'.rstrip(), f'  /{name}  {argument}  ']:
+                    with self.subTest(text=text):
+                        parsed = command_deliveries.slash_command(text)
+                        self.assertTrue(command_deliveries.terminal_immediate(parsed, terminal_frontend._IMMEDIATE_HANDLERS))
+                        self.assertEqual((parsed.name, parsed.argument), (name, argument))
 
-    def test_ps_does_not_intercept_paths_or_lookalikes(self):
-        for text in ["/ps/file.py", "/ps-extra", "/PS", "/ps\t1", "/psx"]:
+    def test_non_monitor_input_is_not_intercepted(self):
+        for text in ['', 'prompt text', '!ls', '/model', '/thinking high', '/pwd', '/cd /tmp',
+                     '/image /tmp/x.png', '/quit', '/status9', '//status', '/status foo',
+                     '/status --json --json', '/statusx', '/status save extra', '/STATUS',
+                     '/account', '/account --json', '/account usage reset', '/account usage reset --json',
+                     '/accountx', '/ps/file.py', '/ps-extra', '/PS', '/ps\t1', '/psx',
+                     '/todos', '/todo/file', '/todo-extra', '/TODO', '/queuex', '/queue/file', '/QUEUE']:
             with self.subTest(text=text):
-                self.assertIsNone(command_deliveries.terminal_immediate(text))
+                self.assertFalse(terminal_frontend._submit_immediate(text))
 
-    def test_todo_is_immediate_including_invalid_arguments(self):
-        for text in ["/todo", "  /todo  ", "/todo clear", "/todo --json"]:
-            with self.subTest(text=text):
-                parsed = command_deliveries.terminal_immediate(text)
-                self.assertIsNotNone(parsed)
-                self.assertEqual(parsed.name, "todo")
-        for text in ["/todos", "/todo/file", "/todo-extra", "/TODO"]:
-            with self.subTest(text=text):
-                self.assertIsNone(command_deliveries.terminal_immediate(text))
+    def test_attachment_operand_is_everything_after_one_separator(self):
+        for path in ['foo bar', r'C:\work\screen shot.png', ' "screen shot.png" ', "'quote", ' ', '', 'first\nsecond']:
+            for kind in ['image', 'audio']:
+                for separator in [' ', '\t']:
+                    text = f'  /{kind}{separator}{path}'
+                    with self.subTest(text=text):
+                        parsed = command_deliveries.slash_command(text)
+                        self.assertEqual((parsed.name, parsed.argument), (kind, path))
+                        self.assertEqual(acp_commands.parse(text), parsed)
 
-    def test_status_covers_exactly_the_inspect_and_save_forms(self):
-        immediate = [
-            "/status", "/status --json", "/status all",
-            "/status all --json", "/status --json all", "/status save",
-            "/status  all", "  /status",
-        ]
-        for text in immediate:
+    def test_local_command_boundaries(self):
+        for text in ['/compactness', '/image/foo', '/audio-file', '/thinking\thigh', '/trace\tthinking off', '/cd\there']:
             with self.subTest(text=text):
-                parsed = command_deliveries.terminal_immediate(text)
-                self.assertIsNotNone(parsed)
-                self.assertEqual(parsed.name, "status")
-        # Unrecognized arguments keep their old fate (model prompt), and
-        # lookalikes never match.
-        for text in ["/status foo", "/status --json --json", "/statusx",
-                     "/status save extra", "/STATUS"]:
-            with self.subTest(text=text):
-                self.assertIsNone(command_deliveries.terminal_immediate(text))
-
-    def test_account_is_immediate_only_in_the_read_only_form(self):
-        immediate = {
-            "/account usage": "usage",
-            "/account usage --json": "usage",
-            "/account resets": "resets",
-        }
-        for text, control in immediate.items():
-            with self.subTest(text=text):
-                parsed = command_deliveries.terminal_immediate(text)
-                self.assertIsNotNone(parsed)
-                self.assertEqual(parsed.name, "account")
-        # The interactive forms queue: the bare listing, and control+action.
-        for text in ["/account", "/account --json", "/account usage reset",
-                     "/account usage reset --json", "/accountx"]:
-            with self.subTest(text=text):
-                self.assertIsNone(command_deliveries.terminal_immediate(text))
-
-    def test_queue_is_immediate_in_any_form(self):
-        for text in ["/queue", "/queue texts", "/queue images",
-                     "/queue txt", "/queue img", "/queue txt delete 1",
-                     "/queue img move 1 end", "/queue txt edit 1 txt  img",
-                     "/queue bogus future-subcommand"]:
-            with self.subTest(text=text):
-                parsed = command_deliveries.terminal_immediate(text)
-                self.assertIsNotNone(parsed)
-                self.assertEqual(parsed.name, "queue")
-                self.assertEqual(parsed.argument, text.removeprefix("/queue").strip())
-        for text in ["/queuex", "/queue/file", "/QUEUE"]:
-            with self.subTest(text=text):
-                self.assertIsNone(command_deliveries.terminal_immediate(text))
-
-    def test_undeclared_and_non_command_lines_are_never_immediate(self):
-        for text in ["", "prompt text", "!ls", "/model", "/thinking high",
-                     "/pwd", "/cd /tmp", "/image /tmp/x.png", "/quit",
-                     "/status9", "//status"]:
-            with self.subTest(text=text):
-                self.assertIsNone(command_deliveries.terminal_immediate(text))
-                self.assertIsNone(command_deliveries.classify(text))
-
-
-class DeliveryDeclarationTests(unittest.TestCase):
-    def test_delivery_defaults_to_ordinary_terminal_prompt(self):
-        self.assertEqual(command_deliveries.Delivery().terminal,
-                         command_deliveries.PROMPT)
+                self.assertIsNone(acp_commands.parse(text))
+        for name in ['model', 'compact']:
+            parsed = command_deliveries.slash_command(f'  /{name}\t argument  ')
+            self.assertEqual((parsed.name, parsed.argument), (name, 'argument'))
 
     def test_acp_rejects_overlapping_commands_without_changing_the_turn(self):
-        # Exercise the actual ACP gate, not unused delivery metadata. The
-        # terminal's immediate classification does not alter ACP admission.
-        import asyncio
-        from loki_agent import acps
-        from loki_agent.acp_worker import Worker
-        from loki_agent.sessions import Session
-
+        # The terminal's immediate classification does not alter ACP admission.
         async def scenario():
             session = Session()
+            self.addCleanup(session.response_headers.close)
             worker = Worker(session, lambda message: None)
             worker.cancel_event.set()
             turn = asyncio.create_task(asyncio.Event().wait())

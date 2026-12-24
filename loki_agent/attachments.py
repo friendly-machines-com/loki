@@ -105,18 +105,6 @@ def image_attachment_from_bytes(path: str, data: bytes, *,
     )
 
 
-def parse_command(command: str):
-    """After one separator the rest is the filename, including whitespace."""
-    text = command.lstrip()
-    for name in ['image', 'audio']:
-        prefix = '/' + name
-        if text.startswith(prefix):
-            rest = text[len(prefix):]
-            if not rest or rest[0].isspace():
-                return name, rest[1:]
-    return None
-
-
 def load_attachment(path_text: str, kind='image', *, base_dir=None, max_bytes=None,
                     allowed_audio=frozenset()) -> StagedAttachment:
     """Snapshot a regular file once, before the next prompt can change cwd."""

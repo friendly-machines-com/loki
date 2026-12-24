@@ -203,18 +203,16 @@ class DialogCancellationTests(unittest.IsolatedAsyncioTestCase):
         return spec, run
 
     async def test_account_ctrl_c_at_each_stage_never_runs_action(self):
-        cases = [("/account", []), ("/account", answer("1")),
-                 ("/account", answer("1") + answer("1")),
-                 ("/account usage reset", [])]
-        for command, prior in cases:
-            with self.subTest(command=command, stage=prior):
+        cases = [("", []), ("", answer("1")), ("", answer("1") + answer("1")), ("usage reset", [])]
+        for argument, prior in cases:
+            with self.subTest(argument=argument, stage=prior):
                 spec, run = self.account_control()
                 inputs = KeyboardSession(prior + [terminals.KeyEvent("CTRL_C")])
                 with mock.patch.object(provider_controls, "available_controls", return_value=[spec]), \
                         mock.patch.object(provider_controls, "find_control", return_value=spec):
                     async with inputs:
                         await self.run_dialog(
-                            terminal_frontend.run_account_controls_async(command, inputs))
+                            terminal_frontend.run_account_controls_async(argument, inputs))
                         run.assert_not_awaited()
                         await self.assert_next_input(inputs)
 
@@ -228,6 +226,6 @@ class DialogCancellationTests(unittest.IsolatedAsyncioTestCase):
                         if command == "/thinking":
                             await terminal_frontend.run_thinking_picker_async(inputs)
                         else:
-                            await terminal_frontend.run_account_controls_async(command, inputs)
+                            await terminal_frontend.run_account_controls_async("", inputs)
                     self.assert_modal_released(inputs)
         run.assert_not_awaited()

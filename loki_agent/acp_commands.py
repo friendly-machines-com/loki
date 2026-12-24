@@ -32,91 +32,52 @@ class Outcome:
     refresh_config: bool = False
 
 
-# Model selection is native ACP configuration; commands also express atomic
-# thinking updates and numerical allowances that select widgets cannot.
-LOCAL_COMMANDS = [
-    ("status", "Show provider response status (--json, all, save)"),
-    ("account", "Live account data: usage and reset cards"),
-    ("compact", "Compact the active context; keep the original transcript"),
-    ("pwd", "Show the shell working directory"),
-    ("cd", "Change the shell working directory"),
-    ("image", "Stage a local image for the next prompt"),
-    ("audio", "Stage a local recording for the next prompt"),
-    ("thinking", "Choose effort, thinking mode, token allowance, or retention"),
-    ("trace", "Show or hide thinking: /trace thinking on|off"),
-]
-
-
 def advertised_commands() -> list:
     """The availableCommands list for available_commands_update."""
     commands = [
         {"name": name, "description": description}
-        for name, description in LOCAL_COMMANDS
+        for name, (description, _handler) in LOCAL_COMMANDS.items()
     ]
     commands.extend(skills.available(loki.LOKI_CONFIG_DIR))
     return commands
 
 
-_LOCAL_NAMES = frozenset(name for name, _description in LOCAL_COMMANDS)
-
-
 def parse(text: str):
-    """Return ``(name, argument)`` for a local command, else None."""
-    stripped = text.strip()
-    if not stripped.startswith("/"):
-        return None
-    compact = command_deliveries.compact_argument(stripped)
-    if compact is not None:
-        return "compact", compact
-    attachment = attachments.parse_command(text)
-    if attachment is not None:
-        return attachment
-    head, _separator, argument = stripped.partition(" ")
-    name = head[1:]
-    if name not in _LOCAL_NAMES:
-        return None
-    return name, argument.strip()
+    command = command_deliveries.slash_command(text)
+    return command if command is not None and command.name in LOCAL_COMMANDS else None
 
 
 async def run(text: str, session):
     """Run ordinary local commands; the worker claims argument-free /compact at admission."""
-    parsed = parse(text)
-    if parsed is None:
+    command = parse(text)
+    if command is None:
         return None
-    name, argument = parsed
-    if name == "compact":
+    _description, handler = LOCAL_COMMANDS[command.name]
+    if handler is None:
         raise ValueError("Usage: /compact")
-    if name in ["image", "audio"]:
-        return _stage(name, argument, session)
-    if name == "status" and argument == "save":
-        return await _status_save(argument, session)
-    handler = _HANDLERS[name]
-    return await handler(argument, session)
+    return await handler(command, session)
 
 
 def _control_context(session):
     return provider_controls.ControlContext(
-        config=loki.current_config(),
+        config=session.runtime_config,
         credential_authority=session.credential_authority,
         report=session.report,
     )
 
 
-async def _status(argument: str, session) -> Outcome:
+async def _status(command, session) -> Outcome:
     from . import response_headers
-    config = loki.current_config()
+    if command.argument == 'save':
+        await session.response_headers.save()
+        return Outcome(text="Response status saved (this runtime only).")
     return Outcome(text=response_headers.status_text(
-        config, session.response_headers, argument))
+        session.runtime_config, session.response_headers, command.argument))
 
 
-async def _status_save(argument: str, session) -> Outcome:
-    await session.response_headers.save()
-    return Outcome(text="Response status saved (this runtime only).")
-
-
-async def _account(argument: str, session) -> Outcome:
+async def _account(command, session) -> Outcome:
     context = _control_context(session)
-    tokens = argument.split()
+    tokens = command.argument.split()
     if not tokens:
         specs = provider_controls.available_controls(context)
         if not specs:
@@ -155,39 +116,45 @@ async def _account(argument: str, session) -> Outcome:
     return Outcome(text="\n".join(lines))
 
 
-async def _thinking(argument: str, session) -> Outcome:
-    return Outcome(text=loki.thinking_command(argument), refresh_config=True)
+async def _thinking(command, session) -> Outcome:
+    return Outcome(text=loki.thinking_command(command.argument), refresh_config=True)
 
 
-async def _trace(argument: str, session) -> Outcome:
-    return Outcome(text=loki.trace_command(argument), refresh_config=True)
+async def _trace(command, session) -> Outcome:
+    return Outcome(text=loki.trace_command(command.argument), refresh_config=True)
 
 
-async def _pwd(argument: str, session) -> Outcome:
-    return Outcome(text=f"cwd: {loki.current_shell_cwd()}")
+async def _pwd(command, session) -> Outcome:
+    return Outcome(text=f"cwd: {session.shell_cwd}")
 
 
-async def _cd(argument: str, session) -> Outcome:
-    return Outcome(text=f"cwd: {loki.change_shell_cwd_from_text(argument)}")
+async def _cd(command, session) -> Outcome:
+    return Outcome(text=f"cwd: {loki.change_shell_cwd_from_text(command.argument)}")
 
 
-def _stage(name, argument, session) -> Outcome:
+async def _stage(command, session) -> Outcome:
     try:
-        item = attachments.load_attachment(argument, name, base_dir=session.shell_cwd, allowed_audio=session.audio_formats)
+        item = attachments.load_attachment(command.argument, command.name, base_dir=session.shell_cwd, allowed_audio=session.audio_formats)
     except attachments.AttachmentError as error:
-        raise ValueError(f"{name}: {error}") from error
+        raise ValueError(f"{command.name}: {error}") from error
     return Outcome(
-        text=(f"Attached {name} for next prompt: {loki.display_path(item.path)} "
+        text=(f"Attached {command.name} for next prompt: {loki.display_path(item.path)} "
               f"({item.media_type}, {item.byte_size} bytes)"),
         attachment=item,
     )
 
 
-_HANDLERS = {
-    "thinking": _thinking,
-    "trace": _trace,
-    "status": _status,
-    "account": _account,
-    "pwd": _pwd,
-    "cd": _cd,
+# Advertise exactly the local commands the worker admits. /compact has no
+# ordinary prompt handler: the turn or idle owner runs it. Model selection
+# uses native ACP configuration; thinking commands also express token budgets.
+LOCAL_COMMANDS = {
+    'status': ('Show provider response status (--json, all, save)', _status),
+    'account': ('Live account data: usage and reset cards', _account),
+    'compact': ('Compact the active context; keep the original transcript', None),
+    'pwd': ('Show the shell working directory', _pwd),
+    'cd': ('Change the shell working directory', _cd),
+    'image': ('Stage a local image for the next prompt', _stage),
+    'audio': ('Stage a local recording for the next prompt', _stage),
+    'thinking': ('Choose effort, thinking mode, token allowance, or retention', _thinking),
+    'trace': ('Show or hide thinking: /trace thinking on|off', _trace),
 }

@@ -4445,7 +4445,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     worker.protocol_version = 2
                     worker._pending_media.append(image)
                     with (mock.patch.object(loki, 'prepare_prompt_text', new=run) if command == '!work' else
-                          mock.patch.dict(acp_commands._HANDLERS, account=run)):
+                          mock.patch.dict(acp_commands.LOCAL_COMMANDS, account=('test', run))):
                         await channel.request('session/prompt', self._params(command))
                         try:
                             await observe_fixture(entered.wait(), worker._prompt_task)

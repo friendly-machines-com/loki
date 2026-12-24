@@ -675,7 +675,7 @@ class McpToolLoopTests(unittest.IsolatedAsyncioTestCase):
             patch.start()
             self.addCleanup(patch.stop)
         with contextlib.redirect_stderr(io.StringIO()):
-            await terminal_frontend._run_mcp_command("/mcp connect docs", mock.Mock(cancel_event=asyncio.Event()))
+            await terminal_frontend._run_mcp_command("connect docs", mock.Mock(cancel_event=asyncio.Event()))
         self.alias = next(iter(self.session.mcp_connections.tool_entries()))
 
     def handle(self, message):

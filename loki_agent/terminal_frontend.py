@@ -22,7 +22,7 @@ from .arguments import USAGE, parse_cli_args, preflight as argument_preflight
 from . import diagnostics
 from .diagnostics import ERROR_COLOR, debug_json, exception_text
 from .jobs import ManualShellError
-from . import command_deliveries
+from .command_deliveries import ParsedCommand, account_arguments, slash_command, terminal_immediate
 from . import compactions
 from . import formats, google_subscriptions
 from .attachments import AttachmentError, load_attachment
@@ -220,8 +220,7 @@ def _immediate_account_read(argument: str):
     # not when the scheduled task first runs: a config change submitted
     # after this line must not redirect a read the user already sent.
     from . import provider_controls
-    tokens = [token for token in argument.split() if token != "--json"]
-    as_json = "--json" in argument.split()
+    tokens, as_json = account_arguments(argument)
     context = provider_controls.ControlContext(
         config=current_config(),
         credential_authority=current_session().credential_authority,
@@ -426,7 +425,7 @@ _IMMEDIATE_HANDLERS = {
 }
 
 
-def _dispatch_immediate(parsed: command_deliveries.ParsedCommand):
+def _dispatch_immediate(parsed: ParsedCommand):
     """Run one immediate command's handler; return its outcome.
 
     A None outcome means a sync handler already ran inline. Any other value
@@ -437,12 +436,13 @@ def _dispatch_immediate(parsed: command_deliveries.ParsedCommand):
         return _IMMEDIATE_HANDLERS[parsed.name](parsed.argument)
 
 
-def _submit_immediate(text: str) -> bool:
-    # Immediate commands are hypervisor monitor-plane interaction, not queued
-    # prompts: they run from the sole input owner even while inference, a
-    # tool, or a modal is busy, and their output never becomes conversation.
-    parsed = command_deliveries.terminal_immediate(text)
-    if parsed is None:
+def _submit_immediate(text: str, *, on_compact=None) -> bool:
+    # Startup modals have a reader but no selected conversation. Only the
+    # running session can accept a compaction request alongside the monitors.
+    parsed = slash_command(text)
+    if on_compact is not None and parsed is not None and parsed.name == 'compact':
+        return on_compact(text, parsed.argument)
+    if not terminal_immediate(parsed, _IMMEDIATE_HANDLERS):
         return False
     _echo_immediate(text)
     outcome = _dispatch_immediate(parsed)
@@ -725,10 +725,10 @@ def _report_mcp_cleanup_failure(server_id: str) -> None:
     current_session().report("Could not finish closing MCP stdio server:", server_id)
 
 
-async def _run_mcp_command(command_text, reader):
+async def _run_mcp_command(argument, reader):
     # Connect/disconnect are foreground actions, not monitor commands: a
     # catalog change must not interleave with a turn using its handlers.
-    arguments = command_text.split()[1:]
+    arguments = argument.split()
     connections = current_session().mcp_connections
     if arguments in [[], ["list"]]:
         lines = connections.status() if connections is not None else []
@@ -1100,10 +1100,10 @@ async def _numbered_choice_async(modal, header, rows, prompt):
             return rows[index - 1][0]
 
 
-async def _model_command(command, session):
+async def _model_command(argument, session):
     routes = current_session().routes
     policies = routes.source.selections
-    args = command.split()[1:]
+    args = argument.split()
     if args == ['status']:
         for purpose in policies:
             _print_text_line(f'{purpose}: ', routes.status(purpose, current_config()), multiline=False)
@@ -1281,10 +1281,10 @@ async def _confirm_account_action(modal, action, as_json):
     _write_control_result(await action.run(), as_json)
 
 
-async def run_account_controls_async(command_text, session):
+async def run_account_controls_async(argument, session):
     """Run account controls; modal Ctrl+C cancels without authorizing actions."""
     try:
-        return await _run_account_controls_async(command_text, session)
+        return await _run_account_controls_async(argument, session)
     except (ValueError, OSError, OverflowError, authentications.CredentialError) as error:
         diagnostic("/account:", exception_text(error))
     except KeyboardInterrupt:
@@ -1292,22 +1292,20 @@ async def run_account_controls_async(command_text, session):
         diagnostic("Cancelled.", severity="info")
 
 
-async def _run_account_controls_async(command_text, session):
+async def _run_account_controls_async(argument, session):
     """Dispatch the provider-dependent account-control entry point.
 
     The entry lists controls available for the active connection; an optional
     control id runs its read, and an optional action id performs one of the
     actions that read offered.  Nothing here runs implicitly.  The read-only
-    control form is normally delivered immediately (see _submit_immediate);
+    control form is delivered immediately (see _submit_immediate);
     the interactive forms -- the bare listing and confirmed actions -- are
     queued behind a running turn and take the reader only while a choice or
     confirmation is actually on screen.
     """
     from . import provider_controls
-    tokens = command_text.split()
-    rest = [token for token in tokens[1:] if token != "--json"]
-    as_json = "--json" in tokens[1:]
-    if len(rest) > 2:
+    rest, as_json = account_arguments(argument)
+    if rest and len(rest) != 2:
         diagnostic("usage: /account [CONTROL [ACTION]] [--json]")
         return
     context = provider_controls.ControlContext(
@@ -1340,18 +1338,7 @@ async def _run_account_controls_async(command_text, session):
                 return
             await _confirm_account_action(modal, action, as_json)
         return
-    if len(rest) == 1:
-        # The read-only form: modal-free, exactly like its immediate
-        # delivery. Reaching here means queue-fed input.
-        result = await _read_account_control(context, rest[0])
-        _write_control_result(result, as_json)
-        hint = _account_actions_hint(rest[0], result.actions)
-        if hint:
-            terminal.write_text(hint, multiline=True)
-            print()
-        return
-    chosen = rest[0]
-    action_id = rest[1]
+    chosen, action_id = rest
     result = await _read_account_control(context, chosen)
     _write_control_result(result, as_json)
     action = next(
@@ -1602,10 +1589,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
         session.reader.on_cancel = compact_requests.cancel_pending
         status_cleanup.callback(setattr, session.reader, "on_cancel", None)
 
-        def submit(text):
-            argument = command_deliveries.compact_argument(text)
-            if argument is None:
-                return _submit_immediate(text)
+        def request_compaction(text, argument):
             if argument:
                 diagnostic("Usage: /compact")
                 return True
@@ -1635,7 +1619,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
         # Normal and modal readers call the same synchronous intake before
         # queue/answer admission. It records intent only, never awaits the tool
         # batch which may itself be waiting for that modal answer.
-        session.on_submit = submit
+        session.on_submit = lambda text: _submit_immediate(text, on_compact=request_compaction)
         dummy_model_hint_shown = False
         # The first normal frame needs the selected provider and loaded history.
         # Startup modals retain the reader without enabling the normal producer.
@@ -1666,44 +1650,35 @@ async def async_main(args, configuration: settings.Settings) -> int:
             terminal.write_text(user_in, multiline=True)
             terminal.reset_colors_and_flags()
             print()
-            command_text = user_in.strip()
-            # Immediate commands never queue: the input owner consumed them
-            # before the FIFO (see _submit_immediate). Reaching this point
-            # means scripted or otherwise queue-fed input, so run the same
-            # handlers once and move on -- they must not start a turn.
-            parsed = command_deliveries.terminal_immediate(user_in)
-            if parsed is not None:
+            # Scripted or edited queue entries can bypass the keyboard's
+            # immediate dispatch. Use the same handlers without starting a turn.
+            parsed = slash_command(user_in)
+            if terminal_immediate(parsed, _IMMEDIATE_HANDLERS):
                 outcome = _dispatch_immediate(parsed)
                 if outcome is not None:
                     await _run_immediate(user_in, outcome)
                 continue
-            match command_text:
-                case '/quit':
+            match parsed:
+                case ParsedCommand('quit', ''):
                     break
-                case _ if command_deliveries.compact_argument(command_text) is not None:
-                    # Scripted/queue-fed input shares the same receipt/coalescing
-                    # path. Real keyboard controls were claimed before the FIFO.
-                    submit(command_text)
+                case ParsedCommand('compact', argument):
+                    request_compaction(user_in, argument)
                     continue
-                case _ if (command_text == '/account'
-                           or command_text.startswith('/account ')):
-                    # Only the interactive (queued) forms reach here; the
-                    # read-only form was claimed by the immediate dispatch
-                    # above.
-                    await run_account_controls_async(command_text, session)
+                case ParsedCommand('account', argument):
+                    await run_account_controls_async(argument, session)
                     continue
-                case _ if command_text == '/mcp' or command_text.startswith('/mcp '):
-                    await _run_mcp_command(command_text, session.reader)
+                case ParsedCommand('mcp', argument):
+                    await _run_mcp_command(argument, session.reader)
                     continue
-                case _ if command_text.split(maxsplit=1)[:1] == ['/model'] and command_text != '/model':
+                case ParsedCommand('model', argument) if argument:
                     try:
-                        await _model_command(command_text, session)
+                        await _model_command(argument, session)
                     except KeyboardInterrupt:
                         diagnostic('Model selection cancelled.', severity="info")
                     except (ValueError, OSError, authentications.CredentialError) as error:
                         diagnostic('Model selection:', error)
                     continue
-                case '/model':
+                case ParsedCommand('model'):
                     explicit_option = explicit_connection_option(_core.CREDENTIALS)
                     async with session.modal() as modal:
                         try:
@@ -1800,9 +1775,8 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     diagnostic("Selected model:", f"{current_model()!r}{via}", severity="info")
                     _report_unavailable_reasoning_preference()
                     continue
-                case _ if command_text == '/thinking' or command_text.startswith('/thinking '):
+                case ParsedCommand('thinking', argument):
                     try:
-                        argument = command_text[9:].strip()
                         text = (_core.thinking_command(argument) if argument
                                 else await run_thinking_picker_async(session))
                     except (ValueError, OSError) as error:
@@ -1813,30 +1787,29 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     else:
                         _print_text_line("", text, multiline=True)
                     continue
-                case _ if command_text == '/trace' or command_text.startswith('/trace '):
+                case ParsedCommand('trace', argument):
                     try:
-                        text = _core.trace_command(command_text[6:].strip())
+                        text = _core.trace_command(argument)
                     except (ValueError, OSError) as error:
                         diagnostic("/trace:", error)
                     else:
                         _print_text_line("", text, multiline=True)
                     continue
-                case _ if command_text == '/effort' or command_text.startswith('/effort '):
+                case ParsedCommand('effort'):
                     diagnostic("Use /thinking effort VALUE.", severity="warning")
                     continue
-                case '/pwd':
+                case ParsedCommand('pwd', ''):
                     _print_text_line("cwd: ", current_shell_cwd())
                     continue
-                case _ if command_text == '/cd' or command_text.startswith('/cd '):
+                case ParsedCommand('cd', argument):
                     try:
-                        cwd = change_shell_cwd_from_text(command_text[3:].strip())
+                        cwd = change_shell_cwd_from_text(argument)
                     except (ValueError, OSError) as error:
                         diagnostic("cd:", error)
                     else:
                         _print_text_line("cwd: ", cwd)
                     continue
-                case _ if (attachment := attachments.parse_command(user_in)) is not None:
-                    kind, path = attachment
+                case ParsedCommand('image' | 'audio' as kind, path):
                     try:
                         item = load_attachment(path, kind, base_dir=conversation.shell_cwd, allowed_audio=conversation.audio_formats)
                     except AttachmentError as error:
