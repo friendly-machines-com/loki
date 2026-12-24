@@ -459,7 +459,7 @@ class PtyUiTests(unittest.TestCase):
 
     def test_ctrl_c_stops_manual_command_before_the_next_turn(self):
         import shlex
-        from loki_agent import formats, paths, savefiles
+        from loki_agent import formats, savefiles
         from process_lifecycle_fixtures import observe_process_exit
 
         home = self.enterContext(tempfile.TemporaryDirectory())
@@ -467,11 +467,18 @@ class PtyUiTests(unittest.TestCase):
         env = child_environment(
             HOME=home, XDG_CONFIG_HOME=home, XDG_STATE_HOME=home, PATH=os.environ['PATH'], TERM='xterm',
             LOKI_PROVIDER='dummy', LOKI_API_BASE='http://dummy.invalid/v1', LOKI_DUMMY_REPLY='next reply')
-        handle = pty_backend.spawn_pty(loki_command(), env=env, cwd=workspace)
-        self.addCleanup(handle.close)
-        self.addCleanup(handle.terminate)
-        output = bytearray()
-        _read_until(handle, output, 'User: !')
+        with tempfile.NamedTemporaryFile(mode='w', dir=workspace, delete=False) as log:
+            log.write(savefiles.serialize_chat_log([], [], {}))
+
+        def start():
+            handle = pty_backend.spawn_pty(['./loki.py', '--shell-cwd', workspace, '-r', log.name], env=env)
+            self.addCleanup(handle.close)
+            self.addCleanup(handle.terminate)
+            output = bytearray()
+            _read_until(handle, output, 'User: !')
+            return handle, output
+
+        handle, output = start()
         # The command reports its PID only after writing stdout. Observe that
         # process before interrupting it, not a prompt redraw or a fixed delay.
         with tempfile.NamedTemporaryFile(dir=workspace) as ready:
@@ -491,10 +498,17 @@ class PtyUiTests(unittest.TestCase):
         code, captured = _read_to_exit(handle, output)
         self.assertEqual(code, 0, captured)
         self.assertEqual(captured.count(b'next reply'), 1)
-        log, = savefiles.chat_log_entries(paths.chat_log_dir_for(workspace))
-        events = savefiles.read_chat_log_snapshot(log.path).events
+        events = savefiles.read_chat_log_snapshot(log.name).events
         self.assertEqual(formats.user_prompt_history(events), ['next prompt'])
         self.assertNotIn('private-result', str(events))
+
+        resumed, replay = start()
+        resumed.write(b'\x7f/quit\r')
+        code, captured = _read_to_exit(resumed, replay)
+        self.assertEqual(code, 0, captured)
+        self.assertIn(b'next prompt', captured)
+        self.assertIn(b'next reply', captured)
+        self.assertNotIn(b'private-result', captured)
 
     def test_expired_login_ends_only_the_turn_and_quit_reaps_each_session(self):
         import asyncio
