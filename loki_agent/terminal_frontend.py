@@ -1375,6 +1375,19 @@ async def _run_account_controls_async(command_text, session):
         await _confirm_account_action(modal, action, as_json)
 
 
+def _autosave_conversation():
+    # Resume, model selection and turn completion already changed the live
+    # conversation. A failed write leaves it dirty for the next save, not for
+    # replaying work. Progress saves still stop dispatch; shutdown still needs
+    # the original exception to signal that the last save failed.
+    try:
+        save_chat_log()
+    except (OSError, ValueError) as error:
+        diagnostic('Conversation not saved:', error)
+        return error
+    return None
+
+
 async def async_main(args, configuration: settings.Settings) -> int:
     try:
         options, args = parse_cli_args(args)
@@ -1570,16 +1583,16 @@ async def async_main(args, configuration: settings.Settings) -> int:
             if config is not None and 'main' in routes.choices and 'connection' not in saved_state:
                 set_session_connection(active_connection_descriptor())
                 _core.remember_routes()
-                save_chat_log()
+                _autosave_conversation()
             if discard_saved_connection:
                 current_session().session_state.pop("connection", None)
                 mark_chat_log_dirty()
-                save_chat_log()
+                _autosave_conversation()
             elif (refreshed_descriptor is not None
                     and refreshed_descriptor.to_dict()
                     != saved_state.get("connection")):
                 set_session_connection(refreshed_descriptor)
-                save_chat_log()
+                _autosave_conversation()
             _ResumeTranscriptPresenter(
                 current_model() or "Assistant", ui_settings=ui_settings,
             ).write(current_transcript())
@@ -1748,7 +1761,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                                     descriptor = active_connection_descriptor()
                                     if descriptor is not None:
                                         set_session_connection(descriptor)
-                                    save_chat_log()
+                                    _autosave_conversation()
                                     diagnostic("Selected model:", f"{selected_label!r}{selected_via}", severity="info")
                                     _report_unavailable_reasoning_preference()
                                     continue
@@ -1793,7 +1806,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     descriptor = active_connection_descriptor()
                     if descriptor is not None:
                         set_session_connection(descriptor)
-                    save_chat_log()
+                    _autosave_conversation()
                     diagnostic("Selected model:", f"{current_model()!r}{via}", severity="info")
                     _report_unavailable_reasoning_preference()
                     continue
@@ -1917,7 +1930,10 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     try:
                         # Attempt to persist the transcript before notifying hooks.
                         _core.settle_interrupted_tools()
-                        save_chat_log()
+                        save_error = _autosave_conversation()
+                        if save_error is not None and turn_events is not None:
+                            # Keep an earlier turn failure as the primary reason.
+                            turn_events.append({'type': 'transcript_error', 'error': save_error})
                     finally:
                         if turn_events is not None:
                             await _core.run_turn_end_hooks_async(

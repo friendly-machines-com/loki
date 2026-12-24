@@ -117,6 +117,65 @@ class ScriptedInputSession:
         raise AssertionError(f"unexpected real modal prompt: {prompt!r}")
 
 
+class TerminalSaveFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unsaved_turn_stops_tools_but_not_the_terminal_or_the_next_save(self):
+        for recover in [False, True]:
+            with self.subTest(recover=recover), tempfile.TemporaryDirectory() as root:
+                with tempfile.NamedTemporaryFile(dir=root) as log:
+                    path = log.name
+                session = loki.Session(job_manager=types.SimpleNamespace(on_change=None))
+                self.addCleanup(session.response_headers.close)
+                keyboard = ScriptedInputSession(['first', 'second', None])
+                pipeline = tool_runtime.ToolHookPipeline()
+                pipeline.turn_end_hooks.append(object())
+                pipeline.finish_turn = mock.AsyncMock()
+                write = file_operations.atomic_write_text
+                prompts = []
+
+                def save(*args, **kwargs):
+                    if not recover or len(prompts) == 1:
+                        raise OSError('disk full')
+                    return write(*args, **kwargs)
+
+                async def completion(items, **kwargs):
+                    prompts.append(formats.item_text(items[-1]))
+                    if len(prompts) == 1:
+                        answer = formats.tool_call_item('not-run', 'TodoRead', {})
+                    else:
+                        self.assertTrue(session.chat_log_dirty)
+                        answer = formats.message_item('assistant', 'second answer')
+                    return formats.DecodedTurn([answer], {'protocol': protocols.OPENAI_CHAT})
+
+                with (
+                    mock.patch.object(loki, '_DEFAULT_SESSION', session),
+                    mock.patch.object(loki, 'CREDENTIALS', CredentialStore({})),
+                    mock.patch.object(loki, 'TOOL_HOOK_PIPELINE', pipeline),
+                    mock.patch.object(loki, 'async_chat_completion', new=completion),
+                    mock.patch.object(loki, 'execute_tool_call_async') as execute,
+                    mock.patch.object(file_operations, 'atomic_write_text', new=save),
+                    mock.patch.object(terminal_frontend, 'input_session', return_value=keyboard),
+                    mock.patch.object(terminals, 'open_terminal_stdin'),
+                    mock.patch.object(terminal_frontend, 'restore_output_area_after_input'),
+                    mock.patch.object(terminal_frontend, '_redraw_status'),
+                    mock.patch.object(terminal_frontend, 'new_chat_log_path', return_value=path),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                    contextlib.redirect_stderr(io.StringIO()) as errors,
+                ):
+                    self.assertEqual(await terminal_frontend.async_main([], settings.Settings()), 0)
+                self.assertEqual(prompts, ['first', 'second'])
+                execute.assert_not_awaited()
+                self.assertIn('disk full', output.getvalue() + errors.getvalue())
+                notices = [call.args[0] for call in pipeline.finish_turn.await_args_list]
+                self.assertEqual([notice['reason'] for notice in notices], ['error', 'completed' if recover else 'error'])
+                self.assertIn('disk full', notices[0]['error_message'])
+                self.assertFalse(terminal_frontend._terminal_activity.turn_running)
+                self.assertEqual(session.chat_log_dirty, not recover)
+                self.assertEqual(formats.user_prompt_history(session.transcript_items), prompts)
+                self.assertEqual(formats.pending_tool_calls(session.transcript_items), [])
+                if recover:
+                    self.assertEqual(savefiles.read_chat_log_snapshot(path).events, session.transcript_items)
+
+
 class TerminalBangFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_bang_shows_output_but_only_the_next_prompt_reaches_the_model(self):
         keyboard = ScriptedInputSession(['!work', 'next prompt', None])
