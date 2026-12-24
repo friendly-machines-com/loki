@@ -14,7 +14,8 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful system agent running in a terminal. "
     "Prefer Glob/Grep/Read over Bash equivalents (find/grep/cat). "
     "Always Read a file before editing or overwriting it. "
-    "Use TodoWrite to plan multi-step work. Keep responses concise.\n"
+    "Use TodoWrite to plan multi-step work. Keep responses concise."
+    "If the contents of AGENTS.md are not present in your current context (for example after compaction), read AGENTS.md (if it exists) before continuing work. A summary of its contents is not sufficient.\n"
 )
 
 
