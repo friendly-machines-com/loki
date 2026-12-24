@@ -156,6 +156,10 @@ class Routes:
     def fallback(self, purpose, main):
         """Try the next distinct route, without disturbing a running request."""
         owner = self.owner(purpose)
+        # A helper may inherit main's current choice but never advance it.
+        # Check each owner: a duplicate can lead here through a shared helper.
+        if purpose != 'main' and owner == self.owner('main'):
+            return None
         current = self.choices.get(owner)
         if current is None or owner in self.pins:
             return None
@@ -164,10 +168,11 @@ class Routes:
         # Distinct local names may describe the same request. Include the
         # exhausted prefixes before any live reference in this chain.
         prefix = []
-        while purpose != owner:
-            parent = self.source.selections[purpose]
+        ancestor = purpose
+        while ancestor != owner:
+            parent = self.source.selections[ancestor]
             prefix.extend(parent.candidates)
-            purpose = parent.fallback
+            ancestor = parent.fallback
         start = policy.candidates.index(current) + 1
         prefix.extend(policy.candidates[:start])
         previous = [staged.config(name) for name in prefix if staged.available(name)]
@@ -183,6 +188,10 @@ class Routes:
                 return None
             if target not in previous:
                 return staged
+            # Only the first choice at the next owner repeated. Keep the
+            # original purpose so its exhausted prefix still counts. Each
+            # step follows another edge in the validated acyclic policy.
+            return staged.fallback(purpose, main)
         return None
 
     def snapshot(self):

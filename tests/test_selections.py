@@ -96,6 +96,48 @@ class SelectionTests(unittest.TestCase):
         changed = selected.fallback('main', selected.effective_config('main'))
         self.assertIsNone(changed.fallback('main', changed.effective_config('main')))
 
+    def test_fallback_skips_a_repeat_at_the_start_of_another_policy(self):
+        selected = routes(POLICY.partition('[selection.main]')[0] + '''[selection.main]
+        candidate.0 = first
+        fallback = auxiliary
+        [selection.auxiliary]
+        candidate.0 = locked
+        candidate.1 = first
+        candidate.2 = next
+        ''')
+        main = selected.effective_config('main')
+        changed = selected.fallback('main', main)
+        self.assertEqual(changed.effective_config('main').model, 'two')
+        self.assertIsNone(changed.fallback('main', changed.effective_config('main')))
+        self.assertEqual(selected.choices, {'main': 'first'})
+        resumed = selections.Routes(selected.source)
+        resumed.restore({'model_selections': changed.snapshot()})
+        self.assertEqual(resumed.owner('main'), 'auxiliary')
+        self.assertIs(resumed.effective_config('main'), resumed.effective_config('auxiliary'))
+
+        selected.select('auxiliary', 'first', main)
+        self.assertIsNone(selected.fallback('main', main))
+
+    def test_helper_skips_aliases_across_policies_but_cannot_advance_main(self):
+        selected = routes()
+        selected.source.named_connections['alias'] = selected.source.named_connections['first']
+        policies = selected.source.selections
+        policies['webfetch'] = settings.SelectionPolicy(['first'], fallback='explore')
+        policies['explore'] = settings.SelectionPolicy(['alias'], fallback='auxiliary')
+        policies['auxiliary'] = settings.SelectionPolicy(['first', 'next'])
+        main = selected.effective_config('main')
+        selected.effective_config('webfetch', main)
+        changed = selected.fallback('webfetch', main)
+        self.assertEqual(changed.effective_config('webfetch', main).model, 'two')
+        self.assertIs(changed.effective_config('main'), main)
+
+        policies['main'] = settings.SelectionPolicy(fallback='auxiliary')
+        shared = selections.Routes(selected.source)
+        main = shared.effective_config('main')
+        shared.effective_config('webfetch', main)
+        self.assertIsNone(shared.fallback('webfetch', main))
+        self.assertIs(shared.effective_config('main'), main)
+
     def test_resume_main_after_adding_helper_checks_saved_destination(self):
         original = routes(POLICY.split('[selection.auxiliary]')[0])
         descriptor = connections.connection_descriptor_from_config(original.effective_config('main'))

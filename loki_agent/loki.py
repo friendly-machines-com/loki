@@ -2570,9 +2570,7 @@ def _recovery_options(purpose, routes, config, *, can_switch):
     facts = {'purpose': purpose, 'connection': routes.choices.get(owner),
              'model': config.model if config else None,
              'provider': config.chat_provider.provider_id if config else None}
-    # A helper cannot switch an in-flight main turn, even indirectly when
-    # both inherit the same target. Only the settled main loop can do that.
-    if not can_switch or (purpose != 'main' and owner == routes.owner('main')):
+    if not can_switch:
         return facts, None
     return facts, routes.fallback(purpose, current_config())
 
