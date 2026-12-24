@@ -118,6 +118,39 @@ class ScriptedInputSession:
 
 
 class TerminalBangFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_bang_shows_output_but_only_the_next_prompt_reaches_the_model(self):
+        keyboard = ScriptedInputSession(['!work', 'next prompt', None])
+        keyboard.reader.cancel_event.set()  # An earlier interrupt must not cancel work.
+
+        async def shell(command, *, cwd, cancel_event):
+            self.assertFalse(keyboard.reader.cancel_event.is_set())
+            keyboard.reader.cancel_event.set()
+            self.assertTrue(cancel_event.is_set())
+            return 'status: cancelled\n[stdout]\npartial result'
+
+        manager = types.SimpleNamespace(on_change=None, run_manual_shell=shell)
+        session = loki.Session(job_manager=manager)
+        self.addCleanup(session.response_headers.close)
+        with (
+            mock.patch.object(loki, '_DEFAULT_SESSION', session),
+            mock.patch.object(loki, 'CREDENTIALS', CredentialStore({})),
+            mock.patch.object(terminal_frontend, 'input_session', return_value=keyboard),
+            mock.patch.object(terminals, 'open_terminal_stdin'),
+            mock.patch.object(terminal_frontend, 'restore_output_area_after_input'),
+            mock.patch.object(terminal_frontend, '_redraw_status'),
+            mock.patch.object(terminal_frontend, 'new_chat_log_path'),
+            mock.patch.object(terminal_frontend, 'new_chat_log'),
+            mock.patch.object(terminal_frontend, 'run_terminal_turn_async') as turn,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(await terminal_frontend.async_main([], settings.Settings()), 0)
+        self.assertIn('partial result', output.getvalue())
+        turn.assert_awaited_once()
+        self.assertFalse(turn.await_args.kwargs['cancel_check']())
+        self.assertEqual([formats.item_text(item) for item in session.transcript_items
+                          if item.get('role') == 'user'], ['next prompt'])
+
     async def _bang_with_failed_inference(self, *, context_exhausted):
         from test_http_client import FakeConnector
 

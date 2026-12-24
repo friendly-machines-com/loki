@@ -1848,20 +1848,23 @@ async def async_main(args, configuration: settings.Settings) -> int:
                                f"{display_path(item.path)} ({item.media_type}, {item.byte_size} bytes)", severity="info")
                     continue
                 case _:
+                    # A manual command and the model request that follows it
+                    # share one interrupt. Clear only the previous turn's Ctrl+C.
+                    session.reader.cancel_event.clear()
                     if command_text.startswith('!'):  # direct command execution
                         cmd = user_in[1:].strip()
                         diagnostic("Running local command:", cmd, severity="info")
                         try:
-                            cmd_output = await run_bang_async(cmd)
+                            cmd_output = await run_bang_async(cmd, cancel_event=session.reader.cancel_event)
                         except ManualShellError as error:
                             diagnostic("Local command:", error)
                             continue
                         terminal.write_text(cmd_output, multiline=True)
                         print()
+                        if session.reader.cancel_event.is_set():
+                            continue
                         # Morph the user input so the AI sees exactly what you did and the result
                         user_in = f"I ran the local command `{cmd}`.\nOutput:\n```\n{cmd_output}\n```"
-                    else:
-                        pass
 
             if current_config() is None:
                 sys.stdout.flush()
@@ -1894,9 +1897,6 @@ async def async_main(args, configuration: settings.Settings) -> int:
             turn_error = None
             _terminal_activity.set_turn_running(True)
             try:
-                # Ctrl+C is a per-turn request. A Ctrl+C used to cancel an
-                # earlier prompt or turn must not poison the next model call.
-                session.reader.cancel_event.clear()
                 turn_text = await run_terminal_turn_async(
                     current_transcript(),
                     cancel_check=session.reader.cancel_event.is_set,
