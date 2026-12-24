@@ -67,10 +67,10 @@ _LOCAL_NAMES = frozenset(name for name, _description in LOCAL_COMMANDS)
 
 def parse(text: str):
     """Return ``(name, argument)`` for a local command, else None."""
+    command = command_deliveries.shell_command(text)
+    if command is not None:
+        return "!", command
     stripped = text.strip()
-    if stripped.startswith("!"):
-        body = stripped[1:].strip()
-        return ("!", body) if body else None
     if not stripped.startswith("/"):
         return None
     compact = command_deliveries.compact_argument(stripped)
@@ -196,12 +196,7 @@ def _stage(name, argument, session) -> Outcome:
 
 async def _bang(command: str, cancel_event=None) -> Outcome:
     output = await loki.run_bang_async(command, cancel_event=cancel_event)
-    return Outcome(
-        text=output,
-        model_text=(
-            f"I ran the local command `{command}`.\n"
-            f"Output:\n```\n{output}\n```"),
-    )
+    return Outcome(text=output, model_text=command_deliveries.shell_prompt(command, output))
 
 
 _HANDLERS = {

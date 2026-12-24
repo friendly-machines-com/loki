@@ -1864,8 +1864,8 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     # A manual command and the model request that follows it
                     # share one interrupt. Clear only the previous turn's Ctrl+C.
                     session.reader.cancel_event.clear()
-                    if command_text.startswith('!'):  # direct command execution
-                        cmd = user_in[1:].strip()
+                    cmd = command_deliveries.shell_command(user_in)
+                    if cmd is not None:
                         diagnostic("Running local command:", cmd, severity="info")
                         try:
                             cmd_output = await run_bang_async(cmd, cancel_event=session.reader.cancel_event)
@@ -1876,8 +1876,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                         print()
                         if session.reader.cancel_event.is_set():
                             continue
-                        # Morph the user input so the AI sees exactly what you did and the result
-                        user_in = f"I ran the local command `{cmd}`.\nOutput:\n```\n{cmd_output}\n```"
+                        user_in = command_deliveries.shell_prompt(cmd, cmd_output)
 
             if current_config() is None:
                 sys.stdout.flush()

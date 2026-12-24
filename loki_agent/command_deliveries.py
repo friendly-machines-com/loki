@@ -1,4 +1,4 @@
-"""Which slash commands bypass the prompt queue: the hypervisor monitor plane.
+"""Shared command grammar and terminal commands that bypass the prompt queue.
 
 Immediate commands answer from monitor-plane state only. They never enter the
 transcript, the model context, or a turn, and their output is rendered by the
@@ -21,6 +21,24 @@ from typing import Callable
 
 PROMPT = "prompt"
 IMMEDIATE = "immediate"
+
+
+def shell_command(text: str) -> str | None:
+    """Extract the command at the same prefix the terminal and ACP recognize.
+
+    This is foreground input, not an immediate slash command. Remove just one
+    marker after leading whitespace. A bare ! is ordinary prompt text.
+    """
+    stripped = text.strip()
+    if not stripped.startswith('!'):
+        return None
+    return stripped[1:].strip() or None
+
+
+def shell_prompt(command: str, output: str) -> str:
+    # Both frontends must describe the actual shell argument, not strip the
+    # marker a second time from the original submission or the command itself.
+    return f"I ran the local command `{command}`.\nOutput:\n```\n{output}\n```"
 
 
 def compact_argument(text: str) -> str | None:

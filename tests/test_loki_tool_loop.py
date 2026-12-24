@@ -177,6 +177,41 @@ class TerminalSaveFailureTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TerminalBangFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_and_acp_run_and_report_the_same_command(self):
+        from loki_agent import acp_commands
+
+        lines = ['!printf ok', '  !printf ok', '\t !  printf "a  b"\n!false  ', '!!literal', '  !  ', 'plain !text']
+        expected = ['printf ok', 'printf ok', 'printf "a  b"\n!false', '!literal']
+        shell = mock.AsyncMock(return_value='output')
+        manager = types.SimpleNamespace(on_change=None, run_manual_shell=shell)
+        session = loki.Session(job_manager=manager)
+        self.addCleanup(session.response_headers.close)
+        keyboard = ScriptedInputSession([*lines, None])
+        with (
+            mock.patch.object(loki, '_DEFAULT_SESSION', session),
+            mock.patch.object(loki, 'CREDENTIALS', CredentialStore({})),
+            mock.patch.object(terminal_frontend, 'input_session', return_value=keyboard),
+            mock.patch.object(terminals, 'open_terminal_stdin'),
+            mock.patch.object(terminal_frontend, 'restore_output_area_after_input'),
+            mock.patch.object(terminal_frontend, '_redraw_status'),
+            mock.patch.object(terminal_frontend, 'new_chat_log_path'),
+            mock.patch.object(terminal_frontend, 'new_chat_log'),
+            mock.patch.object(terminal_frontend, 'run_terminal_turn_async'),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(await terminal_frontend.async_main([], settings.Settings()), 0)
+            self.assertEqual([call.args[0] for call in shell.await_args_list], expected)
+            shell.reset_mock()
+            prompts = []
+            for line in lines:
+                outcome = await acp_commands.run(line, session, cancel_event=asyncio.Event())
+                prompts.append(outcome.model_text if outcome else line)
+            self.assertEqual([call.args[0] for call in shell.await_args_list], expected)
+            self.assertEqual([formats.item_text(item) for item in session.transcript_items
+                              if item.get('role') == 'user'], prompts)
+            self.assertEqual(prompts[-2:], lines[-2:])
+
     async def test_cancelled_bang_shows_output_but_only_the_next_prompt_reaches_the_model(self):
         keyboard = ScriptedInputSession(['!work', 'next prompt', None])
         keyboard.reader.cancel_event.set()  # An earlier interrupt must not cancel work.
