@@ -17,24 +17,19 @@ its settled turn/idle owner, never monitor text spliced into a live stream.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from . import attachments, command_deliveries, loki, provider_controls, skills
 
 
+@dataclass(slots=True)
 class Outcome:
-    """What one command produced.
+    """Local commands update the client or stage a file, never supply model input."""
 
-    Failures propagate to the prompt owner, never as successful command text.
-    ``text`` is streamed to the client.  ``model_text`` replaces the prompt
-    text and runs a normal turn (used by ``!command``). ``attachment`` is
-    staged for the next prompt.
-    """
-
-    __slots__ = ["text", "model_text", "attachment"]
-
-    def __init__(self, text=None, model_text=None, attachment=None):
-        self.text = text
-        self.model_text = model_text
-        self.attachment = attachment
+    text: str
+    attachment: attachments.StagedAttachment | None = None
+    # The worker must send the native preference update before the text reply.
+    refresh_config: bool = False
 
 
 # Model selection is native ACP configuration; commands also express atomic
@@ -67,9 +62,6 @@ _LOCAL_NAMES = frozenset(name for name, _description in LOCAL_COMMANDS)
 
 def parse(text: str):
     """Return ``(name, argument)`` for a local command, else None."""
-    command = command_deliveries.shell_command(text)
-    if command is not None:
-        return "!", command
     stripped = text.strip()
     if not stripped.startswith("/"):
         return None
@@ -86,14 +78,14 @@ def parse(text: str):
     return name, argument.strip()
 
 
-async def run(text: str, session, *, cancel_event=None):
-    """Run ordinary local commands; the worker owns /compact admission and execution."""
+async def run(text: str, session):
+    """Run ordinary local commands; the worker claims argument-free /compact at admission."""
     parsed = parse(text)
-    if parsed is None or parsed[0] == "compact":
+    if parsed is None:
         return None
     name, argument = parsed
-    if name == "!":
-        return await _bang(argument, cancel_event)
+    if name == "compact":
+        raise ValueError("Usage: /compact")
     if name in ["image", "audio"]:
         return _stage(name, argument, session)
     if name == "status" and argument == "save":
@@ -164,11 +156,11 @@ async def _account(argument: str, session) -> Outcome:
 
 
 async def _thinking(argument: str, session) -> Outcome:
-    return Outcome(text=loki.thinking_command(argument))
+    return Outcome(text=loki.thinking_command(argument), refresh_config=True)
 
 
 async def _trace(argument: str, session) -> Outcome:
-    return Outcome(text=loki.trace_command(argument))
+    return Outcome(text=loki.trace_command(argument), refresh_config=True)
 
 
 async def _pwd(argument: str, session) -> Outcome:
@@ -192,11 +184,6 @@ def _stage(name, argument, session) -> Outcome:
               f"({item.media_type}, {item.byte_size} bytes)"),
         attachment=item,
     )
-
-
-async def _bang(command: str, cancel_event=None) -> Outcome:
-    output = await loki.run_bang_async(command, cancel_event=cancel_event)
-    return Outcome(text=output, model_text=command_deliveries.shell_prompt(command, output))
 
 
 _HANDLERS = {

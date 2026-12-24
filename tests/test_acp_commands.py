@@ -27,9 +27,9 @@ class ParseTests(unittest.TestCase):
         # Skills are advertised, then handled by the model's Skill tool.
         self.assertIsNone(acp_commands.parse("/pua do the thing"))
 
-    def test_bang_without_a_command_is_not_a_command(self):
+    def test_shell_input_is_a_turn_not_a_local_shortcut(self):
         self.assertIsNone(acp_commands.parse("!"))
-        self.assertEqual(acp_commands.parse("!ls"), ("!", "ls"))
+        self.assertIsNone(acp_commands.parse("!ls"))
 
 
 class AdvertisementTests(unittest.TestCase):

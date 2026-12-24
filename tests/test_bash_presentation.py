@@ -477,10 +477,29 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("stdout-secret", output)
         self.assertIn("stderr-message", output)
 
+    async def test_shell_preview_is_not_authority_to_send_output(self):
+        for status, cancel, eligible in [('cancelled', False, False), ('completed', True, False), ('completed', False, True)]:
+            with self.subTest(status=status, cancel=cancel):
+                event = asyncio.Event()
+                shown = []
+
+                def display(text):
+                    shown.append(text)
+                    if cancel:
+                        event.set()
+
+                # The command can print arbitrary text, even a fake status.
+                with mock.patch.object(self.manager, 'run_manual_shell', return_value=(status, 'status: cancelled')):
+                    prompt = await loki.prepare_prompt_text('!test', cancel_event=event, show_output=display)
+                self.assertEqual(shown, ['status: cancelled'])
+                self.assertEqual(prompt is not None, eligible)
+        prompt = await loki.prepare_prompt_text('!exit 7', cancel_event=asyncio.Event(), show_output=shown.append)
+        self.assertIn('status: completed\nexit_code: 7', prompt)
+
     async def test_bang_failure_before_job_registration_has_no_log_hint(self):
         with mock.patch.object(loki, 'current_job_manager', side_effect=OSError('job storage unavailable')):
             with self.assertRaisesRegex(job_runtime.ManualShellError, 'Could not run command: job storage unavailable') as raised:
-                await loki.run_bang_async('printf not-run')
+                await loki.prepare_prompt_text('!printf not-run', cancel_event=asyncio.Event(), show_output=self.fail)
         self.assertNotIn('job_id:', str(raised.exception))
         self.assertEqual(self.manager.jobs, {})
 
@@ -511,7 +530,7 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
               mock.patch.object(job_runtime.os, 'fstat', side_effect=identity),
               mock.patch.object(self.manager, '_create_exec', launch)):
             with self.assertRaisesRegex(job_runtime.ManualShellError, r'Could not verify stderr\.log') as raised:
-                await loki.run_bang_async('printf not-run')
+                await loki.prepare_prompt_text('!printf not-run', cancel_event=asyncio.Event(), show_output=self.fail)
 
         launch.assert_not_awaited()
         self.assertEqual(len(readers), 2)
@@ -528,11 +547,10 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b'launch failed', saved.read())
 
     async def test_bang_preview_failure_reports_completed_job_and_logs(self):
-        from loki_agent import acp_commands
 
         with mock.patch.object(process_outputs, 'tail_previews', side_effect=OSError('preview read failed')) as read:
             with self.assertRaises(job_runtime.ManualShellError) as raised:
-                await acp_commands.run('!printf saved-output', self.session)
+                await loki.prepare_prompt_text('!printf saved-output', cancel_event=asyncio.Event(), show_output=self.fail)
 
         job = next(iter(self.manager.jobs.values()))
         text = str(raised.exception)
@@ -546,7 +564,6 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bang_previews_keep_separate_tails_and_log_paths_in_both_frontends(self):
         from shlex import quote
-        from loki_agent import acp_commands
         from test_loki_tool_loop import ScriptedInputSession
 
         limit = 128
@@ -599,10 +616,11 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(tool_contracts, 'BASH_MAX_OUTPUT_CHARS', limit):
             for command, case in zip(commands, cases):
-                with self.subTest(frontend='ACP', clipped=case[2:]):
-                    outcome = await acp_commands.run(command, self.session)
-                    preview = outcome.text
-                    self.assertTrue(outcome.model_text.endswith(f'\nOutput:\n```\n{preview}\n```'))
+                with self.subTest(command=command):
+                    shown = []
+                    prompt = await loki.prepare_prompt_text(command, cancel_event=asyncio.Event(), show_output=shown.append)
+                    preview, = shown
+                    self.assertTrue(prompt.endswith(f'\nOutput:\n```\n{preview}\n```'))
                     check(preview, list(self.manager.jobs.values())[-1], case)
 
             config = self.session.runtime_config

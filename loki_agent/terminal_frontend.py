@@ -80,7 +80,6 @@ from .loki import (
     record_agent_mode_instruction,
     reinstall_provider,
     resolve_chat_log_path,
-    run_bang_async,
     run_tool_loop_async,
     save_chat_log,
     set_session_connection,
@@ -1864,19 +1863,16 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     # A manual command and the model request that follows it
                     # share one interrupt. Clear only the previous turn's Ctrl+C.
                     session.reader.cancel_event.clear()
-                    cmd = command_deliveries.shell_command(user_in)
-                    if cmd is not None:
-                        diagnostic("Running local command:", cmd, severity="info")
-                        try:
-                            cmd_output = await run_bang_async(cmd, cancel_event=session.reader.cancel_event)
-                        except ManualShellError as error:
-                            diagnostic("Local command:", error)
-                            continue
-                        terminal.write_text(cmd_output, multiline=True)
-                        print()
-                        if session.reader.cancel_event.is_set():
-                            continue
-                        user_in = command_deliveries.shell_prompt(cmd, cmd_output)
+                    try:
+                        user_in = await _core.prepare_prompt_text(
+                            user_in, cancel_event=session.reader.cancel_event,
+                            on_command=lambda cmd: diagnostic("Running local command:", cmd, severity="info"),
+                            show_output=lambda text: _print_text_line("", text, multiline=True))
+                    except ManualShellError as error:
+                        diagnostic("Local command:", error)
+                        continue
+                    if user_in is None:
+                        continue
 
             if current_config() is None:
                 sys.stdout.flush()

@@ -4189,7 +4189,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(worker.close)
         worker._pending_open = acp_worker.PendingSessionOpen(None, acp_worker._UNCHANGED, 'session/new')
         worker.cancel_event.set()
-        with mock.patch.object(acp_worker.acp_commands, 'run', new=mock.AsyncMock()) as command:
+        with mock.patch.object(acp_worker.loki, 'prepare_prompt_text') as command:
             await worker.handle(acps.request(1, 'session/prompt', {
                 'sessionId': 's', 'prompt': [{'type': 'text', 'text': '!must-not-run'}]}), concurrent=True)
             self.assertIsNone(worker._prompt_task)
@@ -4431,10 +4431,10 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 entered, release = asyncio.Event(), asyncio.Event()
                 sent = []
 
-                async def run(text, session, **kwargs):
+                async def run(text, *args, **kwargs):
                     entered.set()
                     await release.wait()
-                    return acp_commands.Outcome(model_text='shell output' if text == '!work' else None)
+                    return 'shell output' if text == '!work' else acp_commands.Outcome(text='done')
 
                 async def completion(items, **kwargs):
                     sent.append(items[-1]['content'])
@@ -4444,7 +4444,8 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     worker = channel.process.worker
                     worker.protocol_version = 2
                     worker._pending_media.append(image)
-                    with mock.patch.object(acp_commands, 'run', new=run):
+                    with (mock.patch.object(loki, 'prepare_prompt_text', new=run) if command == '!work' else
+                          mock.patch.dict(acp_commands._HANDLERS, account=run)):
                         await channel.request('session/prompt', self._params(command))
                         try:
                             await observe_fixture(entered.wait(), worker._prompt_task)
@@ -4594,7 +4595,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
         for cancel in [False, True]:
             with self.subTest(cancel=cancel), tempfile.TemporaryDirectory() as root, \
-                    mock.patch.object(loki, 'run_bang_async') as bang:
+                    mock.patch.object(loki.jobs.JobManager, 'run_manual_shell') as bang:
                 entered, release = asyncio.Event(), asyncio.Event()
                 model_inputs = []
                 resource = {'type': 'resource_link', 'name': 'attachment', 'uri': 'file:///example'}
@@ -4665,7 +4666,8 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
         completion = mock.AsyncMock(side_effect=AssertionError('unexpected inference'))
         messages = []
-        with tempfile.TemporaryDirectory() as root, mock.patch.object(loki, 'run_bang_async', return_value='output') as bang:
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(loki.jobs.JobManager, 'run_manual_shell', return_value=('completed', 'output')) as bang:
             async with self._channel(root, messages, completion) as channel:
                 worker = channel.process.worker
                 worker.protocol_version = 2
@@ -5463,12 +5465,12 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 image = attachments.image_attachment_from_bytes('sample.png', b'\x89PNG\r\n\x1a\nprivate')
                 params = {**self._params('!example'), 'idempotencyKey': 'original'}
 
-                async def shell(command, *, cancel_event):
+                async def shell(command, *, cwd, cancel_event):
                     if not entered.is_set():
                         entered.set()
                         await cancel_event.wait()
-                        return 'private partial output'
-                    return 'fresh output'
+                        return 'cancelled', 'private partial output'
+                    return 'completed', 'fresh output'
 
                 async def completion(items, *, tools, thinking, reasoning_effort, **kwargs):
                     body = model_requests.sampling_payload(
@@ -5477,7 +5479,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     sent.append([msg['content'] for msg in body['messages'] if msg['role'] == 'user'])
                     return formats.DecodedTurn([formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT})
 
-                with mock.patch.object(loki, 'run_bang_async', side_effect=shell) as bang, \
+                with mock.patch.object(loki.jobs.JobManager, 'run_manual_shell', side_effect=shell) as bang, \
                         mock.patch.object(loki, 'run_turn_end_hooks_async') as finish:
                     async with self._channel(root, mock.Mock(), completion) as channel:
                         worker = channel.process.worker
@@ -5527,9 +5529,9 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_save_of_cancelled_v1_bang_does_not_expose_the_command_or_files(self):
         from loki_agent import attachments, files, formats, loki
 
-        async def shell(command, *, cancel_event):
+        async def shell(command, *, cwd, cancel_event):
             cancel_event.set()
-            return 'partial output'
+            return 'cancelled', 'partial output'
 
         completion = mock.AsyncMock(return_value=formats.DecodedTurn(
             [formats.message_item('assistant', 'Answer')], {'protocol': protocols.OPENAI_CHAT}))
@@ -5538,7 +5540,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 session = channel.process.worker.session
                 channel.process.worker._pending_media.append(
                     attachments.image_attachment_from_bytes('test.png', b'\x89PNG\r\n\x1a\nprivate'))
-                with mock.patch.object(loki, 'run_bang_async', side_effect=shell), \
+                with mock.patch.object(loki.jobs.JobManager, 'run_manual_shell', side_effect=shell), \
                         mock.patch.object(files, 'atomic_write_text', side_effect=OSError('disk full')):
                     with self.assertRaisesRegex(acps.TransportError, 'disk full'):
                         await channel.request('session/prompt', self._params('!example'))

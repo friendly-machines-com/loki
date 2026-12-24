@@ -35,12 +35,6 @@ def shell_command(text: str) -> str | None:
     return stripped[1:].strip() or None
 
 
-def shell_prompt(command: str, output: str) -> str:
-    # Both frontends must describe the actual shell argument, not strip the
-    # marker a second time from the original submission or the command itself.
-    return f"I ran the local command `{command}`.\nOutput:\n```\n{output}\n```"
-
-
 def compact_argument(text: str) -> str | None:
     """Recognize explicit compaction without making it a monitor operation.
 

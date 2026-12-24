@@ -24,7 +24,6 @@ from . import (
     replays,
 )
 from .connections import ConnectionDescriptor, ConnectionDescriptorError
-from .jobs import ManualShellError
 from .lifetimes import finish_cleanup
 from .sessions import Session
 
@@ -327,7 +326,7 @@ class Worker:
         command = acp_commands.parse(self._prompt_text(params))
         # Unlike slash-local commands, ! produces a model turn. Its insertion
         # must survive interruption even during the shell command itself.
-        if command is None or command[0] == '!':
+        if command is None:
             return 'turn'
         if command[0] == 'compact' and not command[1]:
             return 'compact'
@@ -1416,7 +1415,7 @@ class Worker:
                 code=acps.INVALID_PARAMS)
         user_text = self._prompt_text(params)
         command = acp_commands.parse(user_text)
-        if command is None or command[0] in ["!", "compact"]:
+        if command is None or command[0] == "compact":
             # Reset once at admission, before scheduling or a network command
             # awaits. /compact needs the same cancellation snapshot as inference;
             # the other slash-local shortcuts deliberately keep their old signal.
@@ -1461,38 +1460,27 @@ class Worker:
         # terminal front, local commands answer out of band and never become
         # conversation.  Skills are advertised but not intercepted, so their
         # text falls through to the model's Skill tool.
-        outcome = None
-        command = acp_commands.parse(user_text)
-        if command is not None and command[0] == "compact":
-            # Argument-free requests were claimed at admission.
-            raise acps.TransportError("Usage: /compact", code=acps.INVALID_PARAMS)
-        shell = command is not None and command[0] == '!'
-        if command is not None and not (shell and self.cancel_event.is_set()):
-            try:
-                outcome = await acp_commands.run(user_text, self.session, cancel_event=self.cancel_event)
-            except ValueError as error:
-                raise acps.TransportError(str(error), code=acps.INVALID_PARAMS) from error
-            except ManualShellError:
-                if not self.cancel_event.is_set():
-                    raise
+        def show_output(text):
+            self.write(acps.notification('session/update', acp_events.agent_message_chunk(self.session_id, text)))
+
+        try:
+            outcome = await acp_commands.run(user_text, self.session)
+        except ValueError as error:
+            raise acps.TransportError(str(error), code=acps.INVALID_PARAMS) from error
         if outcome is not None:
-            if command is not None and command[0] in ["thinking", "trace"]:
+            if outcome.refresh_config:
                 self.write(acps.notification("session/update", {
                     "sessionId": self.session_id,
                     "update": {"sessionUpdate": "config_option_update", "configOptions": self.config_options()}}))
             if outcome.text:
-                self.write(acps.notification(
-                    "session/update",
-                    acp_events.agent_message_chunk(
-                        self.session_id, outcome.text)))
+                show_output(outcome.text)
             if outcome.attachment is not None:
                 self._pending_media.append(outcome.attachment)
-            if outcome.model_text is None:
-                return {"stopReason": "end_turn"}
-            user_text = outcome.model_text
+            return {"stopReason": "end_turn"}
 
         prompt = params['prompt']
-        if shell and self.cancel_event.is_set():
+        user_text = await loki.prepare_prompt_text(user_text, cancel_event=self.cancel_event, show_output=show_output)
+        if user_text is None:
             # The worker may show partial output to the client above, but adding
             # it to the transcript would also send it on every later turn. V2
             # already saved the original insertion before acknowledging it.

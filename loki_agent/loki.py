@@ -25,7 +25,7 @@ from dataclasses import replace
 from functools import partial
 
 from . import connections, selections
-from . import compactions
+from . import command_deliveries, compactions
 from . import diagnostics
 from . import google_subscriptions
 from . import model_requests
@@ -865,12 +865,35 @@ async def run_bash_async(command: str,
         cwd=cwd if cwd is not None else current_shell_cwd(), structured=structured)
 
 
-async def run_bang_async(command: str, *, cancel_event: asyncio.Event | None = None) -> str:
+async def prepare_prompt_text(text: str, *, cancel_event: asyncio.Event, show_output, on_command=None) -> str | None:
+    """Expand a foreground ! command once, before either frontend admits model input.
+
+    Display can include partial output. Only a completed command in a still
+    active turn can supply model text: cancellation can follow process exit.
+    A nonzero exit code is data, not a launch or capture failure.
+    """
+    command = command_deliveries.shell_command(text)
+    if command is None:
+        return text
+    if cancel_event.is_set():
+        return None
+    if on_command is not None:
+        on_command(command)
     try:
         manager = current_job_manager()
     except Exception as error:
         raise jobs.ManualShellError(f'Could not run command: {diagnostics.exception_text(error)}') from error
-    return await manager.run_manual_shell(command, cwd=current_shell_cwd(), cancel_event=cancel_event)
+    try:
+        status, output = await manager.run_manual_shell(command, cwd=current_shell_cwd(), cancel_event=cancel_event)
+    except jobs.ManualShellError:
+        if cancel_event.is_set():
+            return None
+        raise
+    if output:
+        show_output(output)
+    if status != 'completed' or cancel_event.is_set():
+        return None
+    return f"I ran the local command `{command}`.\nOutput:\n```\n{output}\n```"
 
 
 def run_jobs() -> str:

@@ -901,16 +901,15 @@ class JobManager:
         return _shell_result(
             _bash_output(stdout, stderr, job.exit_code), structured=structured)
 
-    async def run_manual_shell(self, command: str, *, cwd: str,
-                               cancel_event: asyncio.Event | None = None) -> str:
-        """Return the text that terminal and ACP !commands show and send.
+    async def run_manual_shell(self, command: str, *, cwd: str, cancel_event: asyncio.Event) -> tuple[str, str]:
+        """Return the foreground status and display preview separately.
 
         The Bash tool's preview can discard the ends of both streams, and
         JobStatus opens the log names again. Borrow the original foreground
         captures, which _foreground closes on return or error.
         """
-        if not command.strip():
-            return _bash_output('', '', 0, no_output_expected=True).render()
+        if cancel_event.is_set():
+            return 'cancelled', ''
         job: Job | None = None
         status = None
         failure = None
@@ -941,7 +940,7 @@ class JobManager:
         text = _bash_output(out, err, exit_code, status=status, details='\n'.join(details)).render()
         if failure is not None:
             raise ManualShellError(text) from failure
-        return text
+        return status, text
 
     def run_exec(self, argv: list[str], timeout_ms: int | None = None, **options):
         if not argv:
