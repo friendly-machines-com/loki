@@ -900,7 +900,8 @@ class LokiToolRuntimeIntegrationTests(unittest.TestCase):
         dispatched = []
         events = []
 
-        async def dispatch(name, args, allowed=None, extra_context=None):
+        async def dispatch(name, args, allowed=None, extra_context=None, *, on_start):
+            on_start()
             dispatched.append((name, copy.deepcopy(args)))
             return {"ok": True, "content": "real result"}
 

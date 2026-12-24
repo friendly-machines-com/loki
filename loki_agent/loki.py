@@ -1208,21 +1208,28 @@ def _tool_access_error(fn_name: str, args=None, allowed=None, extra_context=None
     return None
 
 
-async def dispatch_tool_async(fn_name: str, args: dict, allowed=None, extra_context=None) -> dict:
-    spec = _tool_entry(fn_name, extra_context)
-    if spec is None:
-        return tool_runtime.tool_result(False, f"Unknown function: {fn_name}")
-    access_error = _tool_access_error(
-        fn_name, args=args, allowed=allowed, extra_context=extra_context)
-    if access_error:
-        return tool_runtime.tool_result(False, access_error)
+def _tool_denial(fn_name, args, allowed, extra_context):
+    # Check before exposing input to hooks and again after they yield. Only
+    # admission can supply denied_by: a handler's ok=False means it DID run.
+    error = _tool_access_error(fn_name, args=args, allowed=allowed, extra_context=extra_context)
+    if error:
+        return dict(tool_runtime.tool_result(False, error), denied_by="loki.capability-gate")
     cancel_event = (extra_context or {}).get("cancel_event")
-    if (cancel_event is not None
-            and isinstance(cancel_event, asyncio.Event)
-            and cancel_event.is_set()):
-        return tool_runtime.tool_result(
-            False, "Tool call not executed because the user cancelled "
-                   "the turn.")
+    if cancel_event is not None and cancel_event.is_set():
+        return dict(tool_runtime.tool_result(
+            False, "Tool call not executed because the user cancelled the turn."), denied_by="loki.cancellation")
+    return None
+
+
+async def dispatch_tool_async(fn_name: str, args: dict, allowed=None, extra_context=None, *, on_start=None) -> dict:
+    denial = _tool_denial(fn_name, args, allowed, extra_context)
+    if denial:
+        return denial
+    spec = _tool_entry(fn_name, extra_context)
+    # The loop cannot announce execution before this check, or wait for the
+    # result to announce a long-running tool. No more gates after on_start.
+    if on_start is not None:
+        on_start()
 
     async def run_handler():
         if spec.get("async_handler") is not None:
@@ -1402,84 +1409,56 @@ async def execute_tool_call_async(
         repair_builtin=spec.get("repair_builtin", True),
     )
 
-    access_error = _tool_access_error(
-        fn_name, args=original_args, allowed=allowed,
-        extra_context=extra_context)
-    if access_error:
-        invocation.denied_reason = access_error
-        invocation.denied_by = "loki.capability-gate"
-        outcome = tool_runtime.ToolOutcome(
-            "rejected", False, False, access_error)
-    elif ((extra_context or {}).get("cancel_event") is not None
-            and (extra_context or {})["cancel_event"].is_set()):
-        invocation.denied_reason = (
-            "Tool call not executed because the user cancelled the turn.")
-        invocation.denied_by = "loki.cancellation"
-        outcome = tool_runtime.ToolOutcome(
-            "rejected", False, False, invocation.denied_reason)
-    else:
+    def started():
+        if invocation.adjustments:
+            on_event(_repair_event(invocation))
+        on_event({
+            "type": "tool_call",
+            "name": fn_name,
+            "call_id": invocation.call_id,
+            "args": copy.deepcopy(invocation.effective_arguments),
+            "cwd": invocation.cwd,
+        })
+
+    result = _tool_denial(fn_name, original_args, allowed, extra_context)
+    if result is None:
         invocation = await hook_pipeline.prepare(invocation)
-        if invocation.denied_reason:
-            outcome = tool_runtime.ToolOutcome(
-                "rejected",
-                False,
-                False,
-                invocation.denied_reason,
-            )
-        elif invocation.validation_issues:
-            on_event({
-                "type": "tool_input_invalid",
-                "name": fn_name,
-                "call_id": invocation.call_id,
-                "model": invocation.model,
-                "provider": invocation.provider,
-                "issues": [
-                    {
-                        "code": issue.code,
-                        "path": list(issue.path),
-                        "display_path": tool_runtime.format_path(
-                            issue.path),
-                    }
-                    for issue in invocation.validation_issues
-                ],
-            })
-            outcome = tool_runtime.ToolOutcome(
-                "invalid",
-                False,
-                False,
-                tool_runtime.invalid_input_message(
-                    fn_name, invocation.validation_issues),
-            )
-        else:
-            if invocation.adjustments:
-                on_event(_repair_event(invocation))
-            on_event({
-                "type": "tool_call",
-                "name": fn_name,
-                "call_id": invocation.call_id,
-                "args": copy.deepcopy(
-                    invocation.effective_arguments),
-                "cwd": invocation.cwd,
-            })
-            execution_context = dict(extra_context or {})
-            execution_context["tool_cwd"] = invocation.cwd
+        if not invocation.denied_reason and not invocation.validation_issues:
             result = await dispatch_tool_async(
-                fn_name,
-                invocation.effective_arguments,
-                allowed=allowed,
-                extra_context=execution_context,
-            )
-            if fn_name == "TodoWrite" and result["ok"]:
-                # TodoWrite has committed. Post-hooks may await or be cancelled,
-                # so publish the snapshot before waiting for their completion.
-                on_event({"type": "todos_updated", "todos": copy.deepcopy(current_todos())})
-            outcome = tool_runtime.ToolOutcome(
-                "success" if result["ok"] else "tool_error",
-                True,
-                result["ok"],
-                result["content"],
-                process_output=result.get("process_output"),
-            )
+                fn_name, invocation.effective_arguments, allowed=allowed,
+                extra_context=dict(extra_context or {}, tool_cwd=invocation.cwd), on_start=started)
+    if result is not None and "denied_by" in result:
+        invocation.denied_by = result["denied_by"]
+        invocation.denied_reason = result["content"]
+    if invocation.denied_reason:
+        outcome = tool_runtime.ToolOutcome("rejected", False, False, invocation.denied_reason)
+    elif invocation.validation_issues:
+        on_event({
+            "type": "tool_input_invalid",
+            "name": fn_name,
+            "call_id": invocation.call_id,
+            "model": invocation.model,
+            "provider": invocation.provider,
+            "issues": [
+                {
+                    "code": issue.code,
+                    "path": list(issue.path),
+                    "display_path": tool_runtime.format_path(issue.path),
+                }
+                for issue in invocation.validation_issues
+            ],
+        })
+        outcome = tool_runtime.ToolOutcome(
+            "invalid", False, False,
+            tool_runtime.invalid_input_message(fn_name, invocation.validation_issues))
+    else:
+        if fn_name == "TodoWrite" and result["ok"]:
+            # TodoWrite has committed. Post-hooks may await or be cancelled,
+            # so publish the snapshot before waiting for their completion.
+            on_event({"type": "todos_updated", "todos": copy.deepcopy(current_todos())})
+        outcome = tool_runtime.ToolOutcome(
+            "success" if result["ok"] else "tool_error", True, result["ok"], result["content"],
+            process_output=result.get("process_output"))
 
     # Structured Read results are whole images, not line-oriented text. Do not
     # claim that omitted offset/limit values selected lines from an image.

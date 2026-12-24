@@ -947,8 +947,8 @@ class RuntimeConfigTests(unittest.TestCase):
                 formats.message_item("assistant", "done"),
             ])
 
-        async def dispatch(
-                fn_name, args, allowed=None, extra_context=None):
+        async def dispatch(fn_name, args, *, on_start, **kwargs):
+            on_start()
             return {"ok": True, "content": "contents"}
 
         loki.current_session().session_state = {}
@@ -4026,9 +4026,9 @@ class ProviderToolReplayWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.addAsyncCleanup(reap)
                 return child
 
-            async def dispatch(name, args, allowed=None, extra_context=None):
+            async def dispatch(name, args, **kwargs):
                 dispatched.append((name, copy.deepcopy(args)))
-                return await real_dispatch(name, args, allowed=allowed, extra_context=extra_context)
+                return await real_dispatch(name, args, **kwargs)
 
             def hook_records():
                 return [json.loads(line) for line in hook_log.read_text().splitlines()] if hook_log.exists() else []
@@ -4650,8 +4650,7 @@ class PrimaryModelSwitchResumeTests(unittest.TestCase):
             }], captured_incomplete)
             dispatches = []
 
-            async def forbidden_dispatch(
-                    name, args, allowed=None, extra_context=None):
+            async def forbidden_dispatch(name, args, **kwargs):
                 dispatches.append((name, copy.deepcopy(args)))
                 raise AssertionError(
                     "incomplete tool call must not be dispatched")
@@ -7757,8 +7756,8 @@ class ResponsesToolLoopTests(unittest.TestCase):
                     {"file_path": "README.md"}),
             ])
 
-        async def fake_dispatch(fn_name, args, allowed=None,
-                                extra_context=None):
+        async def fake_dispatch(fn_name, args, *, on_start, **kwargs):
+            on_start()
             dispatched.append((fn_name, args))
             return {"ok": True, "content": "contents"}
 

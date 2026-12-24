@@ -24,7 +24,7 @@ from unittest import mock
 from response_header_fixtures import isolated_response_headers, setUpModule  # noqa: F401 - unittest hook
 from process_lifecycle_fixtures import observe_fixture
 
-from loki_agent import formats, loki
+from loki_agent import formats, loki, tool_runtime
 
 
 def _tool_call(name, call_id, arguments=None):
@@ -58,6 +58,64 @@ class _CancelAfter:
 
     def __call__(self):
         return self.cancelled
+
+
+class ToolAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preparation_can_lose_permission_to_start_but_cannot_undo_execution(self):
+        for stop in ['before', 'pre', 'gate', 'closed', 'handler', 'never']:
+            with self.subTest(stop=stop):
+                session = loki.Session(response_headers=None)
+                cancel = asyncio.Event()
+                events = []
+                pipeline = tool_runtime.ToolHookPipeline()
+
+                async def pre(invocation):
+                    if stop == 'closed':
+                        session.begin_close()
+                    if stop == 'pre':
+                        cancel.set()
+                    return tool_runtime.PreHookDecision()
+
+                def gate(invocation):
+                    if stop == 'gate':
+                        cancel.set()
+
+                def handler(args):
+                    self.assertEqual(events[-1]['type'], 'tool_call')
+                    if stop == 'handler':
+                        cancel.set()
+                    return tool_runtime.tool_result(False, 'handler failed')
+
+                pipeline.add_pre('prepare', pre)
+                pipeline.add_gate('gate', gate)
+                observe = mock.Mock(return_value=None)
+                pipeline.add_post('observe', observe)
+                run = mock.Mock(side_effect=handler)
+                spec = dict(loki.TOOL_REGISTRY['TodoRead'], handler=run, async_handler=None)
+                if stop == 'before':
+                    cancel.set()
+                with mock.patch.object(loki, '_DEFAULT_SESSION', session), \
+                        mock.patch.dict(loki.TOOL_REGISTRY, {'TodoRead': spec}):
+                    result, record = await loki.execute_tool_call_async(
+                        formats.tool_call_item('c', 'TodoRead', {}), on_event=events.append,
+                        hook_pipeline=pipeline, extra_context={'cancel_event': cancel})
+
+                started = stop in ['handler', 'never']
+                self.assertEqual(run.call_count, int(started))
+                self.assertEqual(record['executed'], started)
+                self.assertEqual(record['status'], 'tool_error' if started else 'rejected')
+                self.assertEqual([e['type'] for e in events], ['tool_call' if started else 'tool_rejected'])
+                self.assertFalse(result['ok'])
+                if started:
+                    self.assertEqual(result['content'], 'handler failed')
+                else:
+                    source = 'loki.capability-gate' if stop == 'closed' else 'loki.cancellation'
+                    self.assertEqual(record['denied_by'], source)
+                observe.assert_called_once()
+                outcome = observe.call_args.args[1]
+                self.assertEqual(outcome.executed, started)
+                self.assertEqual(outcome.status, record['status'])
+                self.assertEqual(outcome.content, result['content'])
 
 
 class CancellationBetweenToolCallsTests(unittest.TestCase):
