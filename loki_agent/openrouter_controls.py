@@ -119,7 +119,8 @@ async def _read_balance(context):
                 retry_max_attempts=provider_controls.READ_RETRY_MAX_ATTEMPTS)
             credits = provider_controls.json_document(credits_response)
         except (OSError, authentications.CredentialError) as error:
-            lines.append(f"  Account credits: unavailable ({_text(error)})")
+            lines.append("  Account credits: unavailable")
+            context.report("OpenRouter account credits unavailable:", error, severity="warning")
         else:
             lines.extend(_credits_lines(credits))
             document["credits"] = (

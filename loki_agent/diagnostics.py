@@ -1,10 +1,80 @@
-"""Shared exception text and executable-owned logging configuration."""
+"""Human diagnostics, exception text and executable-owned logging configuration."""
 
+import contextlib
 import json
 import logging
 import logging.config
 import os
 import sys
+
+from . import texts
+
+
+ERROR_COLOR = 1
+
+
+def notice_fields(title, detail):
+    """Keep the same plain title and detail for the terminal and ACP.
+
+    Some log readers and editors recognize Unicode line separators even where
+    the terminal doesn't. Only LF in a detail may introduce another line.
+    """
+    def escape(text, *, multiline):
+        value = texts.escape_terminal_text(text, multiline=multiline)
+        return value.replace('\u2028', r'\u2028').replace('\u2029', r'\u2029')
+
+    body = escape(str(detail), multiline=True) if detail is not None else None
+    return escape(title, multiline=False), body or None
+
+
+def notice_text(title, detail=None, *, bracketed=True):
+    """Frame each line, including on terminal replay, without trusting its contents.
+
+    A title is one line. Keep the source on every line of a provider or hook
+    detail: a newline in that data must not start a new, unlabelled message.
+    Brackets are a display convention, not a way to classify input.
+    """
+    title, body = notice_fields(title, detail)
+    lines = [title] if body is None else [f'{title} {line}' for line in body.split('\n')]
+    if bracketed:
+        return '\n'.join(f'[{line}]' for line in lines)
+    return '\n'.join(lines)
+
+
+def report(title, detail=None, *, severity='error', terminal=None, bracketed=False):
+    """Write a human diagnostic, never command data or a protocol packet.
+
+    The logger is configurable and can be filtered. A failed operation must
+    still be reported. The terminal lends its style operations, not its stdout
+    renderer: an immediate error can arrive between two Markdown fragments.
+    Keep the entire write synchronous and independent of that renderer.
+    """
+    stream = sys.stderr
+    if stream is None:
+        return
+    # The interactive supervisor can warn before the terminal runtime exists.
+    text = notice_text(title, detail, bracketed=bracketed or terminal is not None)
+    if sys.stdout is not None:
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout.flush()
+    try:
+        interactive = terminal is not None and stream.isatty()
+        styled = interactive and severity == 'error'
+        if interactive:
+            stream.write('\n')
+        try:
+            if styled:
+                terminal.set_background_color(ERROR_COLOR, file=stream)
+            stream.write(text)
+        finally:
+            if styled:
+                terminal.reset_colors_and_flags(file=stream)
+        stream.write('\n')
+        stream.flush()
+    except (OSError, ValueError):
+        # A closed log pipe must not change a retry decision, undo a committed
+        # save, or prevent the remaining teardown steps. Never fall back to stdout.
+        pass
 
 
 def exception_text(error: BaseException) -> str:
@@ -42,10 +112,8 @@ def configure_logging(contained: bool = False) -> bool:
     try:
         path = os.environ.get("LOKI_LOG_CONFIG")
         if path is not None and contained:
-            print(
-                "Logging configuration ignored: LOKI_LOG_CONFIG is not loaded "
-                "inside the contained runtime; logging to stderr.",
-                file=sys.stderr)
+            report("Logging configuration ignored: LOKI_LOG_CONFIG is not loaded "
+                   "inside the contained runtime; logging to stderr.", severity='warning')
             path = None
         if path is not None:
             logging.config.fileConfig(
@@ -68,8 +136,7 @@ def configure_logging(contained: bool = False) -> bool:
     except Exception as error:
         # Configuration is trusted executable input, but its error text may
         # still contain control characters. Do not dump configuration contents.
-        print(f"Logging configuration error: {ascii(str(error))}",
-              file=sys.stderr)
+        report('Logging configuration error:', ascii(str(error)))
         return False
 
 

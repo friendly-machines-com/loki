@@ -115,11 +115,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.session.response_headers.close)
         self.enterContext(mock.patch.object(loki, '_DEFAULT_SESSION', self.session))
 
-    async def test_cd_failure_is_reported_not_raised(self):
-        outcome = await acp_commands.run("/cd /no/such/place", self.session)
-
-        self.assertTrue(outcome.text.startswith("cd: "))
-        self.assertIn("/no/such/place", outcome.text)
+    async def test_cd_failure_reaches_prompt_owner(self):
+        with self.assertRaisesRegex(ValueError, "/no/such/place"):
+            await acp_commands.run("/cd /no/such/place", self.session)
 
     async def test_cd_operand_is_a_literal_path(self):
         # The operand is the rest of the line, a literal path -- not a shell
@@ -130,9 +128,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         # One layer of matching quotes is still removed, and nothing else.
         self.assertEqual(loki._parse_cd_arg_text('"a b"'), "a b")
 
-        outcome = await acp_commands.run(r"/cd C:\work\sub", self.session)
-
-        self.assertNotIn("C:worksub", outcome.text)
+        with mock.patch.object(loki, "change_shell_cwd") as change:
+            await acp_commands.run(r"/cd C:\work\sub", self.session)
+        change.assert_called_once_with(r"C:\work\sub")
 
     async def test_cd_home_and_previous_directory_shortcuts(self):
         with tempfile.TemporaryDirectory() as start, tempfile.TemporaryDirectory() as home:
@@ -168,14 +166,12 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("No live account controls", outcome.text)
 
     async def test_unknown_account_control_is_reported(self):
-        outcome = await acp_commands.run("/account nope", self.session)
+        with self.assertRaisesRegex(ValueError, "No such account control: nope"):
+            await acp_commands.run("/account nope", self.session)
 
-        self.assertEqual(outcome.text, "No such account control: nope")
-
-    async def test_image_failure_is_reported_not_raised(self):
-        outcome = await acp_commands.run("/image nope.png", self.session)
-
-        self.assertTrue(outcome.text.startswith("image: "))
+    async def test_image_failure_reaches_prompt_owner(self):
+        with self.assertRaisesRegex(ValueError, "image: .*nope"):
+            await acp_commands.run("/image nope.png", self.session)
 
     async def test_non_command_returns_none(self):
         self.assertIsNone(await acp_commands.run("hello", self.session))
@@ -261,10 +257,8 @@ class FakeControlTests(unittest.IsolatedAsyncioTestCase):
             run=lambda: _ran(ran))
         self._patch(actions=[action])
 
-        outcome = await acp_commands.run(
-            "/account resets use:999", loki.current_session())
-
-        self.assertEqual(outcome.text, "No such action: use:999")
+        with self.assertRaisesRegex(ValueError, "No such action: use:999"):
+            await acp_commands.run("/account resets use:999", loki.current_session())
         self.assertEqual(ran, [])
 
 

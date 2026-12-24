@@ -13,14 +13,13 @@ import json
 import math
 import os
 import re
-import sys
 import time
 import secrets
 import urllib.parse
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-from . import file_locks, paths, private_files
+from . import diagnostics, file_locks, paths, private_files
 
 
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
@@ -292,12 +291,11 @@ class Store:
         private_files.publish_synced_bytes_at(directory_fd, name, (content + "\n").encode("utf-8"))
         self.dirty = False
 
-    async def save_on_exit(self):
+    async def save_on_exit(self, *, report=diagnostics.report):
         try:
             await self.save()
         except (OSError, ValueError) as error:
-            print(f"Could not save response status: {ascii(str(error))}",
-                  file=sys.stderr)
+            report('Could not save response status:', ascii(str(error)))
 
 
 def _time_remaining(seconds):
@@ -508,7 +506,6 @@ def main(args):
                   "Saved observations only (not live balances); other runtimes' "
                   "unsaved observations are not visible.\n" + render(document)))
     except (OSError, ValueError, OverflowError) as error:
-        print(f"Could not read response status: {ascii(str(error))}",
-              file=sys.stderr)
+        diagnostics.report('Could not read response status:', ascii(str(error)))
         return 1
     return 0

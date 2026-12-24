@@ -23,6 +23,7 @@ from . import attachments, command_deliveries, loki, provider_controls, skills
 class Outcome:
     """What one command produced.
 
+    Failures propagate to the prompt owner, never as successful command text.
     ``text`` is streamed to the client.  ``model_text`` replaces the prompt
     text and runs a normal turn (used by ``!command``). ``attachment`` is
     staged for the next prompt.
@@ -105,6 +106,7 @@ def _control_context(session):
     return provider_controls.ControlContext(
         config=loki.current_config(),
         credential_authority=session.credential_authority,
+        report=session.report,
     )
 
 
@@ -134,9 +136,11 @@ async def _account(argument: str, session) -> Outcome:
             for spec in specs)
         lines.append("Run /account CONTROL to read one.")
         return Outcome(text="\n".join(lines))
+    if len(tokens) > 2:
+        raise ValueError("Usage: /account [CONTROL [ACTION]]")
     spec = provider_controls.find_control(context, tokens[0])
     if spec is None:
-        return Outcome(text=f"No such account control: {tokens[0]}")
+        raise ValueError(f"No such account control: {tokens[0]}")
     result = await spec.read(context)
     lines = list(result.lines)
     if len(tokens) == 1:
@@ -152,7 +156,7 @@ async def _account(argument: str, session) -> Outcome:
     action = next(
         (item for item in result.actions if item.id == action_id), None)
     if action is None:
-        return Outcome(text=f"No such action: {action_id}")
+        raise ValueError(f"No such action: {action_id}")
     lines.append(f"{action.confirm}")
     outcome = await action.run()
     lines.extend(outcome.lines)
@@ -160,17 +164,11 @@ async def _account(argument: str, session) -> Outcome:
 
 
 async def _thinking(argument: str, session) -> Outcome:
-    try:
-        return Outcome(text=loki.thinking_command(argument))
-    except (ValueError, OSError) as error:
-        return Outcome(text=str(error))
+    return Outcome(text=loki.thinking_command(argument))
 
 
 async def _trace(argument: str, session) -> Outcome:
-    try:
-        return Outcome(text=loki.trace_command(argument))
-    except (ValueError, OSError) as error:
-        return Outcome(text=str(error))
+    return Outcome(text=loki.trace_command(argument))
 
 
 async def _pwd(argument: str, session) -> Outcome:
@@ -178,14 +176,7 @@ async def _pwd(argument: str, session) -> Outcome:
 
 
 async def _cd(argument: str, session) -> Outcome:
-    captured = []
-
-    def writer(text, file=None):
-        captured.append(str(text))
-
-    if loki.change_shell_cwd_from_text(argument, text_writer=writer):
-        return Outcome(text=f"cwd: {loki.current_shell_cwd()}")
-    return Outcome(text="cd: " + ("\n".join(captured) or "failed"))
+    return Outcome(text=f"cwd: {loki.change_shell_cwd_from_text(argument)}")
 
 
 def _stage(name, argument, session) -> Outcome:
@@ -195,7 +186,7 @@ def _stage(name, argument, session) -> Outcome:
             argument, name, base_dir=session.shell_cwd,
             allowed_audio=config.chat_provider.audio_formats if config else frozenset())
     except attachments.AttachmentError as error:
-        return Outcome(text=f"{name}: {error}")
+        raise ValueError(f"{name}: {error}") from error
     return Outcome(
         text=(f"Attached {name} for next prompt: {loki.display_path(item.path)} "
               f"({item.media_type}, {item.byte_size} bytes)"),
@@ -206,7 +197,7 @@ def _stage(name, argument, session) -> Outcome:
 async def _bang(command: str, cancel_event=None) -> Outcome:
     output = await loki.run_bang_async(command, cancel_event=cancel_event)
     return Outcome(
-        text=f"{loki.computer}: [Running local command: {command}]\n{output}",
+        text=output,
         model_text=(
             f"I ran the local command `{command}`.\n"
             f"Output:\n```\n{output}\n```"),

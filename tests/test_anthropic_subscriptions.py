@@ -982,7 +982,8 @@ class AnthropicLoginCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 await authentication_commands.run(
                     ["status", "anthropic"], storage=self.storage), 1)
-        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "Waiting for Anthropic authorization...\n")
+        self.assertNotIn("Waiting for", output.getvalue())
         self.assertIn("Logged in: Anthropic subscription", output.getvalue())
         for secret in ["anthropic-access-secret", "anthropic-refresh-secret",
                        "authorization-secret"]:

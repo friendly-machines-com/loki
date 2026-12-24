@@ -7,6 +7,9 @@ import signal
 import sys
 from dataclasses import dataclass, field
 from enum import IntEnum, IntFlag
+from functools import partial
+
+from . import diagnostics
 
 if sys.platform != "win32":
     import fcntl
@@ -225,6 +228,7 @@ else:
             print('\033[?2004l', end='')
 
 terminal = Terminal()
+diagnostic = partial(diagnostics.report, terminal=terminal)
 
 
 class BoundedMarkdownAnsi:
@@ -2478,11 +2482,7 @@ class InputSession:
                 import traceback
                 from .diagnostics import debug_json
 
-                terminal.write_text(
-                    f"input session error: {e}", multiline=True,
-                    file=sys.stderr)
-                print(file=sys.stderr)
-                sys.stderr.flush()
+                diagnostic('input session error:', diagnostics.exception_text(e))
                 logger = logging.getLogger(__name__)
                 if logger.isEnabledFor(logging.DEBUG):
                     debug_json(logger, "Input session traceback:", "".join(

@@ -17,7 +17,7 @@ import sys
 import warnings
 import webbrowser
 
-from . import authentications, credential_storages, google_subscriptions, mcp_authorizations, mcp_profiles, oauth_logins
+from . import authentications, credential_storages, diagnostics, google_subscriptions, mcp_authorizations, mcp_profiles, oauth_logins
 
 
 def _parser(program):
@@ -101,7 +101,7 @@ def _confirm_mcp_approval(
     print(f"Allow these tools to receive data and act: {', '.join(sorted(profile.tools))}")
     if input("Approve this server? [y/N] ").strip().lower() in {"y", "yes"}:
         return True
-    print("MCP server not approved.")
+    diagnostics.report("MCP server not approved.")
     return False
 
 
@@ -179,8 +179,11 @@ async def _manage_mcp(arguments, storage: credential_storages.JsonCredentialStor
             return 0
         if arguments.mcp_command == "remove":
             removed = await storage.remove_mcp_profile(arguments.server_id)
-            print("Removed MCP server. Disconnect it in any open chats." if removed else "No such MCP server.")
-            return 0 if removed else 1
+            if not removed:
+                diagnostics.report("No such MCP server.")
+                return 1
+            print("Removed MCP server. Disconnect it in any open chats.")
+            return 0
         if arguments.mcp_command not in ["add", "add-stdio"]:
             raise ValueError("unknown MCP management command")
         tools: frozenset[str] = frozenset(arguments.tool)
@@ -193,7 +196,7 @@ async def _manage_mcp(arguments, storage: credential_storages.JsonCredentialStor
     except getpass.GetPassWarning:
         raise credential_storages.CredentialStorageError("masked input is unavailable") from None
     except EOFError:
-        print("MCP sign-in cancelled." if arguments.mcp_command == "login" else "MCP server not approved.")
+        diagnostics.report("MCP sign-in cancelled." if arguments.mcp_command == "login" else "MCP server not approved.")
         return 1
     except ValueError as error:
         raise credential_storages.CredentialStorageError(str(error)) from None
@@ -222,8 +225,8 @@ async def _complete_browser_login(login, *, no_browser, provider):
             except (OSError, webbrowser.Error):
                 opened = False
             if not opened:
-                print("The browser could not be opened automatically; use the URL above.", file=sys.stderr)
-        print(f"Waiting for {provider} authorization...")
+                diagnostics.report("The browser could not be opened automatically; use the URL above.")
+        diagnostics.report(f"Waiting for {provider} authorization...", severity="info")
         return await login.complete()
     finally:
         # Cancellation can arrive during browser launch, before complete().
@@ -256,7 +259,7 @@ async def _login_mcp(arguments, storage: credential_storages.JsonCredentialStora
     print(f"MCP endpoint: {profile.url}\nOAuth issuer: {registration.issuer}")
     print("Requested scopes: " + (", ".join(sorted(scopes)) if scopes else "authorization server defaults"))
     if input("Continue to browser authorization? [y/N] ").strip().lower() not in {"y", "yes"}:
-        print("MCP sign-in cancelled.")
+        diagnostics.report("MCP sign-in cancelled.")
         return 1
     login = await mcp_authorizations.start_login(profile, registration, authorization, scopes)
     tokens = await _complete_browser_login(login, no_browser=arguments.no_browser, provider="MCP")
@@ -267,7 +270,7 @@ async def _login_mcp(arguments, storage: credential_storages.JsonCredentialStora
 
 async def _login_openai(arguments, storage):
     if arguments.client_id is not None:
-        print("--client-id is only supported for Anthropic login.", file=sys.stderr)
+        diagnostics.report("--client-id is only supported for Anthropic login.")
         return 2
     if arguments.device_code:
         authorization = (
@@ -276,7 +279,7 @@ async def _login_openai(arguments, storage):
         print(authorization.verification_url)
         print("Enter this one-time code:")
         print(authorization.user_code)
-        print("Waiting for OpenAI authorization...")
+        diagnostics.report("Waiting for OpenAI authorization...", severity="info")
         tokens = await oauth_logins.complete_openai_device_login(
             authorization)
     else:
@@ -310,11 +313,8 @@ def _show_openai_status(stored):
 
 async def _login_anthropic(arguments, storage):
     if arguments.device_code:
-        print(
-            "Anthropic does not offer a device-code flow; use the browser "
-            "flow (optionally with --no-browser).",
-            file=sys.stderr,
-        )
+        diagnostics.report("Anthropic does not offer a device-code flow; use the browser "
+                           "flow (optionally with --no-browser).")
         return 2
     login = await oauth_logins.start_anthropic_browser_login(client_id=arguments.client_id)
     tokens = await _complete_browser_login(login, no_browser=arguments.no_browser, provider="Anthropic")
@@ -348,7 +348,7 @@ def _show_anthropic_status(stored):
 
 async def _login_google_ai(arguments, storage):
     if arguments.client_id is not None or arguments.device_code:
-        print("Google AI Ultra uses browser sign-in with Loki's own registration.", file=sys.stderr)
+        diagnostics.report("Google AI Ultra uses browser sign-in with Loki's own registration.")
         return 2
     login = await oauth_logins.start_google_ai_browser_login()
     tokens = await _complete_browser_login(login, no_browser=arguments.no_browser,
@@ -381,7 +381,7 @@ def _show_combined_status(storage):
     for provider, show in show_status.items():
         stored = statuses[provider]
         if isinstance(stored, credential_storages.CredentialStorageError):
-            print(f"{provider}: saved login is invalid; log in again", file=sys.stderr)
+            diagnostics.report(f"{provider}: saved login is invalid; log in again")
             codes.append(2)
         else:
             codes.append(show(stored))
@@ -447,11 +447,11 @@ def main(arguments, *, program="loki") -> int:
     try:
         return asyncio.run(run(arguments, program=program))
     except KeyboardInterrupt:
-        print("Authentication cancelled.", file=sys.stderr)
+        diagnostics.report("Authentication cancelled.")
         return 130
     except (
             credential_storages.CredentialStorageError,
             oauth_logins.OAuthLoginError,
     ) as error:
-        print(f"Authentication error: {error}", file=sys.stderr)
+        diagnostics.report("Authentication error:", error)
         return 2

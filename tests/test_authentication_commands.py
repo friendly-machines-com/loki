@@ -268,7 +268,8 @@ class AuthenticationCommandTests(unittest.IsolatedAsyncioTestCase):
                         await logged_out.broker.lease(ref, destination=url)
                 finally:
                     release_refresh.set()
-        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "Waiting for OpenAI authorization...\n")
+        self.assertNotIn("Waiting for", output.getvalue())
         self.assertIn("Logged in: OpenAI ChatGPT subscription", output.getvalue())
         for secret in [access, identity, "refresh-secret", "access-rotated-secret",
                        "refresh-rotated-secret", "device-secret", "authorization-secret"]:

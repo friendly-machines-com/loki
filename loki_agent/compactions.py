@@ -93,7 +93,7 @@ class Requests:
             compaction_id = str(uuid.uuid4())
             event = {"type": "compaction_started", "compaction_id": compaction_id}
             if automatic_at is not None:
-                event["text"] = f"[Auto-compacting context at {automatic_at}%]"
+                event["text"] = f"Auto-compacting context at {automatic_at}%"
             emit(event)
             return compaction_id
 

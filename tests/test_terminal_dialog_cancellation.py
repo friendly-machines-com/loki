@@ -188,7 +188,7 @@ class DialogCancellationTests(unittest.IsolatedAsyncioTestCase):
                 async with inputs:
                     text = await self.run_dialog(
                         terminal_frontend.run_thinking_picker_async(inputs))
-                    self.assertEqual(text, "Thinking selection cancelled.")
+                    self.assertIsNone(text)
                     self.assertIsNone(self.agent_session.thinking_mode)
                     self.assertIsNone(self.agent_session.thinking_budget)
                     await self.assert_next_input(inputs)

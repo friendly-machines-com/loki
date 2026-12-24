@@ -322,21 +322,14 @@ class UseTests(unittest.IsolatedAsyncioTestCase):
     async def test_transport_failure_reports_request_id(self):
         request = _Request(OSError("connection reset"))
 
-        result = await zai_controls._use(context(ZAI, request),
-                                         "WEEK", 201)
-
-        self.assertIn("Could not confirm the reset", result.lines[0])
-        self.assertIn("request ", result.lines[0])
-        self.assertIn("connection reset", result.lines[1])
+        with self.assertRaisesRegex(OSError, r"Could not confirm the reset .*request [0-9a-f-]+.*connection reset"):
+            await zai_controls._use(context(ZAI, request), "WEEK", 201)
+        self.assertEqual(len(request.calls), 1)
 
     async def test_refusal_under_every_style_is_not_ambiguous(self):
         request = _Request(response(REFUSED), response(REFUSED))
-
-        result = await zai_controls._use(context(ZAI, request),
-                                         "WEEK", 201)
-
-        self.assertIn("Reset card not used", result.lines[0])
-        self.assertIn("session token", result.lines[0])
+        with self.assertRaisesRegex(OSError, "Reset card not used.*session token"):
+            await zai_controls._use(context(ZAI, request), "WEEK", 201)
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ class ReplayFidelityTests(unittest.TestCase):
         classified = classify(events)
         self.assertEqual([b[1] for b in classified], ["hello"])
 
-    def test_unknown_session_events_have_exact_terminal_and_replay_fallback(self):
+    def test_unknown_session_events_have_terminal_fallback_but_are_not_acp_messages(self):
         from loki_agent.savefiles import ResumeTranscriptRenderer
         for event, text in (
                 ({'type': 'quantum_thought_bubble', 'payload': {'x': 1}},
@@ -45,7 +45,6 @@ class ReplayFidelityTests(unittest.TestCase):
                 events = [formats.instruction_item('system preamble'), event,
                           user_message('hi')]
                 self.assertEqual(classify(events), [
-                    ('agent', text, ('session_event', event['type'])),
                     ('user', 'hi', ('message', 'user'))])
                 presentation = ResumeTranscriptRenderer('Assistant').presentation(events)
                 self.assertEqual([(kind, ''.join(part for _, part in segments))
@@ -97,7 +96,7 @@ class ReplayFidelityTests(unittest.TestCase):
 
         self.assertEqual(classify([event]), [])
 
-    def test_incomplete_response_status_is_visible(self):
+    def test_incomplete_response_replays_only_actual_content(self):
         events = [{
             "type": "model_response",
             "model": "m",
@@ -109,8 +108,7 @@ class ReplayFidelityTests(unittest.TestCase):
         }]
         classified = classify(events)
         texts = [b[1] for b in classified]
-        self.assertIn("[Model response incomplete]", texts)
-        self.assertIn("partial", texts)
+        self.assertEqual(texts, ["partial"])
 
     def test_tool_error_result_is_labeled(self):
         events = [{

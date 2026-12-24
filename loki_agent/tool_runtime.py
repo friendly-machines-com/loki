@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import host_process, process_outputs, recoveries
+from . import diagnostics, host_process, process_outputs, recoveries
 from .lifetimes import finish_cleanup
 from .settings import HookSettings
 
@@ -630,8 +630,8 @@ class ToolHookPipeline:
             except Exception as error:
                 if cancel_event.is_set():
                     raise recoveries.Cancelled() from error
-                print(f"Turn-error hook {hook.config.hook_id!r} failed: "
-                      f"{type(error).__name__}: {error}", file=sys.stderr)
+                hook.stderr_reporter(
+                    f"Turn-error hook {hook.config.hook_id!r} failed:", f"{type(error).__name__}: {error}")
                 return recoveries.RetryDecision(None)
         return recoveries.RetryDecision(None)
 
@@ -644,8 +644,8 @@ class ToolHookPipeline:
                     hook.config.command, payload, hook.config.cwd, hook.config.timeout_ms,
                     create_exec=hook.create_exec, stderr_reporter=hook.stderr_reporter)
             except Exception as error:
-                print(f"Turn-end hook {hook.config.hook_id!r} failed: "
-                      f"{type(error).__name__}: {error}", file=sys.stderr)
+                hook.stderr_reporter(
+                    f"Turn-end hook {hook.config.hook_id!r} failed:", f"{type(error).__name__}: {error}")
 
     @staticmethod
     def _record_side_effects(invocation, decision):
@@ -827,7 +827,7 @@ def _hook_environment(environ=None):
 async def _run_hook_command(command, payload, cwd, timeout_ms, *, create_exec,
                             stdout_limit=1_000_000,
                             stderr_limit=100_000,
-                            stderr_reporter: Callable[..., Any] | None = None,
+                            stderr_reporter: Callable[..., Any] = diagnostics.report,
                             cancel_event: asyncio.Event | None = None):
     if cancel_event is not None and cancel_event.is_set():
         raise recoveries.Cancelled()
@@ -929,21 +929,13 @@ async def _run_hook_command(command, payload, cwd, timeout_ms, *, create_exec,
                 if not task.done():
                     task.cancel()
             await finish_cleanup(asyncio.gather(*tasks, return_exceptions=True))
+    # Tool hooks put exceptions into the tool result. Their log is for the
+    # operator, not the model, even when the hook failed or denied execution.
     stderr_text = stderr.decode("utf-8", errors="replace").strip()
-    if returncode != 0:
-        detail = f": {stderr_text}" if stderr_text else ""
-        raise HookExecutionError(
-            f"hook exited with status {returncode}{detail}")
     if stderr_text:
-        if stderr_reporter is None:
-            sys.stdout.flush()
-            print(
-                f"Hook {command[0]!r} stderr:\n{stderr_text}",
-                file=sys.stderr,
-            )
-            sys.stderr.flush()
-        else:
-            stderr_reporter(command, stderr_text)
+        stderr_reporter(f"Hook {command[0]!r} stderr:", stderr_text)
+    if returncode != 0:
+        raise HookExecutionError(f"hook exited with status {returncode}")
     if not stdout.strip():
         return {}
     try:
@@ -964,7 +956,7 @@ class ExternalHook:
     # retains the selected state owner and rechecks admission at publication;
     # hook JSON and the reduced child environment never select this authority.
     create_exec: Callable[..., Any]
-    stderr_reporter: Callable[..., Any] | None = None
+    stderr_reporter: Callable[..., Any] = diagnostics.report
 
     def matches(self, tool_name):
         return "*" in self.config.tools or tool_name in self.config.tools
@@ -1036,7 +1028,7 @@ class ExternalHook:
         )
 
 
-def build_hook_pipeline(definitions, *, create_exec, stderr_reporter=None):
+def build_hook_pipeline(definitions, *, create_exec, stderr_reporter=diagnostics.report):
     """Bind decoded Settings.hooks to the runtime's Session-owned creator.
 
     Settings owns the schema, defaults and order. These wrappers borrow its

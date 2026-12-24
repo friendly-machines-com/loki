@@ -1322,8 +1322,10 @@ and environment-variable names in values are not shell-expanded.
 
 Programs receive one JSON object on stdin followed by EOF. Use stdout for a
 single JSON reply object, **not logs**; empty successful stdout is also accepted.
-Use stderr for logs. Nonzero exit, timeout, malformed/non-object JSON or output
-beyond the hook limits is an error. There is **no timeout by default**; configure
+Use stderr for logs. Loki labels these lines and writes them to stderr. Even if
+a tool hook fails, its log does not become part of the tool result.
+Nonzero exit, timeout, malformed/non-object JSON or output beyond the hook
+limits is an error. There is **no timeout by default**; configure
 `timeout_ms` if you want a limit. A hook with no limit can hold up the operation.
 Hooks never receive Loki's API credentials, but their input/log access can still
 expose conversation or project content.
@@ -1672,6 +1674,22 @@ shown in the status area.
   with the intended startup environment; another terminal's exports do not
   update the running editor.
 
+### Output streams
+
+The terminal writes the conversation, tool calls and results, and requested
+command output to stdout. A Bash result can include the child process's stderr.
+That text is part of the result, even if the command failed.
+
+Loki writes its own errors, warnings, retry notices and progress to stderr.
+In the interactive terminal, each diagnostic line is in square brackets, even
+when you redirect stderr. A command that finishes during a model reply uses the
+same rules. Replayed annotations belong to the saved conversation on stdout.
+A model or tool can also print brackets. Use the stream, not the punctuation,
+to tell live diagnostics from content.
+
+In headless mode, stdout carries the answer. In ACP, stdout carries only JSON
+protocol messages. Both use plain stderr for diagnostics and logs.
+
 ### Diagnostic logs
 
 Set `LOKI_TRACE=1` before starting Loki to see session diagnostics on stderr:
@@ -1741,6 +1759,18 @@ For helper-agent stderr, inspect the helper's job output.
 Loki supports negotiated ACP versions **1 and 2**. The editor and server must
 agree on a version; changing the server does not automatically change the
 client's requested version.
+
+Loki sends live notices, such as a retry delay and its cause, through
+`session/update` with `sessionUpdate: "notice"`, `severity`, `title` and an
+optional `description`. In [v1](https://agentclientprotocol.com/protocol/v1/prompt-turn#session-notices),
+set `clientCapabilities.session.notices` to `{}` to receive them. Otherwise
+Loki logs them on stderr. [V2](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#session-notices)
+needs no opt-in. Notices are not assistant messages. Loki does not replay them.
+
+A failed command or turn returns a request error in v1. In v2, a failure after
+insertion has no second reply. Look for an idle `state_update` with
+`stopReason: "error"` and an `error` object. Cancellation uses the `cancelled`
+stop reason. Tool failures stay attached to their tool calls.
 
 For compaction, v1 keeps the original prompt pending and separately replies to
 each joined control when the shared operation settles; ordinary overlapping

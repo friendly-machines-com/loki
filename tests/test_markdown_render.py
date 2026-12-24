@@ -4,12 +4,13 @@ import asyncio
 import contextlib
 import io
 import random
+import sys
 import unittest
 from unittest import mock
 from response_header_fixtures import setUpModule  # noqa: F401 - unittest hook
 
 
-from loki_agent import formats
+from loki_agent import formats, recoveries, tool_runtime
 from loki_agent import loki
 from loki_agent import terminal_frontend
 from loki_agent import terminals
@@ -839,61 +840,61 @@ class TerminalDiagnosticTests(unittest.TestCase):
             terminal_frontend._terminal_agent_event(event)
         self.assertIn("1.250s", "\n".join(logs.output))
 
-    def test_network_error_is_rendered_in_the_error_color(self):
-        calls = []
-
-        class RecordingTerminal:
-            def set_background_color(self, index):
-                calls.append(("set_background_color", index))
-
-            def write_text(self, text, *, multiline=False, file=None):
-                calls.append(("write_text", text))
-                terminals._TerminalTextOutput.write_text(
-                    self, text, multiline=multiline, file=file)
-
-            def reset_colors_and_flags(self):
-                calls.append(("reset_colors_and_flags",))
-
-        output = io.StringIO()
-        with mock.patch.object(
-                terminal_frontend, "terminal", RecordingTerminal()), \
-                contextlib.redirect_stdout(output):
-            terminal_frontend._terminal_agent_event({
-                "type": "network_error",
-                "error": "[Errno -3] Temporary failure in name resolution",
-            })
-
-        self.assertEqual(
-            calls,
-            [
-                ("set_background_color", loki.ERROR_COLOR),
-                ("write_text",
-                 "[Errno -3] Temporary failure in name resolution"),
-                ("reset_colors_and_flags",),
-            ],
-        )
-        self.assertIn(
-            "NETWORK ERROR: [Errno -3] Temporary failure in name resolution",
-            output.getvalue())
+    def test_network_error_styles_only_tty_stderr(self):
+        event = {"type": "network_error", "error": "[Errno -3] Temporary failure in name resolution"}
+        for tty in [True, False]:
+            with self.subTest(tty=tty), contextlib.redirect_stdout(io.StringIO()) as output, \
+                    contextlib.redirect_stderr(io.StringIO()) as errors, mock.patch.object(errors, "isatty", return_value=tty), \
+                    mock.patch.object(terminals.terminal, "set_background_color") as style, \
+                    mock.patch.object(terminals.terminal, "reset_colors_and_flags") as reset:
+                terminal_frontend._terminal_agent_event(event)
+                if tty:
+                    style.assert_called_once_with(1, file=errors)
+                    reset.assert_called_once_with(file=errors)
+                else:
+                    style.assert_not_called()
+                    reset.assert_not_called()
+            line = f"[{loki.computer}: NETWORK ERROR: {event['error']}]"
+            self.assertEqual(errors.getvalue(), f"\n{line}\n" if tty else line + "\n")
+            self.assertEqual(output.getvalue(), "")
 
     def test_hook_stderr_stays_multiline_but_neutralizes_controls(self):
-        stderr = io.StringIO()
-        stdout = io.StringIO()
-        with mock.patch.object(
-                terminal_frontend, "terminal", StyledTerminal()), \
-                contextlib.redirect_stdout(stdout), \
-                contextlib.redirect_stderr(stderr):
-            terminal_frontend._report_hook_stderr(
-                ["hook\x1b]0;name\x07"],
-                "first\x1b]0;owned\x07\n"
-                "second\u009b \u6a21\u578b",
-            )
+        async def run(status):
+            script = ("import sys; sys.stdin.read(); print('first\\x1b]0;owned\\x07\\n[forged]', file=sys.stderr); "
+                      f"sys.exit({status})")
+            return await tool_runtime._run_hook_command(
+                [sys.executable, "-c", script], {}, loki.current_shell_cwd(), None,
+                create_exec=loki._tool_process_creator(), stderr_reporter=terminals.diagnostic)
 
-        self.assertEqual(
-            stderr.getvalue(),
-            "Hook 'hook\\x1b]0;name\\x07' stderr:\n"
-            "first^[]0;owned^G\nsecond\\x9b \u6a21\u578b\n",
-        )
+        for status in [0, 7]:
+            with self.subTest(status=status), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                if status:
+                    with self.assertRaisesRegex(tool_runtime.HookExecutionError, '^hook exited with status 7$'):
+                        asyncio.run(run(status))
+                else:
+                    self.assertEqual(asyncio.run(run(status)), {})
+                label = f"Hook {sys.executable!r} stderr:"
+                self.assertEqual(stderr.getvalue(), f"[{label} first^[]0;owned^G]\n[{label} [forged]]\n")
+                self.assertEqual(stdout.getvalue(), "")
+
+    def test_retry_and_provider_detail_cannot_create_unlabelled_lines(self):
+        error = ConnectionResetError(104, 'Connection reset by peer')
+        fields = recoveries.failure_fields({'type': 'network_error', 'error': error})
+        with contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
+            terminals.diagnostic(**recoveries._retry_notice(20, fields))
+            terminal_frontend._terminal_agent_event({'type': 'provider_error', 'error': 'bad\n[forged]\r\033[2J\udcff'})
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "[Retrying in 20 seconds. error_type='network_error' error_message='[Errno 104] Connection reset by peer' network_errno=104]",
+            '[Provider protocol error: bad]', '[Provider protocol error: [forged]^M^[[2J\\udcff]'])
+
+    def test_bracketed_assistant_text_remains_content(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors, \
+                mock.patch.object(terminal_frontend, 'current_model', return_value='model'):
+            terminal_frontend._terminal_agent_event({'type': 'assistant_message', 'content': '[Context compacted]'})
+        self.assertIn('[Context compacted]', output.getvalue())
+        self.assertEqual(errors.getvalue(), '')
 
 
 if __name__ == "__main__":

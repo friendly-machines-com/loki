@@ -232,7 +232,8 @@ class PsTests(unittest.TestCase):
         self.add_job("1", "exited")
         with mock.patch.object(job_runtime.host_process, "signal_group") as send:
             for argument in ["99", "stop 99", "kill 99"]:
-                self.assertIn("unknown job id", loki.run_ps(argument))
+                with self.assertRaisesRegex(ValueError, "unknown job id"):
+                    loki.run_ps(argument)
             for argument in ["stop 1", "kill 1"]:
                 self.assertIn("not running", loki.run_ps(argument))
             send.assert_not_called()
@@ -255,7 +256,8 @@ class PsTests(unittest.TestCase):
                     "bogus", "stop", "kill", "stop x y", "all extra",
                     "1 extra", "stop all", "kill bogus"]:
                 with self.subTest(argument=argument):
-                    self.assertTrue(loki.run_ps(argument).startswith("usage:"))
+                    with self.assertRaisesRegex(ValueError, "usage:"):
+                        loki.run_ps(argument)
             stop.assert_not_called()
 
     def test_terminal_ps_recognition_does_not_intercept_paths_or_other_commands(self):
@@ -424,9 +426,11 @@ class ImmediateTerminalPsTests(unittest.TestCase):
                             if not answer.done():
                                 answer.cancel()
                             await asyncio.gather(answer, return_exceptions=True)
-                    with mock.patch.object(loki, "run_ps", side_effect=OSError("inspect failed\x1b[2J")):
+                    with mock.patch.object(loki, "run_ps", side_effect=OSError("inspect failed\x1b[2J")), \
+                            contextlib.redirect_stderr(io.StringIO()) as errors:
                         await command("/ps")
-                    self.assertIn("Could not inspect or control jobs: inspect failed^[[2J", output.getvalue())
+                    self.assertEqual(errors.getvalue(), "[/ps: inspect failed^[[2J]\n")
+                    self.assertNotIn("inspect failed", output.getvalue())
                     await command("/ps all")
                     self.assertEqual(session.user_messages.get_nowait(), "ordinary prompt")
                     self.assertEqual(counts, [1, 0])

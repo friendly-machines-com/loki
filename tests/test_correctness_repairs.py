@@ -686,10 +686,10 @@ class JobOwnershipContractTests(unittest.IsolatedAsyncioTestCase):
                 entered, release = asyncio.Event(), asyncio.Event()
                 original = session.response_headers.save_on_exit
 
-                async def save():
+                async def save(**kwargs):
                     entered.set()
                     await release.wait()
-                    await original()
+                    await original(**kwargs)
 
                 with mock.patch.object(session.response_headers, 'save_on_exit', side_effect=save):
                     task = asyncio.create_task(session.close_state())

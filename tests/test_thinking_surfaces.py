@@ -71,7 +71,7 @@ class ThinkingSurfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.session.thinking_budget, expected)
             if expected is None:
                 self.assertIsNone(self.session.thinking_mode)
-                self.assertIn("cancelled", text)
+                self.assertIsNone(text)
             else:
                 self.assertEqual(self.session.thinking_mode, "manual")
 

@@ -157,12 +157,11 @@ def map_event(session_id: str, event: dict, state: dict, *, compaction=False, pr
             if protocol_version == 2 and kind == "compaction_completed":
                 updates.append({"sessionId": session_id, "update": {"sessionUpdate": "usage_update", "used": None}})
             return updates
-        text = event.get("text", "Compacting context.")
-        if kind == "compaction_started":
-            # V1 editors such as agent-shell concatenate message chunks. Keep
-            # the notice separate from the answer and the eventual outcome.
-            text = f"\n\n{text}\n"
-        return [agent_message_chunk(session_id, text)]
+        # V1 without compaction support can still show the generated summary
+        # or a command result (nothing to compact). Progress is not content.
+        if kind == "compaction_completed" and (event.get("summary") is not None or not event.get("compaction_id")):
+            return [agent_message_chunk(session_id, event["text"])]
+        return []
     if kind == "reasoning_start":
         if protocol_version == 2:
             state["thought_id"] = str(uuid.uuid4())
@@ -244,14 +243,8 @@ def map_event(session_id: str, event: dict, state: dict, *, compaction=False, pr
             TOOL_KINDS.get(name, "other"),
             status="failed",
         )]
-    if kind == "response_cancelled":
-        return [agent_message_chunk(
-            session_id, "[turn cancelled by user]")]
-    # provider_notice has no ACP session/update representation; presenting it
-    # as agent_message_chunk would falsely make provider metadata assistant
-    # speech. assistant_end, response_timing, max_loops, stream_error,
-    # transcript_error, response_incomplete/failed: no per-event update;
-    # the stopReason or an error response carries them.
+    # Cancellation and failures are prompt outcomes. The live worker delivers
+    # optional notices separately; none of them are assistant speech.
     return []
 
 

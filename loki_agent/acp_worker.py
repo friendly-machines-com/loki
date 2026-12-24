@@ -20,9 +20,11 @@ from . import (
     formats,
     loki,
     models as modelsdev,
+    recoveries,
     replays,
 )
 from .connections import ConnectionDescriptor, ConnectionDescriptorError
+from .jobs import ManualShellError
 from .lifetimes import finish_cleanup
 from .sessions import Session
 
@@ -94,6 +96,7 @@ class Worker:
         # the Ask tool at all.
         self.can_ask_user = False
         self.can_report_compaction = False
+        self.can_report_notices = False
         # Joined v1 controls retain their wire IDs under their request Future.
         # A cancelled executor can finish after the next group has joined; one
         # flat list would send that old outcome to the new requests. V2 ACKs
@@ -301,13 +304,36 @@ class Worker:
         if errors:
             raise ExceptionGroup("Could not deliver compaction replies", errors)
 
+    def _notice(self, title, detail=None, *, severity='error'):
+        # V1 needs a session.notices object. V2 has notices unconditionally.
+        # They are best effort: a closed client or an oversized diagnostic
+        # must not turn a successful save or a retry into a failed operation.
+        if self.session.active and (self.protocol_version == 2 or self.can_report_notices):
+            heading, description = diagnostics.notice_fields(title, detail)
+            update = {'sessionUpdate': 'notice', 'severity': severity, 'title': heading}
+            if description is not None:
+                update['description'] = description
+            try:
+                self.write(acps.notification('session/update', {'sessionId': self.session_id, 'update': update}))
+                return
+            except (acps.TransportError, OSError, ValueError):
+                pass
+        diagnostics.report(title, detail, severity=severity)
+
     def _event_updates(self, event, state):
+        loki.report_turn_notice(event, self._notice)
         if event.get('type') == 'model_switch':
-            return [acp_events.agent_message_chunk(self.session_id, event['text'] + '\n'), {
-                'sessionId': self.session_id,
-                'update': {'sessionUpdate': 'config_option_update', 'configOptions': self.config_options()}}]
+            return [{'sessionId': self.session_id,
+                     'update': {'sessionUpdate': 'config_option_update', 'configOptions': self.config_options()}}]
         if event.get("type") == "compaction_failed":
             event = {**event, "text": compactions.failure_text(event["error"])}
+        if not (self.protocol_version == 2 or self.can_report_compaction):
+            if event.get('type') == 'compaction_started':
+                self._notice(event.get('text', 'Compacting context.'), severity='info')
+            elif event.get('type') == 'compaction_completed' and event.get('compaction_id') and not event.get('summary'):
+                self._notice(event['text'], severity='info')
+            elif event.get('type') == 'compaction_failed' and event.get('after_answer'):
+                self._notice(event['text'], severity='warning')
         return acp_events.map_event(self.session_id, event, state,
                                     compaction=self.protocol_version == 2 or self.can_report_compaction,
                                     protocol_version=self.protocol_version)
@@ -391,6 +417,7 @@ class Worker:
         # and Store once, rather than creating another retained close lifecycle.
         task = self._prompt_task
         try:
+            self.session.report = diagnostics.report
             self.session.begin_close()
         finally:
             self.cancel_event.set()
@@ -815,6 +842,7 @@ class Worker:
         self.protocol_version = version
         self.can_ask_user = params.get('formElicitation') is True
         self.can_report_compaction = version == 2 or params.get('compaction') is True
+        self.can_report_notices = params.get('notices') is True
         # Workspace ownership comes from this admission, never restored metadata.
         self.session.workspace_cwd = cwd
         saved_descriptor = None
@@ -860,8 +888,7 @@ class Worker:
         try:
             catalog, groups = await modelsdev.ensure_index(
                 credential_authority=self.session.credential_authority,
-                diagnostic_writer=lambda message: print(
-                    message, file=sys.stderr),
+                diagnostic_writer=diagnostics.report,
             )
             discovered = modelsdev.flattened_config_option_choices(
                 loki.CREDENTIALS,
@@ -869,10 +896,7 @@ class Worker:
                 groups=groups,
             )
         except Exception as error:
-            print(
-                f"models.dev discovery failed: {error!r}",
-                file=sys.stderr,
-            )
+            diagnostics.report("models.dev discovery failed:", repr(error))
 
         routes = self.session.routes
         named = None
@@ -1006,6 +1030,9 @@ class Worker:
                     "sessionId": self.session_id, "update": {"sessionUpdate": "replay_complete"}}))
             self._publish_context_usage()
         self._state(self._foreground_state, snapshot=True)
+        # Never grant a saved transcript a live channel. Only the front's
+        # approved session has a client, and replay is already complete.
+        self.session.report = self._notice
         return {
             "configOptions": self.config_options(),
             # Fresh monitor state follows the session reply, including on
@@ -1383,19 +1410,18 @@ class Worker:
         command = acp_commands.parse(user_text)
         if command is not None and command[0] == "compact":
             # Argument-free requests were claimed at admission.
-            self.write(acps.notification("session/update", acp_events.agent_message_chunk(self.session_id, "Usage: /compact")))
-            return {"stopReason": "end_turn"}
-        cancelled_bang = (command is not None and command[0] == "!"
-                          and self.cancel_event.is_set())
-        if not cancelled_bang and user_text.lstrip().startswith(("/", "!")):
+            raise acps.TransportError("Usage: /compact", code=acps.INVALID_PARAMS)
+        # A cancelled ! submission still belongs to history, just like any
+        # other admitted prompt. Skip the shell, not the turn's save and hooks.
+        if command is not None and not (command[0] == "!" and self.cancel_event.is_set()):
             try:
-                outcome = await acp_commands.run(
-                    user_text, self.session, cancel_event=self.cancel_event)
-            except Exception as error:  # noqa: BLE001 - answered, not fatal
-                if self.protocol_version == 2:
-                    raise
-                outcome = acp_commands.Outcome(
-                    text=f"Command failed: {error}")
+                outcome = await acp_commands.run(user_text, self.session, cancel_event=self.cancel_event)
+            except ValueError as error:
+                raise acps.TransportError(str(error), code=acps.INVALID_PARAMS) from error
+            except ManualShellError:
+                if self.cancel_event.is_set():
+                    return {"stopReason": "cancelled"}
+                raise
         if outcome is not None:
             if command is not None and command[0] in ["thinking", "trace"]:
                 self.write(acps.notification("session/update", {
@@ -1515,8 +1541,7 @@ class Worker:
             if not loki.current_model():
                 detail = self._configuration_error or (
                     "No model selected; configure LOKI_* or select a model.")
-                on_event({"type": "assistant_message", "content": detail})
-                return
+                raise TurnFailure(detail)
             recovery = loki.make_turn_recovery(self.cancel_event)
             return await loki.run_tool_loop_async(
                 self.session.transcript_items, on_event=on_event,
@@ -1543,9 +1568,8 @@ class Worker:
             if kind in ["network_error", "stream_error", "transcript_error", "provider_error"]:
                 return f"{kind.replace('_', ' ')}: {model_requests.format_error(event['error'])}"
             if kind == "response_failed":
-                return (
-                    "provider returned a failed response: "
-                    f"{event.get('protocol_data')!r}")
+                reason = recoveries.failure_fields(event)["error_message"]
+                return "provider returned a failed response" + (f": {reason}" if reason else "")
         return None
 
     @staticmethod

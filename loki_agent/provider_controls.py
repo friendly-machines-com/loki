@@ -18,7 +18,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from . import authentications, http_client
+from . import authentications, diagnostics, http_client
 
 # The single in-session entry point.  Controls are addressed as tokens under
 # it, so registering a control never adds a global command.
@@ -61,6 +61,9 @@ class ControlContext:
     config: object | None
     credential_authority: object | None = None
     request: object | None = None
+    # An optional credits lookup can fail after a successful balance read.
+    # Let the frontend report that warning without losing or altering the data.
+    report: Callable = diagnostics.report
 
 
 @dataclass(frozen=True)

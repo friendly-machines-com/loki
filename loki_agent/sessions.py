@@ -12,8 +12,9 @@ import os
 import sys
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING
 
+from . import diagnostics
 from .response_headers import Store
 from .settings import CompactionSettings
 from .selections import Routes
@@ -72,6 +73,10 @@ class Session:
     # The single-session inference runtime owns this diagnostic store. It is
     # deliberately not serialized or replaced when switching conversations.
     response_headers: Store = field(default_factory=Store)
+    # Saves also run outside the turn callback, and retries must report before
+    # the turn has an outcome. Borrow the frontend's reporter for this runtime,
+    # never from saved state. Headless processes and unopened ACP workers log.
+    report: Callable = field(default=diagnostics.report, kw_only=True, repr=False, compare=False)
     # A conversation preference, distinct from the selected model's
     # capabilities. None follows each model's own default. An unsupported
     # concrete value remains dormant so it can become active again after a
@@ -188,7 +193,7 @@ class Session:
                         await self.job_manager.aclose()
                 finally:
                     try:
-                        await self.response_headers.save_on_exit()
+                        await self.response_headers.save_on_exit(report=self.report)
                     finally:
                         self.response_headers.close()
 

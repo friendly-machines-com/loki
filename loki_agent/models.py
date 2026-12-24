@@ -1371,10 +1371,7 @@ async def run_flat_model_picker_async(
     """
     ids = [m for m in (model_ids or []) if m]
     if not ids and explicit_connection is None:
-        print()
-        print("Usable models:")
-        print("No models available from the current provider.")
-        return None
+        raise ValueError("No models available from the current provider.")
     current_suffix = (
         " [current provider]" if explicit_connection is not None else "")
     rows = [(m, m + current_suffix) for m in ids]
@@ -1516,10 +1513,7 @@ async def run_model_picker_async(
 
     model_rows = _model_rows(groups)
     if not model_rows:
-        print()
-        print("Usable models:")
-        print("No models available for configured provider credentials.")
-        return None
+        raise ValueError("No models available for configured provider credentials.")
     members = await _numbered_menu_async(
         model_rows,
         'Model choice (number selects, "filter WORDS" narrows, empty cancels): ',

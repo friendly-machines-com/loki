@@ -22,8 +22,7 @@ from . import credential_runtimes
 from . import formats, google_subscriptions
 from . import host_ipc
 from . import loki as _core
-from . import protocols
-from . import texts
+from . import diagnostics, protocols, recoveries, texts
 from .arguments import read_abstract_unix_launch_args
 
 
@@ -61,16 +60,6 @@ class SubagentOptions:
     credential_capability_fd: int | None = None
     allow_abstract_unix: bool = False
     help: bool = False
-
-
-def _print_text_line(prefix, text, *, file=None):
-    print(prefix, end="", file=file)
-    print(
-        texts.escape_terminal_text(str(text), multiline=True),
-        end="",
-        file=file,
-    )
-    print(file=file)
 
 
 def _descriptor(value: str, description: str):
@@ -191,8 +180,15 @@ async def run_prompt_async(subagent_type: str, prompt: str,
             raise OSError(str(error))
         if event.get('type') in ['response_incomplete', 'response_failed']:
             config = _core.current_config()
-            if config is not None and config.chat_provider.kind == google_subscriptions.PROTOCOL:
-                raise protocols.ProtocolError(event['stop_reason'])
+            reason = recoveries.failure_fields(event)['error_message'] or event.get('stop_reason')
+            if (event['type'] == 'response_failed'
+                    or config is not None and config.chat_provider.kind == google_subscriptions.PROTOCOL):
+                raise protocols.ProtocolError(reason or 'The provider did not complete the response.')
+            diagnostics.report('Incomplete response:', reason, severity='warning')
+        elif event.get('type') == 'max_loops':
+            diagnostics.report('Stopped at the maximum number of requests.', severity='warning')
+        else:
+            _core.report_turn_notice(event, diagnostics.report)
 
     return await _core.run_tool_loop_async(
         messages, allowed=allowed, thinking=thinking, on_event=request_event)
@@ -209,10 +205,10 @@ async def run_cli_async(
     # requests, not invalid CLI configuration, so classify them first.
     except (OSError, protocols.ProtocolError, formats.TranscriptFormatError,
             model_requests.ApiError, authentications.CredentialError) as error:
-        _print_text_line('Request failed: ', model_requests.format_error(error), file=sys.stderr)
+        diagnostics.report('Request failed:', model_requests.format_error(error))
         return 1
     except ValueError as error:
-        _print_text_line('Configuration error: ', error, file=sys.stderr)
+        diagnostics.report('Configuration error:', error)
         return 2
     if result:
         print(texts.escape_terminal_text(result, multiline=True))
@@ -232,7 +228,7 @@ async def async_main(args) -> int:
     try:
         options = parse_args(args)
     except (getopt.GetoptError, ValueError) as error:
-        _print_text_line("loki subagent: ", error, file=sys.stderr)
+        diagnostics.report("loki subagent:", error)
         print(usage(), end="", file=sys.stderr)
         return 2
 
@@ -247,13 +243,11 @@ async def async_main(args) -> int:
     if (owner_fd is None or capability_fd is None or depth is None
             or options.root_conversation_id is None):
         _close_descriptors(options)
-        print(
+        diagnostics.report(
             "Configuration error: subagent runtimes require a delegated "
             "depth and root conversation ID plus both the session owner "
             "and credential capability "
-            "descriptors.",
-            file=sys.stderr,
-        )
+            "descriptors.")
         return 2
 
     runtime = None
@@ -274,11 +268,7 @@ async def async_main(args) -> int:
                 credential_capabilities.CapabilityError,
                 OSError,
         ) as error:
-            _print_text_line(
-                "Configuration error: credential capability: ",
-                error,
-                file=sys.stderr,
-            )
+            diagnostics.report("Configuration error: credential capability:", error)
             return 2
         if runtime is None:
             return 1
@@ -292,11 +282,7 @@ async def async_main(args) -> int:
             try:
                 _core.change_shell_cwd(options.shell_cwd)
             except (FileNotFoundError, NotADirectoryError) as error:
-                _print_text_line(
-                    "Configuration error: cwd is not a directory: ",
-                    error,
-                    file=sys.stderr,
-                )
+                diagnostics.report("Configuration error: cwd is not a directory:", error)
                 return 2
 
         try:
@@ -306,14 +292,10 @@ async def async_main(args) -> int:
             # envelope the child captures its own defaults.
             thinking = _core.delegated_turn_settings(_core.CREDENTIALS)
         except (protocols.ProtocolError, ValueError) as error:
-            _print_text_line(
-                "Configuration error: ", error, file=sys.stderr)
+            diagnostics.report("Configuration error:", error)
             return 2
         if not _core.current_model():
-            print(
-                "Configuration error: model missing; set LOKI_MODEL.",
-                file=sys.stderr,
-            )
+            diagnostics.report("Configuration error: model missing; set LOKI_MODEL.")
             return 2
 
         operation = run_cli_async(

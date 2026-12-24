@@ -601,7 +601,7 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
             for command, case in zip(commands, cases):
                 with self.subTest(frontend='ACP', clipped=case[2:]):
                     outcome = await acp_commands.run(command, self.session)
-                    preview = outcome.text.split('\n', 1)[1]
+                    preview = outcome.text
                     self.assertTrue(outcome.model_text.endswith(f'\nOutput:\n```\n{preview}\n```'))
                     check(preview, list(self.manager.jobs.values())[-1], case)
 
@@ -621,6 +621,7 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(terminal_frontend, 'run_terminal_turn_async', side_effect=turn),
                 mock.patch.object(loki, 'TOOL_HOOK_PIPELINE', tool_runtime.ToolHookPipeline()),
                 contextlib.redirect_stdout(io.StringIO()) as output,
+                contextlib.redirect_stderr(io.StringIO()) as errors,
             ):
                 self.assertEqual(await terminal_frontend.async_main([], settings.Settings()), 0)
 
@@ -628,10 +629,11 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(jobs), 2 * len(cases) + 1)
         failed = jobs[len(cases)]
         self.assertEqual(failed.status, 'failed')
-        self.assertIn('Could not run command: launch refused by fixture', output.getvalue())
-        self.assertIn(f'job_id: {failed.id}', output.getvalue())
-        self.assertIn(f'stdout_path: {failed.stdout_path}', output.getvalue())
-        self.assertIn(f'stderr_path: {failed.stderr_path}', output.getvalue())
+        self.assertNotIn('launch refused', output.getvalue())
+        self.assertIn('Could not run command: launch refused by fixture', errors.getvalue())
+        self.assertIn(f'job_id: {failed.id}', errors.getvalue())
+        self.assertIn(f'stdout_path: {failed.stdout_path}', errors.getvalue())
+        self.assertIn(f'stderr_path: {failed.stderr_path}', errors.getvalue())
         self.assertEqual(len(seen), len(cases))
         for model_text, job, case in zip(seen, jobs[len(cases) + 1:], cases):
             with self.subTest(frontend='terminal', clipped=case[2:]):

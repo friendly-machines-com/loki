@@ -19,7 +19,8 @@ from dataclasses import dataclass
 
 from . import attachments
 from .arguments import USAGE, parse_cli_args, preflight as argument_preflight
-from .diagnostics import debug_json, exception_text
+from . import diagnostics
+from .diagnostics import ERROR_COLOR, debug_json, exception_text
 from .jobs import ManualShellError
 from . import command_deliveries
 from . import compactions
@@ -53,7 +54,6 @@ from .connections import (
 )
 from . import loki as _core
 from .loki import (
-    ERROR_COLOR,
     EXPLORE_TOOLS,
     PLAN_TOOLS,
     TOOL_CALL_COLOR,
@@ -77,7 +77,6 @@ from .loki import (
     mark_chat_log_dirty,
     new_chat_log,
     new_chat_log_path,
-    print_shell_cwd,
     record_agent_mode_instruction,
     reinstall_provider,
     resolve_chat_log_path,
@@ -97,7 +96,7 @@ from .connections import (
     make_runtime_config,
 )
 from .terminals import (
-    input_session, restore_output_area_after_input, terminal, terminal_output_mode)
+    diagnostic, input_session, restore_output_area_after_input, terminal, terminal_output_mode)
 
 
 logger = logging.getLogger(__name__)
@@ -176,10 +175,7 @@ def _echo_immediate(text: str):
 def _immediate_ps(argument: str):
     # Sync by contract: JobManager transitions contain no awaits, so they
     # cannot interleave with a running turn.
-    try:
-        result = _core.run_ps(argument)
-    except Exception as error:
-        result = f"Could not inspect or control jobs: {error}"
+    result = _core.run_ps(argument)
     # Spool contents and command text are untrusted; do not emit their ANSI.
     terminal.write_text(result, multiline=True)
     print()
@@ -188,13 +184,14 @@ def _immediate_ps(argument: str):
 
 def _immediate_todo(argument: str):
     if argument:
-        result = "usage: /todo"
-    else:
-        try:
-            result = _core.run_todoread()
-        except Exception:
-            logger.debug("Could not read session todos", exc_info=True)
-            result = "Could not read the todos saved for this session."
+        diagnostic("usage: /todo")
+        return
+    try:
+        result = _core.run_todoread()
+    except Exception:
+        logger.debug("Could not read session todos", exc_info=True)
+        diagnostic("/todo: Could not read the todos saved for this session.")
+        return
     _emit_immediate_output("/todo", result)
 
 
@@ -205,7 +202,6 @@ def _immediate_status(argument: str):
     # interleave with this monitor operation or its dirty-state reset.
     from . import response_headers
     command = f"/status {argument}".rstrip()
-    is_error = False
     try:
         config = current_config()
         store = current_session().response_headers
@@ -217,16 +213,8 @@ def _immediate_status(argument: str):
             text = response_headers.status_text(config, store, argument)
     except (OSError, ValueError, OverflowError) as error:
         action = "save" if argument == "save" else "read"
-        text = f"Could not {action} response status: {exception_text(error)}"
-    except Exception as error:  # noqa: BLE001 - reported, not fatal
-        text = f"Command failed: {exception_text(error)}"
-        is_error = True
-    # There is no task completion callback to contain display failures here;
-    # a failed diagnostic must not terminate the input owner or the live turn.
-    try:
-        _emit_immediate_output(command, text, is_error=is_error)
-    except Exception as error:  # noqa: BLE001 - reported, not fatal
-        logger.error("Could not display %s output: %s", command, error)
+        raise ValueError(f"Could not {action} response status: {exception_text(error)}") from error
+    _emit_immediate_output(command, text)
 
 
 def _immediate_account_read(argument: str):
@@ -238,7 +226,8 @@ def _immediate_account_read(argument: str):
     as_json = "--json" in argument.split()
     context = provider_controls.ControlContext(
         config=current_config(),
-        credential_authority=current_session().credential_authority)
+        credential_authority=current_session().credential_authority,
+        report=diagnostic)
 
     async def read():
         result = await _read_account_control(context, tokens[0])
@@ -252,8 +241,8 @@ def _immediate_account_read(argument: str):
 
 
 def _queue_usage():
-    print("usage: /queue [texts | txt | images | img | audio | media] "
-          "[delete ID | move ID before OTHER_ID | move ID end | edit ID TEXT]")
+    diagnostic("usage: /queue [texts | txt | images | img | audio | media] "
+               "[delete ID | move ID before OTHER_ID | move ID end | edit ID TEXT]")
 
 
 def _print_queued_texts():
@@ -298,7 +287,7 @@ def _queue_entry(word, entries, label):
     for entry in entries:
         if entry.id == entry_id:
             return entry
-    print(f"{label} ID {word} is no longer pending.")
+    diagnostic(f"{label} ID {word} is no longer pending.")
     return None
 
 
@@ -324,9 +313,9 @@ def _immediate_queue(argument: str):
         return
     if media and words[1] == "edit":
         if collection == "images":
-            print("A staged image cannot be edited; delete it and stage another with /image PATH.")
+            diagnostic("A staged image cannot be edited; delete it and stage another with /image PATH.")
         else:
-            print("Delete the attachment and stage another with /audio PATH or /image PATH.")
+            diagnostic("Delete the attachment and stage another with /audio PATH or /image PATH.")
         return
     if len(words) < 3 or not (media or collection == "texts"):
         _queue_usage()
@@ -380,47 +369,34 @@ def _immediate_queue(argument: str):
         _print_staged_media(collection)
 
 
-def _emit_immediate_output(command, text, *, is_error=False):
-    """Display a monitor answer now, isolated from either adjacent delta.
-
-    Compaction's bracketed notices omit the command header, but still need
-    the same output-area restoration and isolation from streaming text.
-    No awaits or turn-running check: even a delayed read answers during a
-    running turn. Do not feed or finish assistant_markdown here. A failed
-    command uses stderr for both text and style; stdout's color controls
-    would otherwise be written even when stderr was redirected. Reset
-    before the final newline so the following prompt/scroll-fill is neutral.
-    """
+def _emit_immediate_output(command, text):
+    """Display requested data between deltas without feeding or finishing Markdown."""
     if not text:
         return
-    file = sys.stderr if is_error else sys.stdout
-    styled = is_error and file.isatty()
     restore_output_area_after_input()
-    print(file=file)
+    print()
+    if command is not None:
+        terminal.write_text(command.strip())
+        print(":")
+    terminal.write_text(text, multiline=True)
+    print(flush=True)
+
+
+@contextlib.contextmanager
+def _immediate_errors(command):
+    # The input owner cannot wait on account reads. Give errors before and
+    # after suspension the same destination without ending the active turn.
     try:
-        if styled:
-            terminal.set_background_color(ERROR_COLOR, file=file)
-        if command is not None:
-            terminal.write_text(command.strip(), file=file)
-            print(":", file=file)
-        terminal.write_text(text, multiline=True, file=file)
-    finally:
-        if styled:
-            terminal.reset_colors_and_flags(file=file)
-    print(file=file)
-    file.flush()
+        yield
+    except (OSError, ValueError) as error:
+        diagnostic(f"{command.strip()}:", exception_text(error))
+    except Exception as error:  # noqa: BLE001 - reported, not fatal
+        diagnostic(f"{command.strip()}: Command failed:", exception_text(error))
 
 
 async def _run_immediate(command, outcome):
-    # Async handlers return their rendering. Both success and failure are
-    # displayed immediately as separate monitor blocks, never conversation.
-    try:
-        text = await outcome
-    except Exception as error:  # noqa: BLE001 - reported, not fatal
-        _emit_immediate_output(
-            command, f"Command failed: {exception_text(error)}", is_error=True)
-        return
-    _emit_immediate_output(command, text)
+    with _immediate_errors(command):
+        _emit_immediate_output(command, await outcome)
 
 
 _immediate_tasks: set = set()
@@ -459,7 +435,8 @@ def _dispatch_immediate(parsed: command_deliveries.ParsedCommand):
     is a coroutine the caller either awaits (queue-fed dispatch) or schedules
     (input-owner dispatch).
     """
-    return _IMMEDIATE_HANDLERS[parsed.name](parsed.argument)
+    with _immediate_errors(f"/{parsed.name} {parsed.argument}"):
+        return _IMMEDIATE_HANDLERS[parsed.name](parsed.argument)
 
 
 def _submit_immediate(text: str) -> bool:
@@ -485,7 +462,7 @@ def _submit_immediate(text: str) -> bool:
                 if error is not None:
                     # A broken display still must not leave an unobserved
                     # task exception or affect the active turn.
-                    logger.error("Could not display %s output: %s", text, error)
+                    diagnostic(f"Could not display {text} output:", exception_text(error))
 
         task.add_done_callback(finished)
     return True
@@ -541,29 +518,18 @@ def _print_tool_args(args):
     print()
 
 
-def _print_text_line(prefix, text, *, file=None, multiline=False):
-    print(prefix, end="", file=file)
-    terminal.write_text(str(text), multiline=multiline, file=file)
-    print(file=file)
+def _print_text_line(prefix, text, *, multiline=False):
+    print(prefix, end="")
+    terminal.write_text(str(text), multiline=multiline)
+    print()
 
 
-def _print_repr_line(prefix, value, *, file=None):
-    _print_text_line(prefix, repr(value), file=file)
+def _print_repr_line(prefix, value):
+    _print_text_line(prefix, repr(value))
 
 
 def _report_model_list_errors(text):
-    print("Model list failed:", file=sys.stderr)
-    terminal.write_text(text, multiline=True, file=sys.stderr)
-    print(file=sys.stderr)
-    sys.stderr.flush()
-
-
-def _report_hook_stderr(command, text):
-    sys.stdout.flush()
-    print(f"Hook {command[0]!r} stderr:", file=sys.stderr)
-    terminal.write_text(text, multiline=True, file=sys.stderr)
-    print(file=sys.stderr)
-    sys.stderr.flush()
+    diagnostic("Model list failed:", text)
 
 
 class _ResumeTranscriptPresenter:
@@ -611,53 +577,36 @@ class _ResumeTranscriptPresenter:
         print("----")
 
 
+_REQUEST_ERROR_TITLES = {
+    "api_error": "Request failed:",
+    "credential_error": "Credential error:",
+    "network_error": f"{computer}: NETWORK ERROR:",
+    "transcript_error": "Transcript error:",
+    "provider_error": "Provider protocol error:",
+    "stream_error": "Streaming response error:",
+}
+
+
 def _terminal_agent_event(event: dict, *, ui_settings=None):
-    # Error branches reset attributes before emitting their final newline. That
-    # prevents terminal scroll-fill from inheriting the red background.
     kind = event.get("type")
-    if kind == 'model_switch':
-        _print_text_line('', event['text'], file=sys.stderr)
+    if kind == "reasoning_end":
+        print(flush=True)
+    _core.report_turn_notice(event, diagnostic)
+    if kind == "model_switch":
         _redraw_status()
     elif kind == "max_loops":
-        print("\n[!] [Max Loop Limit Reached - Stopping Autonomous Execution]")
-    elif kind in ["api_error", "credential_error"]:
-        terminal.set_background_color(ERROR_COLOR)
+        diagnostic("Max Loop Limit Reached - Stopping Autonomous Execution", severity="warning")
+    elif kind in _REQUEST_ERROR_TITLES:
         error = event["error"]
-        terminal.write_text(model_requests.format_error(error), multiline=True)
-        terminal.reset_colors_and_flags()
-        print()
+        diagnostic(_REQUEST_ERROR_TITLES[kind], model_requests.format_error(error))
         if isinstance(error, credential_capabilities.SubscriptionRestartRequired):
-            print("Use /quit to exit. To reopen a saved chat, run 'loki --resume'.")
-    elif kind == "network_error":
-        # Same bracketing as the other error branches: the leading blank line
-        # stays uncolored, then the label and body carry the error color, and
-        # the reset precedes the final newline so scroll-fill stays neutral.
-        print()
-        terminal.set_background_color(ERROR_COLOR)
-        print(f"{computer}: NETWORK ERROR: ", end="")
-        terminal.write_text(
-            model_requests.format_error(event["error"]), multiline=True)
-        terminal.reset_colors_and_flags()
-        print()
-    elif kind == "transcript_error":
-        terminal.set_background_color(ERROR_COLOR)
-        error = event["error"]
-        print("Transcript error: ", end="")
-        terminal.write_text(model_requests.format_error(error), multiline=True)
-        terminal.reset_colors_and_flags()
-        print()
-        sys.stdout.flush()
-        payload = getattr(error, "payload", None)
-        if payload is not None:
-            debug_json(logger, "Provider payload:", payload)
-    elif kind == "provider_error":
-        terminal.set_background_color(ERROR_COLOR)
-        error = event["error"]
-        print("Provider protocol error: ", end="")
-        terminal.write_text(model_requests.format_error(error), multiline=True)
-        terminal.reset_colors_and_flags()
-        print()
-        sys.stdout.flush()
+            diagnostic("Use /quit to exit. To reopen a saved chat, run 'loki --resume'.", severity="info")
+        if kind == "stream_error":
+            config = current_config()
+            if config is None or config.chat_provider.kind != google_subscriptions.PROTOCOL:
+                diagnostic("Set LOKI_STREAM=0 to disable streaming for this connection.", severity="info")
+        if kind in ["transcript_error", "stream_error"] and getattr(error, "payload", None) is not None:
+            debug_json(logger, "Provider payload:", error.payload)
     elif kind == "reasoning_start":
         print()
         terminal.set_foreground_color(8)
@@ -668,11 +617,6 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
         terminal.set_foreground_color(8)
         terminal.write_text(event["text"], multiline=True)
         terminal.reset_colors_and_flags()
-        sys.stdout.flush()
-    elif kind == "reasoning_end":
-        print()
-        if not event.get("complete", True):
-            print("[thinking output incomplete; partial transport output not saved]")
         sys.stdout.flush()
     elif kind == "assistant_message":
         print()
@@ -694,59 +638,22 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
     elif kind == "response_timing":
         sys.stdout.flush()
         logger.debug("LLM Response Time: %.3fs", event["elapsed"])
-    elif kind == "provider_notice":
-        text = formats.provider_notice_text(event.get("code"))
-        if text is not None:
-            print("\n\u24d8 ", end="")
-            terminal.write_text(text, multiline=True)
-            print()
     elif kind == "response_cancelled":
-        sys.stdout.flush()
         detail = ""
         if event.get("partial"):
             detail = (
                 "; partial response saved"
                 if event.get("saved")
                 else "; partial transport output was not added to history")
-        print(f"[model response cancelled{detail}]", file=sys.stderr)
-        sys.stderr.flush()
+        diagnostic(f"model response cancelled{detail}", severity="info")
     elif kind in ["response_incomplete", "response_failed"]:
-        sys.stdout.flush()
         status = "incomplete" if kind == "response_incomplete" else "failed"
-        print(f"[model response {status}; provider output saved]",
-              file=sys.stderr)
-        detail = event.get("protocol_data")
+        diagnostic(f"model response {status}; provider output saved")
         text = recoveries.failure_fields(event)["error_message"]
         if text:
-            _print_text_line("Reason: ", text, file=sys.stderr, multiline=True)
-        sys.stderr.flush()
-        if detail:
-            debug_json(logger, "Provider response details:", detail)
-    elif kind == "stream_error":
-        error = event["error"]
-        terminal.set_background_color(ERROR_COLOR)
-        print("Streaming response error: ", end="")
-        terminal.write_text(model_requests.format_error(error), multiline=True)
-        config = current_config()
-        if config is None or config.chat_provider.kind != google_subscriptions.PROTOCOL:
-            print("\nSet LOKI_STREAM=0 to disable streaming for this connection.", end="")
-        terminal.reset_colors_and_flags()
-        print()
-        sys.stdout.flush()
-        payload = getattr(error, "payload", None)
-        if payload is not None:
-            debug_json(logger, "Provider payload:", payload)
-    elif kind == "tool_input_repaired":
-        terminal.set_foreground_color(TOOL_CALL_COLOR)
-        _print_repr_line(
-            f"{computer}: Repaired Tool Input: ", event["name"])
-        for repair in event["repairs"]:
-            print("  ", end="")
-            terminal.write_text(repr(repair["display_path"]))
-            print(": ", end="")
-            terminal.write_text(repair["rule"].replace("_", " "))
-            print()
-        terminal.reset_colors_and_flags()
+            diagnostic("Reason:", text)
+        if event.get("protocol_data"):
+            debug_json(logger, "Provider response details:", event["protocol_data"])
     elif kind == "tool_call":
         terminal.set_foreground_color(TOOL_CALL_COLOR)
         # Blank line before the block, matching "User:" and "<model>:".
@@ -770,7 +677,7 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
     elif kind == "compaction_started":
         _terminal_activity.set_compaction_running(True)
         if event.get("text"):
-            _emit_immediate_output(None, event["text"])
+            diagnostic(event["text"], severity="info")
     elif kind in ["compaction_completed", "compaction_failed", "compaction_cancelled"]:
         started = event.get("compaction_id") is not None
         if started:
@@ -778,13 +685,15 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
             # still unwinding. Only the executor's outcome ends the bold state.
             _terminal_activity.set_compaction_running(False)
         if kind == "compaction_completed" and started:
-            _emit_immediate_output(None, "[Context compacted]")
+            diagnostic("Context compacted", severity="info")
             if event.get("summary") is not None:
                 _emit_immediate_output(None, event["summary"].display_text)
+        elif kind == "compaction_failed":
+            diagnostic("/compact:", compactions.failure_text(event["error"]))
+        elif kind == "compaction_cancelled":
+            diagnostic(event["text"], severity="info")
         else:
-            failed = kind == "compaction_failed"
-            text = compactions.failure_text(event["error"]) if failed else event["text"]
-            _emit_immediate_output("/compact", text, is_error=failed)
+            _emit_immediate_output("/compact", event["text"])
         _redraw_status()
     elif kind == "tool_result":
         # The canonical result event.  ``tool_error`` carries only the failure
@@ -811,11 +720,11 @@ def _terminal_agent_event(event: dict, *, ui_settings=None):
 
 
 def _report_mcp_scopes(server_id, scopes):
-    _print_text_line(f"MCP scopes required for {server_id}: ", ", ".join(repr(scope) for scope in sorted(scopes)), file=sys.stderr)
+    current_session().report(f"MCP scopes required for {server_id}:", ", ".join(repr(scope) for scope in sorted(scopes)))
 
 
 def _report_mcp_cleanup_failure(server_id: str) -> None:
-    _print_text_line("Could not finish closing MCP stdio server: ", server_id, file=sys.stderr)
+    current_session().report("Could not finish closing MCP stdio server:", server_id)
 
 
 async def _run_mcp_command(command_text, reader):
@@ -826,33 +735,33 @@ async def _run_mcp_command(command_text, reader):
     if arguments in [[], ["list"]]:
         lines = connections.status() if connections is not None else []
         for line in lines or ["No approved MCP servers."]:
-            _print_text_line("", line, file=sys.stderr)
+            _print_text_line("", line)
         return
     if len(arguments) != 2 or arguments[0] not in ["connect", "disconnect"]:
-        print("Usage: /mcp list | /mcp connect ID | /mcp disconnect ID", file=sys.stderr)
+        diagnostic("Usage: /mcp list | /mcp connect ID | /mcp disconnect ID")
         return
     action, name = arguments
     if action == "disconnect":
         if connections is None or not connections.disconnect(name):
-            print("No such connected MCP server.", file=sys.stderr)
+            diagnostic("No such connected MCP server.")
             return
         try:
             await connections.settle()
         except McpError as error:
-            _print_text_line("Could not finish disconnecting MCP server: ", error, file=sys.stderr)
+            diagnostic("Could not finish disconnecting MCP server:", error)
             return
-        print("MCP server disconnected.", file=sys.stderr)
+        diagnostic("MCP server disconnected.", severity="info")
         return
     if connections is None:
-        print("No approved MCP servers. Approve one outside the chat and restart Loki.", file=sys.stderr)
+        diagnostic("No approved MCP servers. Approve one outside the chat and restart Loki.")
         return
     _terminal_activity.set_turn_running(True)
     try:
         reader.cancel_event.clear()
         count = await connections.connect(name, reader.cancel_event.is_set)
-        print(f"MCP server connected: {count} approved tool(s).", file=sys.stderr)
+        diagnostic(f"MCP server connected: {count} approved tool(s).", severity="info")
     except McpError as error:
-        _print_text_line("Could not connect MCP server: ", error, file=sys.stderr)
+        diagnostic("Could not connect MCP server:", error)
     finally:
         _terminal_activity.set_turn_running(False)
 
@@ -1048,7 +957,7 @@ async def run_thinking_picker_async(session):
         return await _run_thinking_picker_async(session)
     except KeyboardInterrupt:
         # A modal Ctrl+C dismisses the whole workflow, not the frontend.
-        return "Thinking selection cancelled."
+        return None
 
 
 async def _run_thinking_picker_async(session):
@@ -1076,45 +985,45 @@ async def _run_thinking_picker_async(session):
             print(f"{index}. {label}")
         choice = await modal.prompt("Control (number selects, empty cancels): ")
         if not choice:
-            return "Thinking selection cancelled."
+            return None
         try:
             index = int(choice)
             if not 1 <= index <= len(fields):
                 raise ValueError()
             name, label, rows = fields[index - 1]
         except ValueError:
-            return "Invalid thinking control."
+            raise ValueError("Invalid thinking control.") from None
         if rows is None:
             choice = await modal.prompt("Thinking tokens (integer or default, empty cancels): ")
             if not choice:
-                return "Thinking selection cancelled."
+                return None
             try:
                 value = None if choice == "default" else int(choice)
             except ValueError:
-                return "Thinking tokens must be an integer."
+                raise ValueError("Thinking tokens must be an integer.") from None
         else:
             for index, (_value, text) in enumerate(rows, 1):
                 terminal.write_text(f"{index}. {text}", multiline=True)
                 print()
             choice = await modal.prompt("Choice (number selects, empty cancels): ")
             if not choice:
-                return "Thinking selection cancelled."
+                return None
             try:
                 index = int(choice)
                 if not 1 <= index <= len(rows):
                     raise ValueError()
                 value = rows[index - 1][0]
             except ValueError:
-                return "Invalid thinking choice."
+                raise ValueError("Invalid thinking choice.") from None
         changes = {name: value}
         if name == "mode" and value == "manual" and current_session().thinking_budget is None:
             choice = await modal.prompt("Manual thinking tokens (empty cancels): ")
             if not choice:
-                return "Thinking selection cancelled."
+                return None
             try:
                 changes["budget"] = int(choice)
             except ValueError:
-                return "Thinking tokens must be an integer."
+                raise ValueError("Thinking tokens must be an integer.") from None
         _core.set_thinking_controls(changes)
         return _core.thinking_status_text()
 
@@ -1125,13 +1034,8 @@ def _report_unavailable_reasoning_preference():
     if preference is None or (
             profile is not None and profile.supports(preference)):
         return
-    print("Reasoning effort ", end="", file=sys.stderr)
-    terminal.write_text(
-        repr(preference), file=sys.stderr)
-    print(
-        " is unavailable for the selected model; using the model default.",
-        file=sys.stderr,
-    )
+    diagnostic(f"Reasoning effort {preference!r} is unavailable for the selected model; using the model default.",
+               severity="warning")
 
 
 async def run_session_picker_async(session):
@@ -1314,8 +1218,7 @@ async def run_ask_dialog_async(session, cancel_event, question, options,
                     text, labels, multi_select=multi_select)
                 if outcome is not None:
                     return outcome
-                print("Not one of the offered choices; answer again, "
-                      "or leave empty to dismiss.")
+                diagnostic("Not one of the offered choices; answer again, or leave empty to dismiss.")
     except (KeyboardInterrupt, EOFError):
         # Ctrl+C dismisses the question (and the ordinary per-turn checks
         # will see the cancel request); EOF means nobody is left to answer.
@@ -1365,11 +1268,6 @@ def _account_actions_hint(control_id, actions):
 
 
 async def _read_account_control(context, chosen):
-    """Read data only; the caller owns rendering, including read errors.
-
-    Returning the existing ControlResult also for an unknown control or a
-    failed read keeps delayed errors out of the live streaming cursor.
-    """
     from . import provider_controls
     spec = provider_controls.find_control(context, chosen)
     if spec is None:
@@ -1378,19 +1276,18 @@ async def _read_account_control(context, chosen):
             item.id for item in provider_controls.available_controls(context))
         if names:
             lines.append(f"Available controls: {names}")
-        return provider_controls.ControlResult(lines=lines)
+        raise ValueError("\n".join(lines))
     try:
         return await spec.read(context)
     except (OSError, ValueError, OverflowError,
             authentications.CredentialError) as error:
-        return provider_controls.ControlResult(
-            lines=[f"Could not read account {chosen}: {error}"])
+        raise ValueError(f"Could not read account {chosen}: {error}") from error
 
 
 async def _confirm_account_action(modal, action, as_json):
     answer = (await modal.prompt(f"{action.confirm} [y/N]: ") or "")
     if answer.strip().lower() not in ["y", "yes"]:
-        print("Cancelled.")
+        diagnostic("Cancelled.", severity="info")
         return
     _write_control_result(await action.run(), as_json)
 
@@ -1399,9 +1296,11 @@ async def run_account_controls_async(command_text, session):
     """Run account controls; modal Ctrl+C cancels without authorizing actions."""
     try:
         return await _run_account_controls_async(command_text, session)
+    except (ValueError, OSError, OverflowError, authentications.CredentialError) as error:
+        diagnostic("/account:", exception_text(error))
     except KeyboardInterrupt:
         # In particular, an interrupted confirmation must never run its action.
-        print("Cancelled.")
+        diagnostic("Cancelled.", severity="info")
 
 
 async def _run_account_controls_async(command_text, session):
@@ -1420,12 +1319,12 @@ async def _run_account_controls_async(command_text, session):
     rest = [token for token in tokens[1:] if token != "--json"]
     as_json = "--json" in tokens[1:]
     if len(rest) > 2:
-        print("usage: /account [CONTROL [ACTION]] [--json]")
+        diagnostic("usage: /account [CONTROL [ACTION]] [--json]")
         return
     context = provider_controls.ControlContext(
         config=current_config(),
         credential_authority=current_session().credential_authority,
-    )
+        report=diagnostic)
     if not rest:
         specs = provider_controls.available_controls(context)
         if not specs:
@@ -1470,7 +1369,7 @@ async def _run_account_controls_async(command_text, session):
         (item for item in result.actions if item.id == action_id),
         None)
     if action is None:
-        print(f"No such action: {action_id}")
+        diagnostic(f"No such action: {action_id}")
         return
     async with session.modal() as modal:
         await _confirm_account_action(modal, action, as_json)
@@ -1479,12 +1378,8 @@ async def _run_account_controls_async(command_text, session):
 async def async_main(args, configuration: settings.Settings) -> int:
     try:
         options, args = parse_cli_args(args)
-    except getopt.GetoptError as error:
-        # main() handles argument errors before any terminal setup; this
-        # fallback only serves direct async_main callers.
-        _print_repr_line("loki: ", str(error), file=sys.stderr)
-        print(USAGE, end='', file=sys.stderr)
-        return 2
+    except getopt.GetoptError:
+        return argument_preflight(args)
     for option_name, _option_value in options:
         if option_name in ['-h', '--help']:
             print(USAGE, end='')
@@ -1509,11 +1404,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                 raise FileNotFoundError(shell_cwd)
             _core.change_shell_cwd(shell_cwd)
         except (FileNotFoundError, NotADirectoryError) as error:
-            _print_repr_line(
-                "Configuration error: cwd is not a directory: ",
-                str(error),
-                file=sys.stderr,
-            )
+            current_session().report("Configuration error: cwd is not a directory:", repr(str(error)))
             return 2
 
     # Bind history before the picker or saved-state restoration can change the
@@ -1533,13 +1424,10 @@ async def async_main(args, configuration: settings.Settings) -> int:
             apply_runtime_config(routes.effective_config('main') if use_policy else build_config_from_env(
                 credentials=_core.CREDENTIALS))
         except (protocols.ProtocolError, ValueError) as e:
-            _print_text_line(
-                "Configuration error: ", e, file=sys.stderr,
-                multiline=True)
+            diagnostics.report("Configuration error:", e)
             return 2
         if not current_model():
-            print("Configuration error: model missing; set LOKI_MODEL.",
-                  file=sys.stderr)
+            diagnostics.report("Configuration error: model missing; set LOKI_MODEL.")
             return 2
         return await subagents.run_cli_async(toolset or 'Explore', prompt_arg)
 
@@ -1608,9 +1496,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                 _core.reasoning_effort_from_session_state(saved_state)
             except (OSError, ValueError, json.JSONDecodeError,
                     formats.TranscriptFormatError) as e:
-                _print_text_line(
-                    "Could not resume chat: ", e, file=sys.stderr,
-                    multiline=True)
+                diagnostic("Could not resume chat:", e)
                 return 1
 
         resume_events = loaded_chat.events if loaded_chat is not None else []
@@ -1648,17 +1534,13 @@ async def async_main(args, configuration: settings.Settings) -> int:
                             shell_cwd if shell_cwd is not None
                             else saved_state.get("shell_cwd")))
                     if not confirmed:
-                        print("Resume cancelled.", file=sys.stderr)
+                        diagnostic("Resume cancelled.", severity="info")
                         return 0
             apply_runtime_config(config, events=resume_events)
         except (ConnectionDescriptorError, protocols.ProtocolError,
                 authentications.CredentialError, ValueError) as e:
-            _print_text_line(
-                "Configuration error: ", e, file=sys.stderr,
-                multiline=True)
-            print("Starting without a provider; use /model or correct the "
-                  "LOKI_* configuration.", file=sys.stderr)
-            sys.stderr.flush()
+            diagnostic("Configuration error:", e)
+            diagnostic("Starting without a provider; use /model or correct the LOKI_* configuration.", severity="warning")
             current_session().runtime_config = None
             current_session().routes = _core.selections.Routes(configuration, _core.CREDENTIALS.credential_refs())
             refreshed_descriptor = None
@@ -1666,13 +1548,9 @@ async def async_main(args, configuration: settings.Settings) -> int:
 
         if config is not None:
             if not current_model():
-                print("No model selected; use /model or set LOKI_MODEL.",
-                      file=sys.stderr)
-                sys.stderr.flush()
+                diagnostic("No model selected; use /model or set LOKI_MODEL.")
         else:
-            print("No provider configured; use /model to select one.",
-                  file=sys.stderr)
-            sys.stderr.flush()
+            diagnostic("No provider configured; use /model to select one.")
 
         # Show the catalogue without requiring a guessed identifier or model
         # request, before presenting any resumed conversation.
@@ -1727,7 +1605,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
             if argument is None:
                 return _submit_immediate(text)
             if argument:
-                _emit_immediate_output(text, "Usage: /compact", is_error=True)
+                diagnostic("Usage: /compact")
                 return True
             first = compact_requests.pending is None
             compact_requests.request()
@@ -1736,7 +1614,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
             if first:
                 session.user_messages.put_nowait(terminals.CONTROL_WAKE)
             _echo_immediate(text)
-            _emit_immediate_output(None, "[Compaction requested]" if first else "[Compaction already requested]")
+            diagnostic("Compaction requested" if first else "Compaction already requested", severity="info")
             return True
 
         async def idle_compaction():
@@ -1818,9 +1696,9 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     try:
                         await _model_command(command_text, session)
                     except KeyboardInterrupt:
-                        print('Model selection cancelled.', file=sys.stderr)
+                        diagnostic('Model selection cancelled.', severity="info")
                     except (ValueError, OSError, authentications.CredentialError) as error:
-                        _print_text_line('Model selection: ', error, file=sys.stderr, multiline=False)
+                        diagnostic('Model selection:', error)
                     continue
                 case '/model':
                     explicit_option = explicit_connection_option(_core.CREDENTIALS)
@@ -1840,10 +1718,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                                 # models.dev unreachable (network errors) or answered
                                 # with non-JSON garbage: fall back to the current
                                 # provider's own /models list in the same modal.
-                                _print_text_line(
-                                    "models.dev unavailable: ", e,
-                                    file=sys.stderr, multiline=True)
-                                sys.stderr.flush()
+                                diagnostic("models.dev unavailable:", e)
                                 models_list = await load_models_async(
                                     diagnostic_writer=_report_model_list_errors)
                                 selected_model = (
@@ -1874,20 +1749,10 @@ async def async_main(args, configuration: settings.Settings) -> int:
                                     if descriptor is not None:
                                         set_session_connection(descriptor)
                                     save_chat_log()
-                                    print(
-                                        "Selected model: ", end="",
-                                        file=sys.stderr)
-                                    terminal.write_text(
-                                        repr(selected_label), file=sys.stderr)
-                                    terminal.write_text(
-                                        selected_via, file=sys.stderr)
-                                    print(file=sys.stderr)
+                                    diagnostic("Selected model:", f"{selected_label!r}{selected_via}", severity="info")
                                     _report_unavailable_reasoning_preference()
-                                    sys.stderr.flush()
                                     continue
-                                print("Model selection cancelled.",
-                                      file=sys.stderr)
-                                sys.stderr.flush()
+                                diagnostic("Model selection cancelled.", severity="info")
                                 continue
                         except KeyboardInterrupt:
                             # Includes the outage picker and endpoint approval.
@@ -1896,14 +1761,11 @@ async def async_main(args, configuration: settings.Settings) -> int:
                             picked = None
                         except (authentications.CredentialError,
                                 protocols.ProtocolError, ValueError) as error:
-                            _print_text_line(
-                                "Could not switch model: ", error,
-                                file=sys.stderr, multiline=True)
-                            picked = None
+                            diagnostic("Could not switch model:", error)
+                            continue
                     if picked is None:
                         # User cancelled at either menu; keep the current model.
-                        print("Model selection cancelled.", file=sys.stderr)
-                        sys.stderr.flush()
+                        diagnostic("Model selection cancelled.", severity="info")
                         continue
                     try:
                         if isinstance(
@@ -1925,23 +1787,15 @@ async def async_main(args, configuration: settings.Settings) -> int:
                                 f" via {provider_id!r}"
                                 if provider_id else "")
                     except (protocols.ProtocolError, ValueError) as e:
-                        _print_text_line(
-                            "Could not switch model: ", e,
-                            file=sys.stderr, multiline=True)
-                        sys.stderr.flush()
+                        diagnostic("Could not switch model:", e)
                         continue
                     _core.remember_routes(manual=True)
                     descriptor = active_connection_descriptor()
                     if descriptor is not None:
                         set_session_connection(descriptor)
                     save_chat_log()
-                    print("Selected model: ", end="", file=sys.stderr)
-                    terminal.write_text(
-                        repr(current_model()), file=sys.stderr)
-                    terminal.write_text(via, file=sys.stderr)
-                    print(file=sys.stderr)
+                    diagnostic("Selected model:", f"{current_model()!r}{via}", severity="info")
                     _report_unavailable_reasoning_preference()
-                    sys.stderr.flush()
                     continue
                 case _ if command_text == '/thinking' or command_text.startswith('/thinking '):
                     try:
@@ -1949,29 +1803,34 @@ async def async_main(args, configuration: settings.Settings) -> int:
                         text = (_core.thinking_command(argument) if argument
                                 else await run_thinking_picker_async(session))
                     except (ValueError, OSError) as error:
-                        text = str(error)
-                    terminal.write_text(text, multiline=True, file=sys.stderr)
-                    print(file=sys.stderr)
+                        diagnostic("/thinking:", error)
+                        continue
+                    if text is None:
+                        diagnostic("Thinking selection cancelled.", severity="info")
+                    else:
+                        _print_text_line("", text, multiline=True)
                     continue
                 case _ if command_text == '/trace' or command_text.startswith('/trace '):
                     try:
                         text = _core.trace_command(command_text[6:].strip())
                     except (ValueError, OSError) as error:
-                        text = str(error)
-                    terminal.write_text(text, multiline=True, file=sys.stderr)
-                    print(file=sys.stderr)
+                        diagnostic("/trace:", error)
+                    else:
+                        _print_text_line("", text, multiline=True)
                     continue
                 case _ if command_text == '/effort' or command_text.startswith('/effort '):
-                    print("Use /thinking effort VALUE.", file=sys.stderr)
+                    diagnostic("Use /thinking effort VALUE.", severity="warning")
                     continue
                 case '/pwd':
-                    print_shell_cwd(
-                        text_writer=terminal.write_text)
+                    _print_text_line("cwd: ", current_shell_cwd())
                     continue
                 case _ if command_text == '/cd' or command_text.startswith('/cd '):
-                    change_shell_cwd_from_text(
-                        command_text[3:].strip(),
-                        text_writer=terminal.write_text)
+                    try:
+                        cwd = change_shell_cwd_from_text(command_text[3:].strip())
+                    except (ValueError, OSError) as error:
+                        diagnostic("cd:", error)
+                    else:
+                        _print_text_line("cwd: ", cwd)
                     continue
                 case _ if (attachment := attachments.parse_command(user_in)) is not None:
                     kind, path = attachment
@@ -1981,34 +1840,21 @@ async def async_main(args, configuration: settings.Settings) -> int:
                             path, kind, base_dir=current_shell_cwd(),
                             allowed_audio=config.chat_provider.audio_formats if config else frozenset())
                     except AttachmentError as error:
-                        sys.stdout.flush()
-                        print(f"{kind}: ", end="", file=sys.stderr)
-                        terminal.write_text(
-                            str(error), file=sys.stderr)
-                        print(file=sys.stderr)
-                        sys.stderr.flush()
+                        diagnostic(f"{kind}:", error)
                         continue
                     _queued_inputs.stage_media(item)
                     _terminal_activity.update_media_counts()
-                    sys.stdout.flush()
-                    print(f"Attached {kind} for next prompt: ", end="", file=sys.stderr)
-                    terminal.write_text(display_path(item.path), file=sys.stderr)
-                    print(f" ({item.media_type}, {item.byte_size} bytes)", file=sys.stderr)
-                    sys.stderr.flush()
+                    diagnostic(f"Attached {kind} for next prompt:",
+                               f"{display_path(item.path)} ({item.media_type}, {item.byte_size} bytes)", severity="info")
                     continue
                 case _:
                     if command_text.startswith('!'):  # direct command execution
                         cmd = user_in[1:].strip()
-                        print(
-                            f"{computer}: [Running local command: ",
-                            end="")
-                        terminal.write_text(cmd)
-                        print("]")
+                        diagnostic("Running local command:", cmd, severity="info")
                         try:
                             cmd_output = await run_bang_async(cmd)
                         except ManualShellError as error:
-                            terminal.write_text(str(error), multiline=True)
-                            print()
+                            diagnostic("Local command:", error)
                             continue
                         terminal.write_text(cmd_output, multiline=True)
                         print()
@@ -2019,15 +1865,11 @@ async def async_main(args, configuration: settings.Settings) -> int:
 
             if current_config() is None:
                 sys.stdout.flush()
-                print("No provider configured; use /model to select one.",
-                      file=sys.stderr)
-                sys.stderr.flush()
+                diagnostic("No provider configured; use /model to select one.")
                 continue
             if not current_model():
                 sys.stdout.flush()
-                print("No model selected; use /model or set LOKI_MODEL.",
-                      file=sys.stderr)
-                sys.stderr.flush()
+                diagnostic("No model selected; use /model or set LOKI_MODEL.")
                 continue
 
             user_content = []
@@ -2037,7 +1879,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                 allowed = current_config().chat_provider.audio_formats
                 user_content.extend(entry.attachment.content_block(allowed_audio=allowed) for entry in pending_media)
             except AttachmentError as error:
-                print(f"{error} Select a compatible model or remove the recording with /queue audio.", file=sys.stderr)
+                diagnostic("Audio:", f"{error} Select a compatible model or remove the recording with /queue audio.")
                 continue
             record_agent_mode_instruction()
             current_transcript().append(
@@ -2065,7 +1907,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                 if turn_events is not None:
                     turn_events.append({"type": "response_cancelled"})
                 terminal.reset_colors_and_flags()
-                print("\n\n? [EMERGENCY STOP] Agent execution cancelled by user!")
+                diagnostic("EMERGENCY STOP: Agent execution cancelled by user!")
                 continue
             except BaseException as error:
                 turn_error = error
@@ -2084,8 +1926,7 @@ async def async_main(args, configuration: settings.Settings) -> int:
                     _terminal_activity.set_turn_running(False)
 
             if dummy_turn and not dummy_model_hint_shown:
-                print("Hint: delete the leading ! and type /model to select a model.",
-                      flush=True)
+                diagnostic("Hint: delete the leading ! and type /model to select a model.", severity="info")
                 dummy_model_hint_shown = True
 
         pending_media.clear()
@@ -2144,19 +1985,15 @@ async def _run_frontend(args) -> int:
     # prompt's text may itself be '--headless'.
     options, _positional = parse_cli_args(args)
     headless = any(name == '--headless' for name, _value in options)
+    report = diagnostics.report if headless else diagnostic
+    current_session().report = report
     try:
         configuration = await settings.load_settings(
-            strict=True, on_error=lambda warning: _print_text_line(
-                "Configuration warning: ", warning,
-                file=sys.stderr, multiline=True))
+            strict=True, on_error=lambda warning: report("Configuration warning:", warning, severity="warning"))
         configuration.check_routing(current_session().credential_authority)
-        configure_tool_hook_pipeline(
-            configuration, stderr_reporter=_report_hook_stderr)
+        configure_tool_hook_pipeline(configuration, stderr_reporter=report)
     except settings.SettingsError as error:
-        _print_text_line(
-            "Configuration error: ", error,
-            file=sys.stderr, multiline=True)
-        sys.stderr.flush()
+        report("Configuration error:", error)
         return 2
     cleanup_done = False
     cleanup_failed = False
@@ -2169,12 +2006,7 @@ async def _run_frontend(args) -> int:
             cleanup_failed = True
             # Terminal cleanup is best-effort: one failed restore step should
             # not prevent later steps from disabling modes or resetting colors.
-            print(
-                f"Cleanup error: {type(e).__name__}: ", end="",
-                file=sys.stderr)
-            terminal.write_text(str(e), file=sys.stderr)
-            print(file=sys.stderr)
-            sys.stderr.flush()
+            report(f"Cleanup error: {type(e).__name__}:", e)
 
     def clean_up(*args, **kwargs):
         nonlocal cleanup_done
@@ -2223,7 +2055,7 @@ async def _run_frontend(args) -> int:
         finally:
             clean_up()
     if exit_status == 130:
-        print("\nCancelled.", file=sys.stderr)
+        report("Cancelled.", severity="info")
     if exit_status == 0 and cleanup_failed:
         return 1
     return exit_status
@@ -2241,12 +2073,7 @@ async def _run_credential_runtime(
                 credential_capabilities.CapabilityError,
                 OSError,
         ) as error:
-            _print_text_line(
-                "Configuration error: credential capability: ",
-                error,
-                file=sys.stderr,
-                multiline=True,
-            )
+            diagnostics.report("Configuration error: credential capability:", error)
             return 2
         if runtime is None:
             return 1

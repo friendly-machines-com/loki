@@ -3,6 +3,8 @@
 import getopt
 import sys
 
+from . import diagnostics
+
 
 _ALLOW_ABSTRACT_UNIX = '--allow-tool-host-abstract-unix'
 _ABSTRACT_UNIX_POLICY = '--tool-host-abstract-unix'
@@ -92,7 +94,7 @@ def preflight(args, *, reject_positionals=False):
         if reject_positionals and positional:
             raise getopt.GetoptError("unexpected positional arguments")
     except getopt.GetoptError as error:
-        print(f"loki: {str(error)!r}", file=sys.stderr)
+        diagnostics.report("loki:", repr(str(error)))
         print(USAGE, end="", file=sys.stderr)
         return 2
     if any(name in ["-h", "--help"] for name, _value in options):

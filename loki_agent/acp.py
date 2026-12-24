@@ -17,6 +17,7 @@ import os
 import sys
 import uuid
 
+from . import diagnostics
 from . import (
     __version__,
     acp_events,
@@ -382,6 +383,7 @@ class Front:
         self._next_client_request_id = 0
         self._client_supports_form_elicitation = False
         self._client_supports_compaction = False
+        self._client_supports_notices = False
         # This live connection selects its dialect before any session work.
         # Failed repeated initialization cannot replace the last success.
         self.protocol_version = None
@@ -515,8 +517,7 @@ class Front:
                 self._lost_reply.set_result(error)
             return
         if message.get("id") is None:
-            print(f"ACP notification {message.get('method')!r} failed: "
-                  f"{error!r}", file=sys.stderr)
+            diagnostics.report(f"ACP notification {message.get('method')!r} failed:", repr(error))
         else:
             detail = {"code": getattr(error, "code", acps.INTERNAL_ERROR), "message": str(error)}
             data = getattr(error, "data", None)
@@ -890,6 +891,8 @@ class Front:
         )
         self.protocol_version = selected
         self._client_supports_compaction = compaction
+        self._client_supports_notices = (isinstance(session_capabilities, dict)
+                                         and isinstance(session_capabilities.get("notices"), dict))
         self._client_supports_form_elicitation = form_elicitation
         if selected == 2:
             return {"protocolVersion": 2, "info": dict(AGENT_INFO),
@@ -1333,6 +1336,7 @@ class Front:
                     # never given a question tool that always fails.
                     "formElicitation": self._client_supports_form_elicitation,
                     "compaction": self._client_supports_compaction,
+                    "notices": self._client_supports_notices,
                 },
             )
             raw_descriptor = (prepared or {}).get(

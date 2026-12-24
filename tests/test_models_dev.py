@@ -1487,10 +1487,9 @@ class PickerTests(unittest.TestCase):
             models._index_cache = saved
         self.assertIsNone(result)
 
-    def test_run_flat_model_picker_empty_list_returns_none(self):
-        result = asyncio.run(models.run_flat_model_picker_async(
-            _input_script([]), [], text_writer=_write_text))
-        self.assertIsNone(result)
+    def test_run_flat_model_picker_empty_list_is_not_cancellation(self):
+        with self.assertRaisesRegex(ValueError, "No models available"):
+            asyncio.run(models.run_flat_model_picker_async(_input_script([]), [], text_writer=_write_text))
 
     def test_run_flat_model_picker_cancel_returns_none(self):
         result = asyncio.run(models.run_flat_model_picker_async(

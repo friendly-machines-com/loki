@@ -21,7 +21,7 @@ import sys
 from dataclasses import dataclass
 
 from . import connections, credential_capabilities, google_subscriptions, host_ipc, mcp_profiles, protocols
-from . import runtime_isolation, settings
+from . import diagnostics, runtime_isolation, settings
 from .authentications import CredentialBroker, CredentialUnavailable
 from .credential_errors import CredentialStorageError
 from .credentials import CredentialInventory, CredentialStore
@@ -151,7 +151,7 @@ class CredentialSupervisor:
         try:
             approvals = self.storage.load_mcp_profiles()
         except (CredentialStorageError, OSError):
-            print("Could not load approved MCP servers. Check 'loki auth mcp list'.", file=sys.stderr)
+            diagnostics.report("Could not load approved MCP servers. Check 'loki auth mcp list'.", bracketed=True)
             return []
         for stored in approvals:
             profile = stored.profile

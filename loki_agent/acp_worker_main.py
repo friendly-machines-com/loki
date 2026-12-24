@@ -11,6 +11,7 @@ import getopt
 import os
 import sys
 
+from . import diagnostics
 from . import credential_capabilities, credential_runtimes, host_ipc
 from . import runtime_isolation
 from .arguments import read_abstract_unix_launch_args
@@ -32,10 +33,7 @@ async def amain(owner_fd: int, capability_fd: int, write, *, allow_abstract_unix
             credential_capabilities.CapabilityError,
             OSError,
     ) as error:
-        print(
-            f"Configuration error: credential capability: {error}",
-            file=sys.stderr,
-        )
+        diagnostics.report("Configuration error: credential capability:", error)
         return 2
     if runtime is None:
         return 1
@@ -70,10 +68,7 @@ async def _serve_connected_runtime(runtime, write, *, allow_abstract_unix=False)
                 configuration, loki.CREDENTIALS.credential_refs() if loki.CREDENTIALS is not None else frozenset())
             loki.configure_tool_hook_pipeline(configuration)
         except settings.SettingsError as error:
-            print(
-                f"Configuration error: {error!r}",
-                file=sys.stderr,
-            )
+            diagnostics.report("Configuration error:", repr(error))
             return 2
 
         reader = acps.AsyncFdLineReader(0)
@@ -174,10 +169,10 @@ def main() -> int:
             from . import acps
             write = acps.protocol_output(null_fd)
     except (ValueError, getopt.GetoptError, OSError) as error:
-        print(f"Configuration error: {error}", file=sys.stderr)
+        diagnostics.report("Configuration error:", error)
         return 2
     except (ProcessProtectionError, RuntimeIsolationError, WindowsApiError) as error:
-        print(f"Security initialization error: {error}", file=sys.stderr)
+        diagnostics.report("Security initialization error:", error)
         return 2
     # On Windows only fd 1's non-inheritable NUL reference remains now.
     # Quarantine precedes connection, so its failure owns no live runtime.

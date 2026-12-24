@@ -169,23 +169,17 @@ class RedeemTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.lines, ["Already redeemed (no change)."])
 
     async def test_ineligible_403_has_distinct_message(self):
-        result = await openai_controls._redeem(
-            context(request=_Request(response(
-                {"detail": {"code": "rate_limit_reset_ineligible"}},
-                status=403, reason="Forbidden"))),
-            "credit-1")
-
-        self.assertIn("not currently eligible", result.lines[0])
+        with self.assertRaisesRegex(OSError, "not currently eligible"):
+            await openai_controls._redeem(
+                context(request=_Request(response(
+                    {"detail": {"code": "rate_limit_reset_ineligible"}},
+                    status=403, reason="Forbidden"))), "credit-1")
 
     async def test_ambiguous_failure_reports_request_id_without_retry(self):
         request = _Request(OSError("connection reset"))
-
-        result = await openai_controls._redeem(
-            context(request=request), "credit-1")
-
+        with self.assertRaisesRegex(OSError, r"Could not confirm the reset .*request [0-9a-f-]+.*connection reset"):
+            await openai_controls._redeem(context(request=request), "credit-1")
         self.assertEqual(len(request.calls), 1)
-        self.assertIn("Could not confirm the reset", result.lines[0])
-        self.assertEqual(result.document, None)
 
 
 class UsageReadTests(unittest.IsolatedAsyncioTestCase):

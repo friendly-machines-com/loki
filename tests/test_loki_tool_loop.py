@@ -531,7 +531,7 @@ class TerminalImageCommandTests(unittest.TestCase):
                     with mock.patch.object(
                             terminal_frontend, "_queued_inputs",
                             terminal_frontend._QueuedInputs()):
-                        status, captured, stdout, _stderr = self._run_terminal(
+                        status, captured, stdout, stderr = self._run_terminal(
                             ["/image same.png", f"/queue {collection}", "first prompt",
                              "/image same.png", f"/queue {collection} delete 1",
                              "second prompt", "/quit"], tmpdir)
@@ -540,7 +540,7 @@ class TerminalImageCommandTests(unittest.TestCase):
                 for items in captured:
                     self.assertEqual([block["type"] for block in items[-1]["content"]],
                                      ["text", "image"])
-                self.assertIn("Staged image ID 1 is no longer pending.", stdout)
+                self.assertIn("Staged image ID 1 is no longer pending.", stderr)
 
     def test_empty_prompt_submits_all_staged_images_without_text(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -599,13 +599,15 @@ class TerminalImageCommandTests(unittest.TestCase):
         arguments = ["", "all", "99", "stop 99", "kill 99", "stop"]
         with tempfile.TemporaryDirectory() as tmpdir, mock.patch.object(
                 loki, "run_ps", wraps=loki.run_ps) as ps:
-            status, captured, stdout, _stderr = self._run_terminal(
+            status, captured, stdout, stderr = self._run_terminal(
                 ["/pwd"] + ["/ps " + argument for argument in arguments]
                 + ["/quit"], tmpdir)
         self.assertEqual(
             [call.args[0].strip() for call in ps.call_args_list], arguments)
-        self.assertIn("unknown job id", stdout)
-        self.assertIn("usage: /ps", stdout)
+        self.assertIn("unknown job id", stderr)
+        self.assertNotIn("unknown job id", stdout)
+        self.assertIn("cwd: ", stdout)
+        self.assertIn("usage: /ps", stderr)
         self.assertIn("No running, starting, or failed jobs.", stdout)
         self.assertIn("/ps all - history; /ps ID - tail", stdout)
         self.assertIn("/ps stop ID - stop; /ps kill ID - force termination", stdout)
@@ -1408,9 +1410,11 @@ class ModelLoadingTests(unittest.TestCase):
                     mock.patch.object(terminal_frontend, 'run_terminal_turn_async',
                                       new=mock.AsyncMock(return_value='ok')),
                     contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
                 ):
                     self.assertEqual(asyncio.run(terminal_frontend.async_main([], settings.Settings())), 0)
-                self.assertEqual(stdout.getvalue().count(hint), expected)
+                self.assertEqual(stderr.getvalue().count(f"[{hint}]"), expected)
+                self.assertNotIn(hint, stdout.getvalue())
                 self.assertNotIn(hint, str(loki.current_transcript()))
                 loki.save_chat_log()
                 with open(path, encoding='utf-8') as stream:
@@ -1425,7 +1429,7 @@ class ModelLoadingTests(unittest.TestCase):
         async def turn(*args, **kwargs):
             nonlocal turns
             turns += 1
-            self.assertNotIn('Hint:', stdout.getvalue())
+            self.assertNotIn('Hint:', stderr.getvalue())
             if turns == 1:
                 raise KeyboardInterrupt
             return 'ok'
@@ -1438,10 +1442,12 @@ class ModelLoadingTests(unittest.TestCase):
             mock.patch.object(terminal_frontend, 'restore_output_area_after_input'),
             mock.patch.object(terminal_frontend, 'run_terminal_turn_async', new=turn),
             contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
         ):
             self.assertEqual(asyncio.run(terminal_frontend.async_main([], settings.Settings())), 0)
         self.assertEqual(turns, 2)
-        self.assertEqual(stdout.getvalue().count('Hint:'), 1)
+        self.assertEqual(stderr.getvalue().count('Hint:'), 1)
+        self.assertNotIn("Hint:", stdout.getvalue())
 
     def test_normal_input_seed_uses_provider_kind_not_model_name(self):
         for kind, model, expected in [
@@ -2988,10 +2994,11 @@ class HeadlessRequestOutcomeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(isolated_response_headers())
 
-    async def request(self, *, error=None, answer=''):
+    async def request(self, *, error=None, answer='', metadata=None):
         output, diagnostics = io.StringIO(), io.StringIO()
         completion = mock.AsyncMock(side_effect=error) if error is not None else mock.AsyncMock(
-            return_value=formats.DecodedTurn([formats.message_item('assistant', answer)]))
+            return_value=formats.DecodedTurn([formats.message_item('assistant', answer)],
+                                             metadata=metadata or {}, complete=metadata is None))
         with mock.patch.object(loki.current_session(), 'agent_mode', 'normal'), \
                 mock.patch.object(loki, 'async_chat_completion', new=completion), \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(diagnostics):
@@ -3011,6 +3018,22 @@ class HeadlessRequestOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 1)
         self.assertEqual(output, '')
         self.assertIn('controlled provider protocol failure', diagnostics)
+
+    async def test_failed_response_is_not_a_successful_empty_answer(self):
+        status, output, diagnostics = await self.request(metadata={
+            'status': 'failed', 'protocol': formats.OPENAI_RESPONSES,
+            'protocol_data': {formats.OPENAI_RESPONSES: {
+                'error': {'code': 'server_error', 'message': 'controlled failure'}}}})
+        self.assertEqual(status, 1)
+        self.assertEqual(output, '')
+        self.assertIn('controlled failure', diagnostics)
+
+    async def test_token_limit_preserves_partial_answer_and_warns_separately(self):
+        status, output, diagnostics = await self.request(
+            answer='partial answer', metadata={'status': 'incomplete', 'stop_reason': 'max_tokens'})
+        self.assertEqual(status, 0)
+        self.assertEqual(output, 'partial answer\n')
+        self.assertEqual(diagnostics, 'Incomplete response: max_tokens\n')
 
     async def test_empty_answer_is_successful(self):
         self.assertEqual(await self.request(), (0, '', ''))
@@ -3434,7 +3457,7 @@ class StatusTextTests(unittest.TestCase):
         repaints, outputs = [], []
         with mock.patch.object(terminal_frontend, "_terminal_activity", activity), \
                 mock.patch.object(terminal_frontend, "_redraw_status", side_effect=lambda: repaints.append(activity.compaction_running)), \
-                mock.patch.object(terminal_frontend, "_emit_immediate_output", side_effect=lambda *args, **kwargs: outputs.append(activity.compaction_running)):
+                mock.patch.object(terminal_frontend, "diagnostic", side_effect=lambda *args, **kwargs: outputs.append(activity.compaction_running)):
             for kind in ["compaction_completed", "compaction_failed", "compaction_cancelled"]:
                 terminal_frontend._terminal_agent_event({"type": "compaction_started", "compaction_id": "test-compaction"})
                 self.assertTrue(activity.compaction_running)
@@ -7638,13 +7661,15 @@ class ResponsesToolLoopTests(unittest.TestCase):
 
     def test_terminal_provider_notice_is_not_labeled_as_assistant(self):
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()) as errors:
             terminal_frontend._terminal_agent_event({
                 "type": "provider_notice",
                 "code": formats.TRUSTED_ACCESS_FOR_CYBER,
             })
 
-        rendered = output.getvalue()
+        self.assertEqual(output.getvalue(), "")
+        rendered = errors.getvalue()
+        self.assertTrue(all(line.startswith("[Provider notice:") and line.endswith("]") for line in rendered.splitlines()))
         self.assertIn("Trusted Access", rendered)
         self.assertNotIn("Assistant:", rendered)
 

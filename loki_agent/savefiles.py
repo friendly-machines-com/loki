@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pprint import pformat
 from typing import TypeGuard
 
-from . import file_locks
+from . import diagnostics, file_locks, recoveries
 from . import formats
 from . import json_streams
 from . import private_files
@@ -711,24 +711,14 @@ class ResumeTranscriptRenderer:
         for code in formats.provider_notice_codes(event):
             text = formats.provider_notice_text(code)
             if text is not None:
-                blocks.append(("notice", [
-                    ("literal", "\u24d8 "),
-                    ("text", text),
-                ]))
+                blocks.append(("notice", [("text", diagnostics.notice_text("Provider notice:", text))]))
         status = event.get("status", "completed")
         if status != "completed":
-            block = [
-                ("literal", "[Model response "),
-                ("atom", str(status)),
-                ("literal", "]"),
-            ]
-            detail = event.get("protocol_data")
-            if detail:
-                block.extend([
-                    ("literal", "\n"),
-                    ("text", pformat(detail, width=100)),
-                ])
-            blocks.append(("status", block))
+            text = diagnostics.notice_text(f"Model response {status}")
+            reason = recoveries.failure_fields({**event, "type": f"response_{status}"})["error_message"]
+            if reason:
+                text += "\n" + diagnostics.notice_text("Reason:", reason)
+            blocks.append(("status", [("text", text)]))
         for item in event.get("items", []):
             item_type = item.get("type")
             if item_type == "message":
@@ -743,7 +733,7 @@ class ResumeTranscriptRenderer:
             elif item_type == "compaction":
                 # Native data does not itself say that local context changed;
                 # show no opaque payload through the unknown-item fallback.
-                rendered = [("notice", [("literal", "[Compaction checkpoint]")])]
+                rendered = [("notice", [("text", diagnostics.notice_text("Compaction checkpoint"))])]
             elif item_type in ["native_output", "provider_output"]:
                 rendered = self._native_item_blocks(
                     item, response_protocol=event.get("protocol"))
@@ -778,10 +768,10 @@ class ResumeTranscriptRenderer:
             # Replay walks the archive, not inference selection. Recursing into
             # a snapshot would duplicate retained messages and the existing
             # unknown-event fallback would disclose its encrypted checkpoint.
-            blocks = [("notice", [("literal", "[Context compacted]")])]
+            blocks = [("notice", [("text", diagnostics.notice_text("Context compacted"))])]
             summary = formats.CompactionSummary.from_window(item["events"])
             if summary is not None:
-                blocks.append(("notice", [("text", summary.display_text)]))
+                blocks.append(("summary", [("text", summary.display_text)]))
             return blocks
         return [("other", [
             ("literal", "[Session event: "),

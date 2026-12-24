@@ -1,7 +1,9 @@
 """Negotiated ACP dialects, insertion ownership, and real v2 wire journeys."""
 
 import asyncio
+import contextlib
 import copy
+import io
 import json
 import os
 import tempfile
@@ -21,6 +23,18 @@ setUpModule = fixtures.setUpModule
 
 
 class NegotiationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_v1_notices_require_an_object_independent_of_compaction(self):
+        front = acp.Front(None, mock.Mock(), CredentialStore({}))
+        self.addAsyncCleanup(front.shutdown)
+        for value in [{}, None, True, False, [], "yes"]:
+            with self.subTest(value=value):
+                front.initialize({"protocolVersion": 1, "clientCapabilities": {
+                    "session": {"notices": value, "compaction": {}}}})
+                self.assertEqual(front._client_supports_notices, isinstance(value, dict))
+                self.assertTrue(front._client_supports_compaction)
+        front.initialize({"protocolVersion": 1})
+        self.assertFalse(front._client_supports_notices)
+
     async def test_selected_dialect_and_failed_reinitialization_preserve_live_capabilities(self):
         front = acp.Front(None, mock.Mock(), CredentialStore({}))
         self.addAsyncCleanup(front.shutdown)
@@ -356,6 +370,28 @@ class EventIdentityTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_notices_only_reach_a_live_client_and_delivery_is_best_effort(self):
+        session = Session()
+        self.addAsyncCleanup(session.close_state)
+        packets = []
+        worker = acp_worker.Worker(session, packets.append)
+        worker.protocol_version = 2
+        worker._pending_open = acp_worker.PendingSessionOpen(None, acp_worker._UNCHANGED, 'session/new')
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            session.report('Before approval')
+            worker.commit_open()
+            session.report('Provider:', 'one\x1b\u2028two', severity='warning')
+            with mock.patch.object(worker, 'write', side_effect=BrokenPipeError()):
+                session.report('Save warning:', 'one\ntwo', severity='warning')
+            await worker.close()
+            session.report('After close')
+        updates = [packet['params']['update'] for packet in packets]
+        self.assertEqual([u['sessionUpdate'] for u in updates], ['state_update', 'notice'])
+        self.assertEqual(updates[-1], {'sessionUpdate': 'notice', 'severity': 'warning',
+                                       'title': 'Provider:', 'description': r'one^[\u2028two'})
+        self.assertEqual(errors.getvalue(), 'Before approval\nSave warning: one\nSave warning: two\nAfter close\n')
+        self.assertEqual(session.transcript_items, [])
+
     async def test_v2_only_marks_successful_requested_replay_before_current_state(self):
         session = Session()
         self.addAsyncCleanup(session.close_state)
@@ -377,6 +413,38 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChannelInsertionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_command_failures_and_missing_model_are_not_speech_or_optional_notices(self):
+        for version in [1, 2]:
+            session = Session()
+            self.addAsyncCleanup(session.close_state)
+            messages = []
+            worker = acp_worker.Worker(session, messages.append)
+            self.addAsyncCleanup(worker.close)
+            worker.protocol_version = version
+            worker.can_report_notices = True
+            with mock.patch.object(acp_worker.loki, '_DEFAULT_SESSION', session):
+                for text, reason in [["/compact extra", "Usage: /compact"], ["/account unknown", "No such account control"],
+                                     ["/image", "image:"], ["/cd /no/such/folder", "no such directory"],
+                                     ["ordinary prompt", "No model selected"]]:
+                    with self.subTest(version=version, text=text):
+                        messages.clear()
+                        await worker.handle(acps.request(1, "session/prompt", {"prompt": [formats.text_block(text)]}))
+                        if version == 2:
+                            await worker._prompt_task
+                        replies = [packet for packet in messages if packet.get("id") == 1]
+                        updates = [packet["params"]["update"] for packet in messages if "method" in packet]
+                        self.assertEqual(len(replies), 1)
+                        self.assertFalse(any(u["sessionUpdate"] in ["notice", "agent_message_chunk", "agent_message"] for u in updates))
+                        if version == 1:
+                            self.assertIn(reason, replies[0]["error"]["message"])
+                        else:
+                            self.assertEqual(list(replies[0]["result"]), ["messageId"])
+                            idle = [u for u in updates if u.get("state") == "idle"]
+                            self.assertEqual([u["stopReason"] for u in idle], ["error"])
+                            self.assertIn(reason, idle[0]["error"]["message"])
+                        if text.startswith("/"):
+                            self.assertEqual(session.transcript_items, [])
+
     async def test_v2_keys_are_validated_and_only_consumed_at_insertion(self):
         session = Session()
         self.addAsyncCleanup(session.close_state)
@@ -539,7 +607,10 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
                                 LOKI_PROVIDER=formats.OPENAI_CHAT, LOKI_API_BASE=endpoint, LOKI_MODEL="workflow-model")
         configure_container(env, workspace)
         front, diagnostics = await self._front(env, workspace, cleanup=self.addAsyncCleanup)
-        await self._request(front, 1, "initialize", {"protocolVersion": version, "info": {"name": "fifo", "version": "test"}})
+        init = {"protocolVersion": version, "info": {"name": "fifo", "version": "test"}}
+        if version == 1:
+            init["clientCapabilities"] = {"session": {"notices": {}}}
+        await self._request(front, 1, "initialize", init)
         opened, _ = await self._request(front, 2, "session/new", {"cwd": workspace})
         session_id = opened["sessionId"]
 
@@ -605,8 +676,16 @@ class WireV2Tests(fixtures._ACPFrontFixture, unittest.IsolatedAsyncioTestCase):
         updates = [p["params"]["update"] for p in packets if p.get("method") == "session/update"]
         if version == 1:
             text = "".join(u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk")
-            self.assertIn("[Auto-compacting context at 73%]", text)
-            self.assertIn("Context compaction failed" if failure else "finished A", text)
+            notices = [u for u in updates if u["sessionUpdate"] == "notice"]
+            self.assertEqual(notices[0], {"sessionUpdate": "notice", "severity": "info",
+                                          "title": "Auto-compacting context at 73%"})
+            self.assertNotIn("Auto-compacting", text)
+            self.assertNotIn("Context compaction failed", text)
+            if failure:
+                self.assertEqual(notices[-1]["severity"], "warning")
+                self.assertIn("Context compaction failed", notices[-1]["title"])
+            else:
+                self.assertIn("finished A", text)
         else:
             self.assertEqual([u["status"] for u in updates if u["sessionUpdate"] == "compaction_update"],
                              ["in_progress", "failed" if failure else "completed"])

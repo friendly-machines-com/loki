@@ -3898,12 +3898,8 @@ class LocalCommandJourneyTests(_ACPFrontFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(blob["session_state"]["shell_cwd"], destination)
 
     def _bang_model_text(self, messages, session_id, command, payload, answer):
-        import socket
         updates = _tool_updates(messages, session_id)
-        acknowledgement = updates[0]['content']['text']
-        prefix = f"{socket.gethostname()}: [Running local command: {command}]\n"
-        self.assertTrue(acknowledgement.startswith(prefix), acknowledgement)
-        output = acknowledgement.removeprefix(prefix)
+        output = updates[0]['content']['text']
         lines = output.split('\n')
         self.assertEqual(lines[:3], ['status: completed', 'exit_code: 0', 'job_id: 1'])
         for line, label, content in [(lines[3], 'stdout_path: ', payload), (lines[4], 'stderr_path: ', b'')]:
@@ -3911,7 +3907,7 @@ class LocalCommandJourneyTests(_ACPFrontFixture, unittest.IsolatedAsyncioTestCas
             with open(line.removeprefix(label), 'rb') as stream:
                 self.assertEqual(stream.read(), content)
         self.assertEqual(lines[5:], ['[stdout]', payload.decode()])
-        self.assertEqual(updates, _assistant_chunks(acknowledgement, answer))
+        self.assertEqual(updates, _assistant_chunks(output, answer))
         return f"I ran the local command `{command}`.\nOutput:\n```\n{output}\n```"
 
     async def test_shipped_commands_snapshot_bang_two_turns_and_close(self):
@@ -4965,7 +4961,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(worker.session.job_manager)
                     self.assertFalse(os.path.exists(os.path.join(root, "executed.txt")))
                     self.assertEqual(_tool_updates(messages, "prompt-owner"),
-                                     _assistant_chunks("[turn cancelled by user]"))
+                                     [])
                     with open(worker.session.chat_log_path, encoding="utf-8") as stream:
                         self.assertEqual(_conversation_pairs(json.load(stream)),
                                          [("user", [{"type": "text", "text": text}])])
@@ -5163,7 +5159,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                             pipeline.finish_turn.assert_not_awaited()
                         await asyncio.sleep(0)
                         self.assertEqual(_tool_updates(messages, "prompt-owner"),
-                                         _assistant_chunks("[turn cancelled by user]"))
+                                         [])
                     finally:
                         worker.cancel_event.set()
                         release.set()
@@ -5298,7 +5294,7 @@ class WorkerPromptOwnershipTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(json.load(stream)["status"], "cancelled")
                     completion.assert_not_awaited()
                     updates = _tool_updates(messages, "prompt-owner")
-                    self.assertEqual(updates[-1], _assistant_chunks("[turn cancelled by user]")[0])
+                    self.assertEqual(len(updates), 1)
                     preview = updates[0]["content"]["text"]
                     self.assertIn("status: cancelled", preview)
                     self.assertIn("bang-ready", preview)

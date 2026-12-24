@@ -14,7 +14,6 @@ import sys
 import os
 import asyncio
 import collections
-import contextlib
 import copy
 import hashlib
 import json
@@ -45,7 +44,6 @@ from . import process_outputs
 from . import authentications
 from . import savefiles
 from . import skills
-from . import texts
 from . import tool_runtime
 from .arguments import abstract_unix_launch_args
 from .connections import ConnectionDescriptor
@@ -538,7 +536,6 @@ def current_job_manager():
 
 computer = socket.gethostname()
 
-ERROR_COLOR = 1
 TOOL_CALL_COLOR = 5
 
 MAX_LOOP_LIMIT = 500
@@ -891,17 +888,11 @@ def run_ps(argument: str = "") -> str:
             listing += "\nfailed = job setup/launch failure, not command exit code."
         return (listing + "\n/ps all - history; /ps ID - tail; "
                 "/ps stop ID - stop; /ps kill ID - force termination")
-    # /ps renders user-command diagnostics, not tool status. Keep that text
-    # boundary here; model tools use the explicit result/exception boundary.
-    try:
-        if len(parts) == 1 and parts[0].isdecimal():
-            return run_job_status(parts[0])
-        if (len(parts) == 2 and parts[0] in ['stop', 'kill']
-                and parts[1].isdecimal()):
-            return run_job_stop(parts[1], force=parts[0] == 'kill')
-    except ValueError as error:
-        return f'Error: {error}'
-    return "usage: /ps [all | ID | stop ID | kill ID]"
+    if len(parts) == 1 and parts[0].isdecimal():
+        return run_job_status(parts[0])
+    if len(parts) == 2 and parts[0] in ['stop', 'kill'] and parts[1].isdecimal():
+        return run_job_stop(parts[1], force=parts[0] == 'kill')
+    raise ValueError("usage: /ps [all | ID | stop ID | kill ID]")
 
 
 def run_job_status(job_id: str, tail_chars: int = tool_contracts.JOB_TAIL_CHARS, *, structured=False):
@@ -1817,7 +1808,7 @@ async def run_tool_loop_async(
                 thinking=controls, reasoning_effort=controls.effort, stream=target.stream)
             publish_routes(staged)
         except (ValueError, OSError, authentications.CredentialError) as error:
-            print('Cannot switch model: ' + texts.escape_terminal_text(str(error), multiline=False), file=sys.stderr)
+            current_session().report('Cannot switch model:', error, severity='warning')
             return False
         recovery.switched()
         thinking, reasoning_effort = controls, controls.effort
@@ -2604,7 +2595,7 @@ def _switch_helper(purpose, routes, recovery, error, on_switch):
     if on_switch is not None:
         on_switch(notice)
     else:
-        print(notice['text'], file=sys.stderr, flush=True)
+        session.report(notice['text'], severity='info')
     return True
 
 
@@ -2614,7 +2605,24 @@ def _switch_event(purpose, before, after, failure):
     previous = before.choices.get(before.owner(purpose))
     detail = after.status(purpose, current_config())
     message = f'{purpose}: switched from {previous} to {detail} ({code}).'
-    return {'type': 'model_switch', 'text': texts.escape_terminal_text(message, multiline=False)}
+    return {'type': 'model_switch', 'text': message}
+
+
+def report_turn_notice(event, report):
+    """Only live, advisory events. Turn failures and tool results have their own outcomes."""
+    kind = event.get('type')
+    if kind == 'model_switch':
+        report(event['text'], severity='info')
+    elif kind == 'provider_notice':
+        text = formats.provider_notice_text(event.get('code'))
+        if text:
+            report('Provider notice:', text, severity='info')
+    elif kind == 'reasoning_end' and not event.get('complete', True):
+        report('thinking output incomplete; partial transport output not saved', severity='warning')
+    elif kind == 'tool_input_repaired':
+        details = "\n".join(f"{repair['display_path']!r}: {repair['rule'].replace('_', ' ')}"
+                            for repair in event['repairs'])
+        report(f"Repaired Tool Input: {event['name']!r}", details, severity='info')
 
 
 def make_turn_recovery(cancel_event):
@@ -2633,7 +2641,7 @@ def make_turn_recovery(cancel_event):
         return await pipeline.recover_turn(
             {**payload, "cwd": current_shell_cwd()}, cancel_event=cancel_event)
 
-    return recoveries.TurnRecovery(policy, cancel_event)
+    return recoveries.TurnRecovery(policy, cancel_event, report=current_session().report)
 
 
 async def run_turn_end_hooks_async(events, text="", *, error=None):
@@ -2668,7 +2676,7 @@ async def run_turn_end_hooks_async(events, text="", *, error=None):
     await pipeline.finish_turn(payload)
 
 
-def configure_tool_hook_pipeline(configuration, stderr_reporter=None):
+def configure_tool_hook_pipeline(configuration, stderr_reporter=diagnostics.report):
     """Install one config snapshot with this Session's launch capability.
 
     The creator captures the retained state owner and sanctioned bootstrap,
@@ -2868,50 +2876,20 @@ def record_shell_cwd_instruction():
     mark_chat_log_dirty()
 
 
-def _print_display_line(prefix, text, *, text_writer=None, file=None):
-    print(prefix, end="", file=file)
-    if text_writer is None:
-        print(repr(text), end="", file=file)
-    else:
-        text_writer(text, file=file)
-    print(file=file)
-
-
-def print_shell_cwd(text_writer=None):
-    sys.stdout.flush()
-    _print_display_line(
-        "cwd: ", current_shell_cwd(),
-        text_writer=text_writer, file=sys.stderr)
-    sys.stderr.flush()
-
-
-def change_shell_cwd_from_text(arg_text: str, text_writer=None) -> bool:
+def change_shell_cwd_from_text(arg_text: str) -> str:
+    target = _parse_cd_arg_text(arg_text)
+    # Only the slash command interprets shortcuts. Startup arguments and
+    # saved directories must look up the supplied name, even if it is '-'.
+    if not target:
+        target = paths.home_directory()
+    elif target == "-":
+        target = current_session().previous_shell_cwd
     try:
-        target = _parse_cd_arg_text(arg_text)
-        # Only the slash command interprets shortcuts. Startup arguments and
-        # saved directories must look up the supplied name, even if it is '-'.
-        if not target:
-            target = paths.home_directory()
-        elif target == "-":
-            target = current_session().previous_shell_cwd
         change_shell_cwd(target)
-    except (FileNotFoundError, NotADirectoryError) as e:
-        sys.stdout.flush()
-        _print_display_line(
-            "cd: no such directory: ", str(e),
-            text_writer=text_writer, file=sys.stderr)
-        sys.stderr.flush()
-        return False
-    except ValueError as e:
-        sys.stdout.flush()
-        _print_display_line(
-            "cd: ", str(e),
-            text_writer=text_writer, file=sys.stderr)
-        sys.stderr.flush()
-        return False
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise ValueError(f"no such directory: {error}") from error
     record_shell_cwd_instruction()
-    print_shell_cwd(text_writer=text_writer)
-    return True
+    return current_shell_cwd()
 
 
 def _parse_cd_arg_text(arg_text: str) -> str:
@@ -3097,11 +3075,10 @@ def save_chat_log(*, events=None, session_state=None, on_published=None):
                                 write_guard=partial(savefiles.guard_chat_log_revision, session.chat_log_revision))
     except OSError as error:
         if committed:
-            with contextlib.suppress(OSError):
-                print('Conversation saved, but cleanup failed: '
-                      + texts.escape_terminal_text(diagnostics.exception_text(error), multiline=False), file=sys.stderr, flush=True)
+            session.report('Conversation saved, but cleanup failed:',
+                           diagnostics.exception_text(error), severity='warning')
         elif not candidate and isinstance(error, savefiles.ChatLogConflict):
-            print(f'Conversation not saved: {error}.', file=sys.stderr, flush=True)
+            session.report('Conversation not saved:', f'{error}.')
             return False
         else:
             raise
@@ -3293,11 +3270,8 @@ def load_session_state(state: dict, *, apply_shell_cwd=True):
         if isinstance(mode, str) and mode in MODE_CYCLE_ORDER:
             session.last_instructed_agent_mode = mode
         else:
-            print(
-                "Warning: invalid saved last_instructed_agent_mode; "
-                "the next user turn will announce the current mode.",
-                file=sys.stderr,
-            )
+            session.report("Warning: invalid saved last_instructed_agent_mode; "
+                           "the next user turn will announce the current mode.", severity='warning')
     session.reasoning_effort_preference = (
         reasoning_effort_from_session_state(state))
     # Saved chat logs are untrusted input: each thinking control is
@@ -3332,10 +3306,7 @@ def load_session_state(state: dict, *, apply_shell_cwd=True):
     try:
         change_shell_cwd(loaded_shell_cwd)
     except FileNotFoundError:
-        print(
-            f"Warning: saved cwd no longer exists: {loaded_shell_cwd!r}",
-            file=sys.stderr,
-        )
+        session.report('Warning: saved cwd no longer exists:', repr(loaded_shell_cwd), severity='warning')
 
 
 def reasoning_effort_from_session_state(state: dict) -> str | None:

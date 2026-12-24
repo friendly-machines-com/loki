@@ -68,6 +68,7 @@ class ImmediateCommandTests(unittest.TestCase):
             terminal_frontend, "_terminal_activity",
             terminal_frontend.TerminalActivityStatus()))
         self.output = io.StringIO()
+        self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         self.handled = []
 
     def test_every_immediate_command_has_exactly_one_handler(self):
@@ -214,10 +215,11 @@ class ImmediateCommandTests(unittest.TestCase):
                     contextlib.redirect_stdout(self.output):
                 async with self.make_session() as session:
                     await self.command(session, "/todo clear")
-                    self.assertIn("usage: /todo", self.output.getvalue())
+                    self.assertIn("[usage: /todo]", self.errors.getvalue())
+                    self.assertNotIn("usage: /todo", self.output.getvalue())
                     self.assertEqual(self.session.session_todos, [None])
                     await self.command(session, "/todo")
-                    self.assertIn("Could not read the todos saved for this session.", self.output.getvalue())
+                    self.assertIn("Could not read the todos saved for this session.", self.errors.getvalue())
                     self.session.session_todos = []
                     await self.command(session, "/todo")
                     self.assertIn("No todos for this session.", self.output.getvalue())
@@ -370,7 +372,8 @@ class ImmediateCommandTests(unittest.TestCase):
                 self.assertTrue(terminal_frontend._submit_immediate("/status save"))
                 lock.assert_called_once()
             self.assertIn("Could not save response status: response status snapshot is busy",
-                          self.output.getvalue())
+                          self.errors.getvalue())
+            self.assertNotIn("busy", self.output.getvalue())
             self.assertNotIn("Response status saved", self.output.getvalue())
             self.assertTrue(store.dirty)
             with contextlib.closing(Store(store.path)) as saved:
@@ -393,8 +396,7 @@ class ImmediateCommandTests(unittest.TestCase):
             with mock.patch.object(terminals.os, "isatty", return_value=False), \
                     mock.patch.object(terminal_frontend,
                                       "restore_output_area_after_input"), \
-                    contextlib.redirect_stdout(self.output), \
-                    contextlib.redirect_stderr(self.output):
+                    contextlib.redirect_stdout(self.output):
                 async with self.make_session() as session:
                     for error in [OSError("unavailable\x1b]777;ATTACK\x07"),
                                   RuntimeError("unexpected failure")]:
@@ -403,16 +405,17 @@ class ImmediateCommandTests(unittest.TestCase):
                         self.assertFalse(session._producer.done())
                         self.assertFalse(terminal_frontend._immediate_tasks)
                     with mock.patch.object(terminal_frontend, "_emit_immediate_output",
-                                           side_effect=OSError("display closed")), \
-                            self.assertLogs("loki_agent.terminal_frontend", level="ERROR") as logs:
+                                           side_effect=OSError("display closed")):
                         await self.command(session, "/status all")
-                    self.assertIn("display closed", logs.output[0])
+                    self.assertIn("[/status all: display closed]", self.errors.getvalue())
                     await self.command(session, "/status all")
                     self.assertFalse(session._producer.done())
             rendered = self.output.getvalue()
-            self.assertIn("Could not read response status: unavailable^[]777;ATTACK^G", rendered)
-            self.assertNotIn("\x1b]777", rendered)
-            self.assertIn("Command failed: unexpected failure", rendered)
+            self.assertNotIn("unavailable", rendered)
+            self.assertNotIn("unexpected failure", rendered)
+            self.assertIn("Could not read response status: unavailable^[]777;ATTACK^G", self.errors.getvalue())
+            self.assertNotIn("\x1b]777", self.errors.getvalue())
+            self.assertIn("Command failed: unexpected failure", self.errors.getvalue())
             self.assertIn("'x-remaining': '8'", rendered)
             self.assertTrue(store.dirty)
             self.assertFalse(os.path.exists(store.path))
@@ -509,8 +512,7 @@ class ImmediateCommandTests(unittest.TestCase):
                                       "restore_output_area_after_input"), \
                     mock.patch.object(provider_controls, "find_control",
                                       return_value=spec), \
-                    contextlib.redirect_stdout(self.output), \
-                    contextlib.redirect_stderr(self.output):
+                    contextlib.redirect_stdout(self.output):
                 session = self.make_session()
                 session._producer = asyncio.create_task(session._produce())
                 turn = asyncio.create_task(streaming_turn())
@@ -541,9 +543,12 @@ class ImmediateCommandTests(unittest.TestCase):
                     # rendering then fails the assertion instead of hanging.
                     self.assertFalse(turn.done())
                     self.assertTrue(terminal_frontend._terminal_activity.turn_running)
-                    self.assertIn(
-                        f"ASSISTANT-PART-A\n/account usage:\n{answer}\n",
-                        self.output.getvalue())
+                    if error is None:
+                        self.assertIn(f"ASSISTANT-PART-A\n/account usage:\n{answer}\n", self.output.getvalue())
+                        self.assertEqual(self.errors.getvalue(), "")
+                    else:
+                        self.assertEqual(self.errors.getvalue(), f"[/account usage: {answer}]\n")
+                        self.assertNotIn(answer, self.output.getvalue())
                     self.assertTrue(terminal_frontend.terminal.assistant_markdown.active)
                     self.assertEqual(session.user_messages.message_count, 0)
                     self.assertEqual(self.session.transcript_items, self.initial)
@@ -553,7 +558,8 @@ class ImmediateCommandTests(unittest.TestCase):
                     await turn
                     await session._pause()
                     await terminal_frontend._cancel_immediate_tasks(session)
-            self.assertIn("\nASSISTANT-PART-B", self.output.getvalue())
+            before = "\n" if error is None else "ASSISTANT-PART-A"
+            self.assertIn(before + "ASSISTANT-PART-B", self.output.getvalue())
 
         asyncio.run(scenario())
 
@@ -605,9 +611,8 @@ class ImmediateCommandTests(unittest.TestCase):
                     contextlib.redirect_stderr(errors):
                 async with self.make_session() as session:
                     await self.command(session, "/account usage")
-            self.assertIn(
-                "/account usage:\nCould not read account usage: no key\n",
-                self.output.getvalue())
+            self.assertEqual(errors.getvalue(), "[/account usage: Could not read account usage: no key]\n")
+            self.assertNotIn("no key", self.output.getvalue())
 
         asyncio.run(scenario())
 
@@ -620,8 +625,8 @@ class ImmediateCommandTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as output:
                 asyncio.run(terminal_frontend.run_account_controls_async(
                     command, self.session))
-                self.assertIn("usage: /account [CONTROL [ACTION]] [--json]",
-                              output.getvalue())
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn("[usage: /account [CONTROL [ACTION]] [--json]]", self.errors.getvalue())
                 lookup.assert_not_called()
 
     def test_account_read_keeps_admitted_context_while_status_uses_current_session(self):
@@ -887,15 +892,11 @@ class ImmediateCommandTests(unittest.TestCase):
                                       "restore_output_area_after_input"), \
                     mock.patch.object(terminal_frontend, "_emit_immediate_output",
                                       side_effect=OSError("display closed")), \
-                    contextlib.redirect_stdout(self.output), \
-                    self.assertLogs("loki_agent.terminal_frontend", level="ERROR") as logs:
+                    contextlib.redirect_stdout(self.output):
                 self.assertTrue(terminal_frontend._submit_immediate("/account usage"))
-                failures = await asyncio.gather(
-                    *list(terminal_frontend._immediate_tasks), return_exceptions=True)
-                self.assertEqual(len(failures), 1)
-                self.assertIsInstance(failures[0], OSError)
-                self.assertEqual(str(failures[0]), "display closed")
-            self.assertIn("display closed", logs.output[0])
+                await asyncio.gather(*list(terminal_frontend._immediate_tasks))
+            self.assertEqual(self.errors.getvalue(), "[/account usage: display closed]\n")
+            self.assertNotIn("display closed", self.output.getvalue())
             self.assertEqual(self.session.transcript_items, self.initial)
 
         asyncio.run(scenario())
@@ -923,6 +924,7 @@ class ImmediateQueueTests(unittest.TestCase):
         self.initial = list(self.session.transcript_items)
         self.enterContext(mock.patch.object(loki, "_DEFAULT_SESSION", self.session))
         self.output = io.StringIO()
+        self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         self.handled = []
         self.enterContext(mock.patch.object(
             terminal_frontend, "_queued_inputs", terminal_frontend._QueuedInputs()))
@@ -1029,16 +1031,17 @@ class ImmediateQueueTests(unittest.TestCase):
         async def script(session):
             await self.command(session, f"/queue {self.text_collection}")
             for collection in invalid:
-                start = len(self.output.getvalue())
+                start = len(self.errors.getvalue())
                 await self.command(session, f"/queue {collection}")
-                self.assertIn("usage: /queue", self.output.getvalue()[start:])
+                self.assertIn("usage: /queue", self.errors.getvalue()[start:])
 
         self.run_queue_scenario(script)
         rendered = self.output.getvalue()
         self.assertIn("No queued texts anymore.", rendered)
+        self.assertNotIn("usage: /queue", rendered)
         self.assertIn(
             "usage: /queue [texts | txt | images | img | audio | media] "
-            "[delete ID | move ID before OTHER_ID | move ID end | edit ID TEXT]", rendered)
+            "[delete ID | move ID before OTHER_ID | move ID end | edit ID TEXT]", self.errors.getvalue())
         self.assertEqual(len(self.handled), 1 + len(invalid))
 
     def test_queue_texts_delete_removes_and_relists(self):
@@ -1114,10 +1117,10 @@ class ImmediateQueueTests(unittest.TestCase):
 
         self.run_queue_scenario(script)
         rendered = self.output.getvalue()
-        self.assertIn("Queued text ID 9 is no longer pending.", rendered)
+        self.assertIn("Queued text ID 9 is no longer pending.", self.errors.getvalue())
         self.assertIn(
             "usage: /queue [texts | txt | images | img | audio | media] "
-            "[delete ID | move ID before OTHER_ID | move ID end | edit ID TEXT]", rendered)
+            "[delete ID | move ID before OTHER_ID | move ID end | edit ID TEXT]", self.errors.getvalue())
         # Nothing changed, so no listing was re-printed either.
         self.assertNotIn("Queued texts (send order):", rendered)
 
@@ -1147,7 +1150,7 @@ class ImmediateQueueTests(unittest.TestCase):
             await self.command(session, f"/queue {self.image_collection} edit 1 x.png")
 
         self.run_queue_scenario(script)
-        rendered = self.output.getvalue()
+        rendered = self.errors.getvalue()
         self.assertIn(
             "A staged image cannot be edited; delete it and stage another "
             "with /image PATH.", rendered)
@@ -1157,7 +1160,7 @@ class ImmediateQueueTests(unittest.TestCase):
             await self.command(session, f"/queue {self.image_collection} delete 3")
 
         self.run_queue_scenario(script)
-        self.assertIn("Staged image ID 3 is no longer pending.", self.output.getvalue())
+        self.assertIn("Staged image ID 3 is no longer pending.", self.errors.getvalue())
 
     def test_oversized_queue_id_does_not_kill_input(self):
         async def script(session):
@@ -1191,7 +1194,7 @@ class ImmediateQueueTests(unittest.TestCase):
 
         self.run_queue_scenario(script)
         self.assertIn("Queued text ID 1 is no longer pending.",
-                      self.output.getvalue())
+                      self.errors.getvalue())
 
     def test_stale_image_ids_cannot_target_new_staging(self):
         async def script(session):
@@ -1217,7 +1220,7 @@ class ImmediateQueueTests(unittest.TestCase):
 
         self.run_queue_scenario(script)
         self.assertIn("Staged image ID 1 is no longer pending.",
-                      self.output.getvalue())
+                      self.errors.getvalue())
 
     def test_id_moves_preserve_identity_and_reject_position_syntax(self):
         async def script(session):

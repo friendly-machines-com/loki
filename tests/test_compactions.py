@@ -188,9 +188,10 @@ class CompactionFormatTests(unittest.TestCase):
         self.assertEqual(tracker.snapshot(archive, identity, None, live=True).usage.used, 110)
         rendered = str(savefiles.ResumeTranscriptRenderer().presentation(archive))
         classified = str([replays.classify_event(event) for event in archive])
+        self.assertIn("[Context compacted]", rendered)
+        self.assertNotIn("Context compacted", classified)
         for text in [rendered, classified]:
             self.assertEqual(text.count("original user"), 1)
-            self.assertIn("Context compacted", text)
             self.assertNotIn("opaque-sentinel", text)
             self.assertNotIn("99999", text)
 
@@ -604,7 +605,7 @@ class ManualCompactionTests(unittest.IsolatedAsyncioTestCase):
             updates = [packet["params"]["update"] for packet in replay]
             self.assertEqual([update for update in updates if update["sessionUpdate"] == "compaction_update"],
                              completed if capable else [])
-            self.assertEqual(json.dumps(updates).count("[Context compacted]"), 0 if capable else 2)
+            self.assertNotIn("[Context compacted]", json.dumps(updates))
             self.assertEqual(json.dumps(updates).count("saved user"), 1)
             self.assertNotIn("opaque-state", json.dumps(updates))
             self.assertNotIn("usage_update", [update["sessionUpdate"] for update in updates])
@@ -1410,8 +1411,7 @@ print(json.dumps(result))
             self.assertEqual(acp_commands.parse(command), ("compact", "extra"))
             messages.clear()
             await worker.handle(acps.request(1, "session/prompt", self.params(command)))
-            self.assertEqual(messages[0]["params"]["update"]["content"]["text"], "Usage: /compact")
-            self.assertEqual(messages[-1]["result"], {"stopReason": "end_turn"})
+            self.assertEqual(messages, [acps.error_response(1, {"code": acps.INVALID_PARAMS, "message": "Usage: /compact"})])
         self.assertIsNone(acp_commands.parse("/compactness"))
         self.assertEqual(self.sent, [])
         self.assertEqual(self.session.transcript_items, self.before)
@@ -1419,6 +1419,7 @@ print(json.dumps(result))
     async def test_acp_admission_resets_cancel_saves_command_and_keeps_staged_input(self):
         messages = []
         worker = acp_worker.Worker(self.session, messages.append)
+        worker.can_report_notices = True
         self.addAsyncCleanup(worker.close)
         self.event = worker.cancel_event
         self.event.set()
@@ -1432,7 +1433,7 @@ print(json.dumps(result))
         self.assertNotIn('"text": "/compact"', json.dumps(self.session.transcript_items))
         with open(self.session.chat_log_path, encoding="utf-8") as stream:
             self.assertEqual(json.load(stream)["schema"], "day-agent.session.v5")
-        self.assertIn("Context compacted", json.dumps(messages))
+        self.assertIn("Context compacted", messages[-1]["params"]["update"]["title"])
         self.assertFalse(any(message.get("params", {}).get("update", {}).get("sessionUpdate") == "usage_update" for message in messages))
         worker._pending_media.clear()
         self.assertEqual(await worker.prompt(self.params("ordinary after compact")), {"stopReason": "end_turn"})
@@ -1562,12 +1563,12 @@ print(json.dumps(result))
                 mock.patch.object(terminal_frontend, "new_chat_log_path", return_value=self.session.chat_log_path), \
                 contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(await terminal_frontend.async_main([], settings.Settings()), 0)
-        self.assertIn("\n[Compaction requested]\n", stdout.getvalue())
+        self.assertIn("[Compaction requested]\n", stderr.getvalue())
         self.assertNotIn("/compact:\n", stdout.getvalue())
         self.assertNotIn("[Context compacted]", stdout.getvalue())
         self.assertNotIn("Compacting context.", stdout.getvalue() + stderr.getvalue())
         self.assertNotIn("Context compaction failed:", stdout.getvalue())
-        self.assertIn("/compact:\nContext compaction failed: TimeoutError", stderr.getvalue())
+        self.assertIn("[/compact: Context compaction failed: TimeoutError (errno=None, no OS message)]", stderr.getvalue())
         self.assertNotIn("\x1b", stderr.getvalue())
 
     async def test_tui_compaction_after_ctrl_c_runs_separately(self):
@@ -1592,13 +1593,13 @@ print(json.dumps(result))
                 mock.patch.object(terminal_frontend, "input_session", return_value=inputs), \
                 mock.patch.object(terminal_frontend.terminals, "open_terminal_stdin"), \
                 mock.patch.object(terminal_frontend, "new_chat_log_path", return_value=self.session.chat_log_path), \
-                contextlib.redirect_stdout(io.StringIO()) as output:
+                contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(await terminal_frontend.async_main([], settings.Settings()), 0)
         self.assertEqual(attempts, [1, 2])
-        self.assertEqual(output.getvalue().count("\n[Compaction requested]\n"), 2)
-        self.assertEqual(output.getvalue().count("/compact:\nContext compaction cancelled.\n"), 1)
-        self.assertEqual(output.getvalue().count("\n[Context compacted]\n"), 1)
-        self.assertEqual(output.getvalue().count("/compact:\n"), 1)
+        self.assertEqual(errors.getvalue().count("[Compaction requested]\n"), 2)
+        self.assertEqual(errors.getvalue().count("[Context compaction cancelled.]\n"), 1)
+        self.assertEqual(errors.getvalue().count("[Context compacted]\n"), 1)
+        self.assertNotIn("/compact:\n", output.getvalue())
 
     async def test_tui_reports_a_pending_compaction_when_the_turn_aborts(self):
         from test_loki_tool_loop import ScriptedInputSession
@@ -1617,7 +1618,8 @@ print(json.dumps(result))
                 mock.patch.object(terminal_frontend, "new_chat_log_path", return_value=self.session.chat_log_path), \
                 contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(await terminal_frontend.async_main([], settings.Settings()), 0)
-        self.assertIn("\n[Compaction requested]\n", output.getvalue())
+        self.assertNotIn("[Compaction requested]", output.getvalue())
+        self.assertIn("[Compaction requested]\n", errors.getvalue())
         self.assertIn("The turn ended before context compaction could run.", errors.getvalue())
 
     async def _automatic_terminal_queue(self, *, failure):
@@ -1653,7 +1655,7 @@ print(json.dumps(result))
             try:
                 await observe_fixture(ready.wait(), owner)
                 self.assertTrue(terminal_frontend._terminal_activity.compaction_running)
-                self.assertIn("[Auto-compacting context at 85%]", output.getvalue())
+                self.assertIn("[Auto-compacting context at 85%]", errors.getvalue())
                 self.pipeline.finish_turn.assert_not_awaited()
                 for prompt in ["second task", "third task", "/quit"]:
                     inputs.user_messages.put_nowait(prompt)
@@ -1731,7 +1733,7 @@ print(json.dumps(result))
         self.assertEqual(self.pipeline.finish_turn.await_count, 1)
         self.assertEqual(self.pipeline.finish_turn.call_args.args[0]["reason"], "error" if failure else "completed")
         self.assertIs(self.session.transcript_items, self.before_archive)
-        self.assertIn("\n[Compaction already requested]\n", output.getvalue())
+        self.assertIn("[Compaction already requested]\n", errors.getvalue())
         self.assertNotIn("/compact:\n", output.getvalue())
         self.assertNotIn('"text": "/compact"', json.dumps(self.session.transcript_items))
         self.assertFalse(terminal_frontend._terminal_activity.turn_running)
@@ -1744,8 +1746,8 @@ print(json.dumps(result))
             self.assertEqual(errors.getvalue().count("Context compaction failed: "), 1)
             self.assertIn("did not return exactly one checkpoint", errors.getvalue())
         else:
-            self.assertEqual(output.getvalue().count("\n[Context compacted]\n"), 1)
-            self.assertNotIn("[Context compacted]", errors.getvalue())
+            self.assertEqual(errors.getvalue().count("[Context compacted]\n"), 1)
+            self.assertNotIn("[Context compacted]", output.getvalue())
             self.assertEqual(sum(event["type"] == "context_replace" for event in saved), 1)
             self.assertEqual(formats.item_text(formats.active_events(saved)[-1]), "ordinary answer")
 
@@ -2387,6 +2389,7 @@ print(json.dumps(result))
         self.pipeline.finish_turn = mock.AsyncMock()
         messages = []
         worker = acp_worker.Worker(self.session, messages.append)
+        worker.can_report_notices = True
         self.addAsyncCleanup(worker.close)
 
         @contextlib.asynccontextmanager
@@ -2442,13 +2445,13 @@ print(json.dumps(result))
         self.assertEqual(replays.classify_event(record)[0][1], text)
         self.assertIn(text, [part for _, parts in savefiles.ResumeTranscriptRenderer().presentation([record]) for _, part in parts])
         summary = formats.CompactionSummary.from_window(record["events"])
-        with contextlib.redirect_stdout(io.StringIO()) as output:
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
             terminal_frontend._terminal_agent_event({"type": "compaction_completed", "compaction_id": summary.compaction_id,
                                                      "summary": summary, "text": text})
         self.assertIn(compactions.SUMMARY_PROMPT, output.getvalue())
         self.assertIn("retained fact", output.getvalue())
         self.assertNotIn("\x1b[2J", output.getvalue())
-        self.assertEqual(output.getvalue().count("[Context compacted]"), 1)
+        self.assertEqual(errors.getvalue().count("[Context compacted]"), 1)
 
     async def test_summary_save_conflict_emits_no_candidate_and_keeps_original_window(self):
         self.select_chat()
@@ -2693,7 +2696,7 @@ class CompactionRequestTests(unittest.IsolatedAsyncioTestCase):
         for kind, status in [("compaction_started", "in_progress"), ("compaction_completed", "completed"),
                              ("compaction_failed", "failed"), ("compaction_cancelled", "cancelled")]:
             event = {"type": kind, "compaction_id": "local-id", "text": "readable status"}
-            self.assertEqual(acp_events.map_event("session", event, {})[0]["update"]["sessionUpdate"], "agent_message_chunk")
+            self.assertEqual(acp_events.map_event("session", event, {}), [])
             typed = acp_events.map_event("session", event, {}, compaction=True)[0]["update"]
             self.assertEqual(typed["compactionId"], "local-id")
             self.assertEqual(typed["status"], status)

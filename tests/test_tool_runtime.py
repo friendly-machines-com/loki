@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import copy
+import io
 import json
 import os
 import subprocess
@@ -746,8 +748,10 @@ class ExternalHookTests(unittest.TestCase):
         self._hook_cancellation_journey(child)
 
     def test_hook_descendant_startup_failure_reaches_fixture_owner(self):
-        with self.assertRaisesRegex(tool_runtime.HookExecutionError, "injected descendant startup failure"):
+        with contextlib.redirect_stderr(io.StringIO()) as errors, \
+                self.assertRaisesRegex(tool_runtime.HookExecutionError, '^hook exited with status 1$'):
             self._hook_cancellation_journey('raise RuntimeError("injected descendant startup failure")')
+        self.assertIn('injected descendant startup failure', errors.getvalue())
 
     def _hook_cancellation_journey(self, child):
         # The positive cancellation path and independent startup refusal use

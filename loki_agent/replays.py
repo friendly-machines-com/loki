@@ -10,8 +10,7 @@ pure classifier: it maps each event to zero or more tuples:
 * ("tool", title, call_id)  -- a tool call, with its result if known
 
 Events with no user-visible meaning (system instructions, provider-internal
-reasoning) classify to nothing.  Unknown event types become agent text,
-never dropped.
+reasoning) and unknown events are not assistant messages.
 """
 
 from __future__ import annotations
@@ -69,13 +68,7 @@ def classify_response_item(item: dict, response: dict, *, show_reasoning=False):
 def classify_response(event: dict, *, show_reasoning=False):
     """Classify a `model_response` event into replay tuples."""
     blocks = []
-    # Provider notices are persisted for terminal replay but ACP has no
-    # metadata update for them. Do not fabricate assistant speech.
-    status = event.get("status", "completed")
-    if status != "completed":
-        blocks.append((
-            "agent", f"[Model response {status}]",
-            ("response", event.get("model") or "")))
+    # Notices and response status belong to the live turn, not to the model.
     for item in event.get("items", []):
         blocks.extend(classify_response_item(item, event, show_reasoning=show_reasoning))
     return blocks
@@ -107,11 +100,6 @@ def classify_event(event: dict, *, show_reasoning=False):
         # V1 without typed compactions sees the same labeled command output
         # as live delivery. Never recurse into retained messages/checkpoints.
         summary = formats.CompactionSummary.from_window(event["events"])
-        text = summary.display_text if summary else "[Context compacted]"
-        return [("agent", text, ("session_event", "context_replace"))]
-    # Unknown event types become visible text rather than being dropped.
-    from pprint import pformat
-    return [("agent",
-             f"[Session event: {event_type or 'unknown'}]\n"
-             f"{pformat(event, width=100)}",
-             ("session_event", str(event_type)))]
+        if summary:
+            return [("agent", summary.display_text, ("session_event", "context_replace"))]
+    return []

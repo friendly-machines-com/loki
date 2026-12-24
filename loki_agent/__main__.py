@@ -9,6 +9,7 @@ construct root authentication authority.
 import asyncio
 import sys
 
+from . import diagnostics
 from . import host_ipc
 from . import runtime_isolation
 from .arguments import public_abstract_unix_permission, read_abstract_unix_launch_args
@@ -64,7 +65,7 @@ def _protect_runtime(directory_fd=None) -> bool:
 
 
 def _report_security_error(error) -> int:
-    print(f"Security initialization error: {error}", file=sys.stderr)
+    diagnostics.report("Security initialization error:", error)
     return 2
 
 
@@ -105,7 +106,7 @@ def main() -> int:
 
     if sys.argv[1:2] == ["--print-default-system-prompt"]:
         if len(sys.argv) != 2:
-            print("--print-default-system-prompt must be used alone", file=sys.stderr)
+            diagnostics.report("--print-default-system-prompt must be used alone")
             return 2
         from .prompts import DEFAULT_SYSTEM_PROMPT
         sys.stdout.write(DEFAULT_SYSTEM_PROMPT)
@@ -147,11 +148,11 @@ def main() -> int:
         supervisor = CredentialSupervisor(credentials, storage)
         return asyncio.run(supervisor.run_terminal_runtime(sys.argv[0], args, allow_abstract_unix=allow_abstract_unix))
     except CredentialStorageError as error:
-        print(f"Credential storage error: {error}", file=sys.stderr)
+        diagnostics.report("Credential storage error:", error)
         return 2
     except (OSError, RuntimeIsolationError, WindowsApiError) as error:
         # Reuse the exact sanctioned executable selected by the caller.
-        print(f"Could not start Loki runtime: {error}", file=sys.stderr)
+        diagnostics.report("Could not start Loki runtime:", error)
         return 2
     finally:
         if storage is not None:

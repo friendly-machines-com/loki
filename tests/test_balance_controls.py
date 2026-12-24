@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import unittest
 
@@ -135,6 +137,19 @@ class OpenRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(request.calls), 2)
         self.assertIn("  Account credits: $100.50", result.lines)
         self.assertIn("  Account remaining: $74.75", result.lines)
+
+    async def test_credits_failure_keeps_key_data_separate_from_warning(self):
+        request = _Request(
+            response({"data": {"is_management_key": True, "limit": 10}}),
+            OSError("offline\nsecond line"))
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            result = await openrouter_controls._read_balance(context(OPENROUTER, request))
+        self.assertIn("  Spend limit: $10.00", result.lines)
+        self.assertIn("  Account credits: unavailable", result.lines)
+        self.assertNotIn("offline", str(result.lines))
+        self.assertNotIn("offline", json.dumps(result.document))
+        self.assertEqual(errors.getvalue(), "OpenRouter account credits unavailable: offline\n"
+                                            "OpenRouter account credits unavailable: second line\n")
 
     async def test_regular_key_does_not_call_credits_endpoint(self):
         request = _Request(

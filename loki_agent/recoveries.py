@@ -11,9 +11,8 @@ processes nor selects filenames, credentials, endpoints, or process cwd.
 import asyncio
 from dataclasses import dataclass
 import math
-import sys
 
-from . import diagnostics, formats, texts
+from . import diagnostics, formats
 
 
 # model_requests.failure_event classifies request exceptions and the decoded
@@ -163,15 +162,8 @@ def failure_fields(failure):
 
 
 def _retry_notice(delay, fields):
-    """Explain a pending retry on the shared terminal/ACP stderr channel.
-
-    Final error rendering cannot help while an unlimited hook keeps retrying:
-    it may never run. Print the cause before each wait instead. This core module
-    must not import the terminal frontend (ACP has no terminal); the shared
-    literal-text escape boundary neutralizes provider controls and surrogates
-    before stderr encoding, without changing the hook's original input.
-    """
-    parts = [f"Retrying in {delay:g} seconds."]
+    """Report before waiting: an unlimited retry may never reach a final error."""
+    parts = []
     for name in ["error_type", "error_message", "http_status", "provider_code",
                  "provider_error_type", "error_category", "network_errno",
                  "incomplete_reason"]:
@@ -181,7 +173,7 @@ def _retry_notice(delay, fields):
         parts.append("The previous response was saved.")
     elif fields.get("output_started"):
         parts.append("The previous response was interrupted.")
-    return texts.escape_terminal_text(" ".join(parts), multiline=False)
+    return dict(title=f"Retrying in {delay:g} seconds.", detail=" ".join(parts), severity="warning")
 
 
 class TurnRecovery:
@@ -204,9 +196,10 @@ class TurnRecovery:
     Each admitted turn gets a fresh object; none of this state is persisted.
     """
 
-    def __init__(self, policy, cancel_event: asyncio.Event):
+    def __init__(self, policy, cancel_event: asyncio.Event, *, report=diagnostics.report):
         if not isinstance(cancel_event, asyncio.Event):
             raise TypeError("turn recovery requires its owning asyncio.Event")
+        self._report = report
         self._policy = policy
         self._cancel_event = cancel_event
         self._retry_count = 0
@@ -280,7 +273,7 @@ class TurnRecovery:
             # A policy's generated-delay cap must not shorten a provider's
             # existing minimum. One owner applies this rule to both borrowers.
             delay = max(decision.delay_seconds, fields.get("retry_after_seconds", 0))
-            print(_retry_notice(delay, fields), file=sys.stderr, flush=True)
+            self._report(**_retry_notice(delay, fields))
             try:
                 await asyncio.wait_for(self._cancel_event.wait(), timeout=delay)
             except asyncio.TimeoutError:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 
+from . import diagnostics
 from . import runtime_isolation
 from .arguments import public_abstract_unix_permission
 from .credentials import CredentialStore, capture_process_credentials
@@ -37,7 +38,7 @@ async def amain(credentials: CredentialStore, write, *, allow_abstract_unix: boo
         await front.run()
         return 0
     except PromptReplyLost as error:
-        print(error, file=sys.stderr)
+        diagnostics.report(str(error))
         return 1
     except acps.MessageTooLarge as error:
         write(acps.error_response(None, {'code': acps.INVALID_REQUEST, 'message': str(error)}))
@@ -70,10 +71,7 @@ def main() -> int:
             runtime_isolation.verify_contained_runtime()
             protect_credential_process()
         except (ProcessProtectionError, RuntimeIsolationError, WindowsApiError) as error:
-            print(
-                f"Security initialization error: {error}",
-                file=sys.stderr,
-            )
+            diagnostics.report("Security initialization error:", error)
             return 2
         if not configure_logging(contained=True):
             return 2
@@ -85,7 +83,7 @@ def main() -> int:
     try:
         protect_credential_process()
     except ProcessProtectionError as error:
-        print(f"Security initialization error: {error}", file=sys.stderr)
+        diagnostics.report("Security initialization error:", error)
         return 2
     if not configure_logging():
         return 2
@@ -94,7 +92,7 @@ def main() -> int:
     try:
         return acps.run(amain, credentials, write=acps.protocol_output(), allow_abstract_unix=allow_abstract_unix)
     except CredentialStorageError as error:
-        print(f"Credential storage error: {error}", file=sys.stderr)
+        diagnostics.report("Credential storage error:", error)
         return 2
 
 

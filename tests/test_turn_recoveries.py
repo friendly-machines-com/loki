@@ -970,7 +970,7 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
                 await self.run_loop(mock.AsyncMock(side_effect=[formats.DecodedTurn([call]), answer()]))
         policy.assert_not_awaited()
 
-    async def acp_wire_recovery(self, *, stream, cancel):
+    async def acp_wire_recovery(self, *, stream, cancel, version=1, opt_in=False):
         # Reuse the sanctioned frontend/worker fixture and the real provider
         # server. A peer-held response (success) or observed backoff (cancel)
         # supplies the milestone; a busy-prompt round trip proves the original
@@ -1039,7 +1039,12 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
         front, diagnostics = await self._front(
             environment, workspace, cleanup=self.addAsyncCleanup,
             on_diagnostics=on_diagnostics)
-        await self._request(front, 1, "initialize", {"protocolVersion": 1})
+        init = {"protocolVersion": version}
+        if version == 2:
+            init["info"] = {"name": "recovery", "version": "test"}
+        elif opt_in:
+            init["clientCapabilities"] = {"session": {"notices": {}}}
+        await self._request(front, 1, "initialize", init)
         opened, _ = await self._request(front, 2, "session/new", {"cwd": workspace})
         session_id = opened["sessionId"]
         messages = []
@@ -1054,7 +1059,12 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
             async for line in front.stdout:
                 message = json.loads(line)
                 messages.append(message)
-                if message.get("id") == 3 and not prompt_reply.done():
+                update = message.get("params", {}).get("update", {})
+                if update.get("sessionUpdate") == "notice" and update["title"].startswith("Retrying in "):
+                    backoff.set()
+                if version == 2 and update.get("state") == "idle" and not prompt_reply.done():
+                    prompt_reply.set_result({"result": update})
+                elif message.get("id") == 3 and not prompt_reply.done() and (version == 1 or "error" in message):
                     prompt_reply.set_result(message)
                 elif message.get("id") == 4 and not control_reply.done():
                     control_reply.set_result(message)
@@ -1080,18 +1090,14 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
                 self.fail("ACP frontend exited while recovery was pending")
             self.assertFalse(prompt_reply.done(), messages)
             self.assertTrue(milestone.done())
-            front.stdin.write((json.dumps(acps.request(4, "session/prompt", params)) + "\n").encode())
-            await front.stdin.drain()
-            busy = await reply(control_reply)
-            self.assertEqual(busy["error"]["code"], acps.INVALID_PARAMS)
-            self.assertIn("already running", busy["error"]["message"])
-            self.assertFalse(prompt_reply.done(), messages)
+            if version == 1:
+                front.stdin.write((json.dumps(acps.request(4, "session/prompt", params)) + "\n").encode())
+                await front.stdin.drain()
+                busy = await reply(control_reply)
+                self.assertEqual(busy["error"]["code"], acps.INVALID_PARAMS)
+                self.assertIn("already running", busy["error"]["message"])
+                self.assertFalse(prompt_reply.done(), messages)
             if cancel:
-                self.assertIn(b"temporarily unavailable", diagnostic_bytes)
-                self.assertIn(b"api_error", diagnostic_bytes)
-                self.assertIn(b"http_status=503", diagnostic_bytes)
-                self.assertIn(b"\\udc9b", diagnostic_bytes)
-                self.assertNotIn(b"\x1b", diagnostic_bytes)
                 front.stdin.write((json.dumps(acps.notification(
                     "session/cancel", {"sessionId": session_id})) + "\n").encode())
                 await front.stdin.drain()
@@ -1106,11 +1112,27 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
             errors = await diagnostics
             self.assertEqual(bytes(diagnostic_bytes), errors)
             self.assertEqual(front.returncode, 0, errors.decode(errors="replace"))
-            self.assertIn(b"temporarily unavailable", errors)
-            self.assertIn(b"api_error", errors)
-            self.assertIn(b"http_status=503", errors)
-            self.assertIn(b"\\udc9b", errors)
-            self.assertNotIn(b"\x1b", errors)
+            updates = [m["params"]["update"] for m in messages if m.get("method") == "session/update"]
+            notices = [u for u in updates if u["sessionUpdate"] == "notice"]
+            self.assertNotIn("Retrying", json.dumps([u for u in updates if u["sessionUpdate"] != "notice"]))
+            self.assertNotIn("turn cancelled by user", json.dumps(updates))
+            if version == 2:
+                ack = next(m for m in messages if m.get("id") == 3)
+                self.assertEqual(list(ack["result"]), ["messageId"])
+            if opt_in or version == 2:
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(notices[0]["severity"], "warning")
+                self.assertEqual(notices[0]["title"], f"Retrying in {delay} seconds.")
+                self.assertNotIn(b"Retrying", errors)
+                detail = notices[0]["description"]
+            else:
+                self.assertFalse(notices)
+                detail = errors.decode()
+            self.assertIn("temporarily unavailable", detail)
+            self.assertIn("api_error", detail)
+            self.assertIn("http_status=503", detail)
+            self.assertIn("\\udc9b", detail)
+            self.assertNotIn("\x1b", detail)
         finally:
             release.set()
             for task in [milestone, reader]:
@@ -1131,6 +1153,12 @@ class TurnRecoveryTests(acp_fixtures._ACPFrontFixture, unittest.IsolatedAsyncioT
         self.assertEqual([item["event"] for item in observations], ["turn_error", "turn_end"])
         self.assertEqual(observations[0]["retry_count"], 0)
         self.assertEqual(observations[1]["reason"], "cancelled" if cancel else "completed")
+
+    async def test_v1_notices_while_streaming(self):
+        await self.acp_wire_recovery(stream=True, cancel=False, opt_in=True)
+
+    async def test_v2_notice_then_cancel_without_an_assistant_message(self):
+        await self.acp_wire_recovery(stream=False, cancel=True, version=2)
 
     async def test_acp_wire_buffered_retry_finishes_once(self):
         await self.acp_wire_recovery(stream=False, cancel=False)
